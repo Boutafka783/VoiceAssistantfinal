@@ -1,0 +1,81 @@
+name: ESP32 Cloud Compiler
+
+on:
+  workflow_dispatch:
+    inputs:
+      code:
+        description: 'C++ Code'
+        required: true
+      board:
+        description: 'Board ID (esp32, uno, stm32, pico, etc.)'
+        required: true
+        default: 'esp32'
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v1
+
+      - name: Install Board Cores
+        run: |
+          arduino-cli config init
+          # إضافة روابط اللوحات الإضافية
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config add board_manager.additional_urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index
+          
+          # تثبيت حزمة Arduino الأساسية (Uno/Nano)
+          arduino-cli core install arduino:avr
+
+          # تثبيت حزمة ESP32 فقط إذا كانت اللوحة المطلوبة من نوع ESP
+          if [[ "${{ github.event.inputs.board }}" == esp32* ]]; then
+            arduino-cli core install esp32:esp32
+          fi
+          
+          # تثبيت حزمة Pico فقط إذا كانت اللوحة pico
+          if [[ "${{ github.event.inputs.board }}" == "pico" ]]; then
+            arduino-cli core install rp2040:rp2040
+          fi
+
+      - name: Write Sketch
+        run: |
+          mkdir -p sketch
+          cat << 'EOF' > sketch/sketch.ino
+          ${{ github.event.inputs.code }}
+          EOF
+
+      - name: Compile Sketch
+        run: |
+          BOARD="${{ github.event.inputs.board }}"
+          if [ "$BOARD" == "esp32" ]; then FQBN="esp32:esp32:esp32";
+          elif [ "$BOARD" == "esp32s2" ]; then FQBN="esp32:esp32:esp32s2";
+          elif [ "$BOARD" == "esp32s3" ]; then FQBN="esp32:esp32:esp32s3";
+          elif [ "$BOARD" == "esp32c3" ]; then FQBN="esp32:esp32:esp32c3";
+          elif [ "$BOARD" == "uno" ] || [ "$BOARD" == "nano" ]; then FQBN="arduino:avr:uno";
+          elif [ "$BOARD" == "pico" ]; then FQBN="rp2040:rp2040:rpipico";
+          else FQBN="esp32:esp32:esp32"; fi
+          
+          arduino-cli compile --fqbn $FQBN sketch --output-dir ./build > compile.log 2>&1
+          
+          # إذا فشلت الترجمة، اطبع السجل ليتمكن التطبيق من قراءته
+          if [ $? -ne 0 ]; then
+            cat compile.log
+            exit 1
+          fi
+
+      - name: Create Release
+        if: success()
+        uses: softprops/action-gh-release@v1
+        with:
+          files: build/*
+          tag_name: build-${{ github.run_id }}
+          name: Build ${{ github.run_id }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          draft: false
+          prerelease: false
