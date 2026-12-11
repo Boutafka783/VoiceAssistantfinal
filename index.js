@@ -5082,21 +5082,13 @@ async function generateMusicPaidChain(prompt, deviceId, jobId) {
     throw lastErr || new Error('No music provider available');
 }
 
-// One free track per device (Firestore, survives restarts) + an IP limit against fake device ids.
-const freeMusicIpLimiter = new RateLimiter(parseInt(process.env.FREE_MUSIC_IP_PER_DAY || '', 10) || 15, 86_400_000, 'free-music-ip');
+// Free music is for the owner/testing devices only (FREE_VIDEO_UNLIMITED_DEVICES=id1,id2), without limit.
+// Everyone else pays with credits (license required), so there is no per-device trial and no IP limit here.
+async function claimMusicTrial(_ip, deviceId) {
+    return FREE_VIDEO_UNLIMITED_DEVICES.has(deviceId);
+}
 const musicTrialRef = (deviceId) => db.collection('music_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
-
-async function claimMusicTrial(ip, deviceId) {
-    if (FREE_VIDEO_UNLIMITED_DEVICES.has(deviceId)) return true;
-    if (!firebaseReady || !freeMusicIpLimiter.check(ip || 'unknown').allowed) return false;
-    const ref = musicTrialRef(deviceId);
-    return db.runTransaction(async (t) => {
-        if ((await t.get(ref)).exists) return false;
-        t.set(ref, { usedAt: new Date().toISOString() });
-        return true;
-    });
-}
 
 // A failed generation does not consume the free track.
 async function releaseMusicTrial(deviceId) {
