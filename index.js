@@ -176,14 +176,29 @@ try {
 
 let gradDb = null;
 let gradApp = null;
+// Accepts a service-account key as raw JSON (original format) OR base64 of that JSON.
+function parseServiceAccountText(text) {
+    let t = String(text || '').replace(/^\ufeff/, '').trim();
+    if (t.length >= 2 && t[0] === t[t.length - 1] && (t[0] === '"' || t[0] === "'")) t = t.slice(1, -1).trim();
+    if (!t) return null;
+    let obj = null;
+    if (t[0] === '{') obj = JSON.parse(t);                                   // raw JSON, as downloaded from Firebase
+    else obj = JSON.parse(Buffer.from(t.replace(/\s+/g, ''), 'base64').toString('utf8')); // base64
+    if (obj && obj.private_key) obj.private_key = obj.private_key.replace(/\\n/g, '\n');
+    return obj;
+}
 try {
-    const gradKeyB64 = process.env.GRADIOMETER_FIREBASE_KEY_BASE64;
-    if (gradKeyB64) {
-        const gradSA = JSON.parse(Buffer.from(gradKeyB64, 'base64').toString('utf8'));
-        if (gradSA.private_key) gradSA.private_key = gradSA.private_key.replace(/\\n/g, '\n');
+    // Priority: GRADIOMETER_FIREBASE_KEY (raw JSON) -> GRADIOMETER_FIREBASE_KEY_BASE64 (raw or base64) -> Render Secret File
+    let gradText = process.env.GRADIOMETER_FIREBASE_KEY || process.env.GRADIOMETER_FIREBASE_KEY_BASE64 || '';
+    if (!gradText.trim() && fs.existsSync('/etc/secrets/gradiometer-key.json')) {
+        gradText = fs.readFileSync('/etc/secrets/gradiometer-key.json', 'utf8');
+    }
+    if (gradText.trim()) {
+        const gradSA = parseServiceAccountText(gradText);
+        if (!gradSA || !gradSA.client_email || !gradSA.private_key) throw new Error('Gradiometer key is not a valid service-account JSON');
         gradApp = admin.initializeApp({ credential: admin.credential.cert(gradSA) }, 'gradiometer');
         gradDb = admin.firestore(gradApp);
-        console.log('🔥 Gradiometer Firebase ready.');
+        console.log('🔥 Gradiometer Firebase ready (' + gradSA.project_id + ').');
     }
 } catch (e) { console.error('❌ Gradiometer Firebase failed:', e.message); }
 
