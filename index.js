@@ -5798,6 +5798,80 @@ app.get('/api/gfw/trawl/:z/:x/:yfile', async (req, res) => {
         return res.status(502).json({ error: 'Upstream error', step: 'request', detail: String(e.message).slice(0, 350) });
     }
 });
+// ----------------------------------------------------------------------------
+// PLEIADES ancient places (CC BY 3.0). The daily CSV dump is downloaded once, kept in memory for 24 h and filtered by map box.
+//   GET /api/places/pleiades?s=&w=&n=&e=  -> { places: [{ n, lat, lon }] }
+const PLEIADES_PATH = '://atlantides.org/downloads/pleiades/dumps/pleiades-places-latest.csv.gz';
+const PLEIADES_NATURAL = /^(river|mountain|region|people|water|water-open|water-inland|sea|bay|cape|island|lake|province|valley|plain|forest|desert)(-\d+)?$/i;
+const pleiadesLimiter = new RateLimiter(30, 60_000, 'pleiades');
+let pleiades = null;
+let pleiadesPromise = null;
+
+function parseCsv(text) {
+    const rows = [];
+    let row = [], cell = '', quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quoted) {
+            if (c !== '"') cell += c;
+            else if (text[i + 1] === '"') { cell += '"'; i++; }
+            else quoted = false;
+        } else if (c === '"') quoted = true;
+        else if (c === ',') { row.push(cell); cell = ''; }
+        else if (c === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
+        else cell += c;
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+}
+
+function pleiadesFromCsv(text) {
+    const rows = parseCsv(text);
+    const head = rows.shift() || [];
+    const col = (name) => head.indexOf(name);
+    const t = col('title'), la = col('reprLat'), lo = col('reprLong'), ft = col('featureTypes');
+    if (t < 0 || la < 0 || lo < 0) throw new Error('unexpected Pleiades CSV columns');
+    const list = [];
+    for (const r of rows) {
+        const lat = parseFloat(r[la]), lon = parseFloat(r[lo]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const types = ft >= 0 ? String(r[ft] || '').split(',').map(x => x.trim()).filter(Boolean) : [];
+        if (types.length && types.every(x => PLEIADES_NATURAL.test(x))) continue;
+        list.push({ n: r[t], lat, lon });
+    }
+    return list;
+}
+
+async function getPleiades() {
+    if (pleiades && Date.now() < pleiades.expiresAt) return pleiades.list;
+    if (!pleiadesPromise) {
+        pleiadesPromise = (async () => {
+            let r;
+            try { r = await fetchWithTimeout('https' + PLEIADES_PATH, {}, 45_000); }
+            catch (e) { r = await fetchWithTimeout('http' + PLEIADES_PATH, {}, 45_000); }
+            if (!r.ok) throw new Error('Pleiades dump ' + r.status);
+            const list = pleiadesFromCsv(require('zlib').gunzipSync(Buffer.from(await r.arrayBuffer())).toString('utf8'));
+            pleiades = { list, expiresAt: Date.now() + 24 * 3600 * 1000 };
+            console.log('[pleiades] loaded places:', list.length);
+            return list;
+        })().finally(() => { pleiadesPromise = null; });
+    }
+    return pleiadesPromise;
+}
+
+app.get('/api/places/pleiades', async (req, res) => {
+    if (!pleiadesLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+    const [s, w, n, e] = ['s', 'w', 'n', 'e'].map(k => parseFloat(req.query[k]));
+    if (![s, w, n, e].every(Number.isFinite) || n < s || e < w || n - s > 5 || e - w > 5) return res.status(400).json({ error: 'Bad box' });
+    try {
+        const list = await getPleiades();
+        return res.json({ places: list.filter(p => p.lat >= s && p.lat <= n && p.lon >= w && p.lon <= e).slice(0, 500) });
+    } catch (err) {
+        console.warn('[pleiades] failed:', err.message);
+        return res.status(502).json({ error: 'Pleiades unavailable', detail: String(err.message).slice(0, 200) });
+    }
+});
+
 console.log(`🐟 GFW trawler layer: token=${GFW_API_TOKEN ? '✓' : '✗ (set GFW_API_TOKEN)'}`);
 
 // AI-generated content reports (Google Play "AI-Generated Content" policy)
