@@ -5731,10 +5731,11 @@ async function getGfwTileTemplate() {
             }, 20_000);
             if (!r.ok) throw new Error('GFW generate-png ' + r.status + ' ' + (await r.text().catch(() => '')).slice(0, 300));
             const j = await r.json();
-            // Only ever fetch tiles from GFW itself (no SSRF through a tampered response).
-            if (!j || typeof j.url !== 'string' || !j.url.startsWith(`${GFW_BASE}/tile/heatmap/{z}/{x}/{y}`)) throw new Error('GFW generate-png: unexpected url');
-            let url = j.url;
-            if (!url.includes('temporal-aggregation')) url += '&temporal-aggregation=true';
+            // Only the colour "style" is taken from GFW's reply; the tile URL is built here on our own GFW_BASE (no SSRF).
+            const m = j && typeof j.url === 'string' ? j.url.match(/[?&]style=([^&]+)/) : null;
+            if (!m) throw new Error('GFW generate-png: no style in reply ' + JSON.stringify(j).slice(0, 250));
+            const style = encodeURIComponent(decodeURIComponent(m[1]));
+            const url = `${GFW_BASE}/tile/heatmap/{z}/{x}/{y}?format=PNG&${q.replace(/&color=[^&]*/, '')}&style=${style}`;
             gfwStyle = { url, expiresAt: Date.now() + GFW_STYLE_TTL_MS };
             gfwTileCache.clear(); // tiles belong to the old date range
             return url;
