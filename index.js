@@ -5729,7 +5729,7 @@ async function getGfwTileTemplate() {
             const r = await fetchWithTimeout(`${GFW_BASE}/generate-png?${q}`, {
                 method: 'POST', headers: { Authorization: 'Bearer ' + GFW_API_TOKEN }
             }, 20_000);
-            if (!r.ok) throw new Error('GFW generate-png ' + r.status);
+            if (!r.ok) throw new Error('GFW generate-png ' + r.status + ' ' + (await r.text().catch(() => '')).slice(0, 300));
             const j = await r.json();
             // Only ever fetch tiles from GFW itself (no SSRF through a tampered response).
             if (!j || typeof j.url !== 'string' || !j.url.startsWith(`${GFW_BASE}/tile/heatmap/{z}/{x}/{y}`)) throw new Error('GFW generate-png: unexpected url');
@@ -5781,7 +5781,11 @@ app.get('/api/gfw/trawl/:z/:x/:yfile', async (req, res) => {
             return res.status(502).json({ error: 'Upstream auth failed' });
         }
         if (r.status === 429) return res.status(503).set('Retry-After', '60').json({ error: 'Upstream rate limit' });
-        if (!r.ok) return res.status(502).json({ error: 'Upstream error' });
+        if (!r.ok) {
+            const detail = (await r.text().catch(() => '')).slice(0, 300);
+            console.warn('[gfw] tile rejected:', r.status, detail);
+            return res.status(502).json({ error: 'Upstream error', step: 'tile', status: r.status, detail });
+        }
         const buf = Buffer.from(await r.arrayBuffer());
         const type = r.headers.get('content-type') || 'image/png';
         if (gfwTileCache.size >= GFW_TILE_CACHE_MAX) gfwTileCache.delete(gfwTileCache.keys().next().value);
@@ -5790,7 +5794,7 @@ app.get('/api/gfw/trawl/:z/:x/:yfile', async (req, res) => {
         return res.send(buf);
     } catch (e) {
         console.warn('[gfw] tile failed:', e.message);
-        return res.status(502).json({ error: 'Upstream error' });
+        return res.status(502).json({ error: 'Upstream error', step: 'request', detail: String(e.message).slice(0, 350) });
     }
 });
 console.log(`🐟 GFW trawler layer: token=${GFW_API_TOKEN ? '✓' : '✗ (set GFW_API_TOKEN)'}`);
