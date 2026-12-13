@@ -5872,6 +5872,140 @@ app.get('/api/places/pleiades', async (req, res) => {
     }
 });
 
+// ============================================================================
+// SENTINEL-2 VEGETATION (NDVI) TILES — Copernicus Data Space Ecosystem (server-side proxy).
+// Shows crop / vegetation vigour from the last NDVI_DAYS days (least-cloud mosaic). Buried walls and ditches often
+// show as lines of stronger or weaker growth. It is a lead to check on the ground, never proof of a site.
+//   GET /api/ndvi/session?deviceId=<id>&pkg=<applicationId>  -> { tiles: "<url with {z}/{x}/{y}>", expiresAt }
+//   GET /api/ndvi/tile/:z/:x/:yfile?t=<session token>        -> PNG tile (transparent where cloud/water/snow)
+// The OAuth client (env CDSE_CLIENT_ID / CDSE_CLIENT_SECRET) lives ONLY on this server. Sessions are HMAC-signed
+// (6 h), rate-limited, tiles are cached 24 h in memory, and only zoom 10..14 is served to protect the free quota.
+// Attribution shown by the app: "Contains modified Copernicus Sentinel data".
+// ============================================================================
+const CDSE_CLIENT_ID = (process.env.CDSE_CLIENT_ID || '').trim();
+const CDSE_CLIENT_SECRET = (process.env.CDSE_CLIENT_SECRET || '').trim();
+const CDSE_TOKEN_URL = 'https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token';
+const CDSE_PROCESS_URL = 'https://sh.dataspace.copernicus.eu/api/v1/process';
+const NDVI_DAYS = Math.min(365, Math.max(15, Number(process.env.NDVI_DAYS) || 90));
+const NDVI_SESSION_TTL_MS = 6 * 3600 * 1000;
+const NDVI_TILE_TTL_MS = 24 * 3600 * 1000;
+const NDVI_TILE_CACHE_MAX = 800;
+const ndviSessionLimiter = new RateLimiter(20, 60_000, 'ndvi-session');
+const ndviTileLimiter = new RateLimiter(600, 60_000, 'ndvi-tile');
+const ndviTileCache = new Map();
+let cdseToken = null;
+
+const NDVI_EVALSCRIPT = `//VERSION=3
+function setup() { return { input: [{ bands: ["B04", "B08", "SCL", "dataMask"] }], output: { bands: 4 } }; }
+function mix(a, b, k) { return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]; }
+function evaluatePixel(s) {
+  if (s.dataMask === 0 || [0, 1, 3, 6, 8, 9, 10, 11].indexOf(s.SCL) >= 0) return [0, 0, 0, 0];
+  var d = s.B08 + s.B04;
+  var n = d === 0 ? 0 : (s.B08 - s.B04) / d;
+  var t = Math.max(0, Math.min(1, (n - 0.05) / 0.7));
+  var c = t < 0.33 ? mix([0.62, 0.42, 0.25], [0.95, 0.85, 0.35], t / 0.33)
+        : t < 0.66 ? mix([0.95, 0.85, 0.35], [0.45, 0.75, 0.25], (t - 0.33) / 0.33)
+        : mix([0.45, 0.75, 0.25], [0.05, 0.35, 0.10], (t - 0.66) / 0.34);
+  return [c[0], c[1], c[2], 1];
+}`;
+
+const ndviSign = (exp) => crypto.createHmac('sha256', LICENSE_SECRET).update('NDVI|' + exp).digest('hex').substring(0, 32);
+function ndviTokenOk(t) {
+    if (typeof t !== 'string' || !LICENSE_SECRET) return false;
+    const parts = t.split('.');
+    if (parts.length !== 2) return false;
+    const exp = Number(parts[0]);
+    if (!Number.isInteger(exp) || exp < Date.now()) return false;
+    const want = ndviSign(exp);
+    return parts[1].length === want.length && crypto.timingSafeEqual(Buffer.from(parts[1]), Buffer.from(want));
+}
+
+async function getCdseToken() {
+    if (cdseToken && Date.now() < cdseToken.expiresAt) return cdseToken.value;
+    const r = await fetchWithTimeout(CDSE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'client_credentials', client_id: CDSE_CLIENT_ID, client_secret: CDSE_CLIENT_SECRET }).toString()
+    }, 20_000);
+    if (!r.ok) throw new Error('CDSE token ' + r.status + ' ' + (await r.text().catch(() => '')).slice(0, 200));
+    const j = await r.json();
+    cdseToken = { value: j.access_token, expiresAt: Date.now() + Math.max(60, (Number(j.expires_in) || 300) - 60) * 1000 };
+    return cdseToken.value;
+}
+
+app.get('/api/ndvi/session', (req, res) => {
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Cache-Control', 'no-store');
+    if (!CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET || !LICENSE_SECRET) return res.status(503).json({ error: 'Vegetation layer not configured' });
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+    const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+    if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+    if (!ndviSessionLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    const exp = Date.now() + NDVI_SESSION_TTL_MS;
+    const base = `${req.protocol}://${req.get('host')}`;
+    return res.json({ tiles: `${base}/api/ndvi/tile/{z}/{x}/{y}.png?t=${exp}.${ndviSign(exp)}`, expiresAt: exp });
+});
+
+app.get('/api/ndvi/tile/:z/:x/:yfile', async (req, res) => {
+    res.set('Access-Control-Allow-Origin', '*');
+    if (!CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET || !LICENSE_SECRET) return res.status(503).json({ error: 'Vegetation layer not configured' });
+    if (!ndviTokenOk(req.query.t)) return res.status(401).json({ error: 'Invalid or expired session' });
+    const z = Number(req.params.z), x = Number(req.params.x), y = Number(String(req.params.yfile).replace(/\.png$/i, ''));
+    const n = 2 ** z;
+    if (![z, x, y].every(Number.isInteger) || z < 10 || z > 14 || x < 0 || y < 0 || x >= n || y >= n) return res.status(400).json({ error: 'Bad tile' });
+    if (!ndviTileLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+
+    const key = `${z}/${x}/${y}`;
+    const hit = ndviTileCache.get(key);
+    if (hit && hit.exp > Date.now()) {
+        res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
+        return res.send(hit.buf);
+    }
+    try {
+        // Web-Mercator bounds of the tile
+        const world = 40075016.68557849, half = world / 2, size = world / n;
+        const minx = -half + x * size, maxy = half - y * size, miny = maxy - size, maxx = minx + size;
+        const to = new Date(), from = new Date(Date.now() - NDVI_DAYS * 86_400_000);
+        const body = {
+            input: {
+                bounds: { bbox: [minx, miny, maxx, maxy], properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' } },
+                data: [{
+                    type: 'sentinel-2-l2a',
+                    dataFilter: { timeRange: { from: from.toISOString(), to: to.toISOString() }, maxCloudCoverage: 40, mosaickingOrder: 'leastCC' }
+                }]
+            },
+            output: { width: 256, height: 256, responses: [{ identifier: 'default', format: { type: 'image/png' } }] },
+            evalscript: NDVI_EVALSCRIPT
+        };
+        const token = await getCdseToken();
+        const r = await fetchWithTimeout(CDSE_PROCESS_URL, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'image/png' },
+            body: JSON.stringify(body)
+        }, 30_000);
+        if (r.status === 401 || r.status === 403) {
+            console.error('[ndvi] CDSE rejected the credentials (' + r.status + ') — check CDSE_CLIENT_ID / CDSE_CLIENT_SECRET');
+            cdseToken = null;
+            return res.status(502).json({ error: 'Upstream auth failed' });
+        }
+        if (r.status === 429) return res.status(503).set('Retry-After', '60').json({ error: 'Upstream rate limit' });
+        if (!r.ok) {
+            const detail = (await r.text().catch(() => '')).slice(0, 300);
+            console.warn('[ndvi] tile rejected:', r.status, detail);
+            return res.status(502).json({ error: 'Upstream error', status: r.status, detail });
+        }
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (ndviTileCache.size >= NDVI_TILE_CACHE_MAX) ndviTileCache.delete(ndviTileCache.keys().next().value);
+        ndviTileCache.set(key, { buf, exp: Date.now() + NDVI_TILE_TTL_MS });
+        res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
+        return res.send(buf);
+    } catch (e) {
+        console.warn('[ndvi] tile failed:', e.message);
+        return res.status(502).json({ error: 'Upstream error', detail: String(e.message).slice(0, 350) });
+    }
+});
+console.log(`🌱 Sentinel-2 NDVI layer: credentials=${CDSE_CLIENT_ID && CDSE_CLIENT_SECRET ? '✓' : '✗ (set CDSE_CLIENT_ID and CDSE_CLIENT_SECRET)'}`);
+
 console.log(`🐟 GFW trawler layer: token=${GFW_API_TOKEN ? '✓' : '✗ (set GFW_API_TOKEN)'}`);
 
 // AI-generated content reports (Google Play "AI-Generated Content" policy)
