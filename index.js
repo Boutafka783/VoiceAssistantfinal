@@ -6038,6 +6038,9 @@ const roadsLimiter = new RateLimiter(60, 60_000, 'roman-roads');
 let roadsData = null;        // { feats, expiresAt }
 let roadsPromise = null;
 let roadsFailedAt = 0;
+let roadsLastError = '';
+const ROADS_URL_FALLBACK = 'https://zenodo.org/api/records/17122148/files/itinere_roads.geojson/content';
+const ROADS_RETRY_MS = 60_000;
 
 // certainty text -> 0 (hypothetical) / 1 (approximate) / 2 (certain)
 function roadQuality(v) {
@@ -6083,8 +6086,20 @@ async function* geojsonFeatures(stream) {
 }
 
 async function loadRomanRoads() {
-    const r = await fetchWithTimeout(ROADS_URL, {}, 60_000);
-    if (!r.ok || !r.body) throw new Error('Itiner-e download ' + r.status);
+    // Try the direct file link, then Zenodo's API link. A User-Agent is sent because some hosts refuse anonymous clients.
+    const urls = process.env.ROMAN_ROADS_URL ? [ROADS_URL] : [ROADS_URL, ROADS_URL_FALLBACK];
+    let r = null;
+    const errs = [];
+    for (const u of urls) {
+        try {
+            const x = await fetchWithTimeout(u, { headers: { 'User-Agent': 'Gradiometer-Server/1.0 (Itiner-e roads layer)', Accept: '*/*' }, redirect: 'follow' }, 60_000);
+            if (x.ok && x.body) { r = x; break; }
+            errs.push(new URL(u).hostname + ' HTTP ' + x.status);
+        } catch (e) {
+            errs.push(new URL(u).hostname + ' ' + String((e && e.cause && e.cause.message) || (e && e.message) || e).slice(0, 120));
+        }
+    }
+    if (!r) throw new Error('download failed: ' + errs.join(' | '));
     const feats = [];
     let qKey = null, nKey = null, keysChosen = false, total = 0;
     for await (const f of geojsonFeatures(r.body)) {
@@ -6122,10 +6137,10 @@ async function loadRomanRoads() {
 
 function ensureRoads() {
     if (roadsData && Date.now() < roadsData.expiresAt) return roadsData.feats;
-    if (!roadsPromise && Date.now() - roadsFailedAt > 5 * 60_000) {
+    if (!roadsPromise && Date.now() - roadsFailedAt > ROADS_RETRY_MS) {
         roadsPromise = loadRomanRoads()
             .then(feats => { roadsData = { feats, expiresAt: Date.now() + 24 * 3600 * 1000 }; return feats; })
-            .catch(e => { roadsFailedAt = Date.now(); console.warn('[roads] load failed:', e.message); throw e; })
+            .catch(e => { roadsFailedAt = Date.now(); roadsLastError = String((e && e.message) || e).slice(0, 300); console.warn('[roads] load failed:', roadsLastError); throw e; })
             .finally(() => { roadsPromise = null; });
         roadsPromise.catch(() => {});
     }
@@ -6160,7 +6175,7 @@ app.get('/api/places/roman-roads', (req, res) => {
     const feats = ensureRoads();
     if (!feats) {
         if (roadsPromise) return res.status(202).json({ loading: true });
-        return res.status(502).json({ error: 'Roman roads unavailable', retryInMs: Math.max(0, 5 * 60_000 - (Date.now() - roadsFailedAt)) });
+        return res.status(502).json({ error: 'Roman roads unavailable', detail: roadsLastError, retryInMs: Math.max(0, ROADS_RETRY_MS - (Date.now() - roadsFailedAt)) });
     }
     return res.json(roadsInBox(feats, s, w, n, e, z));
 });
