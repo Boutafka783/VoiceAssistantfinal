@@ -6101,7 +6101,9 @@ async function loadRomanRoads() {
     }
     if (!r) throw new Error('download failed: ' + errs.join(' | '));
     const feats = [];
-    let qKey = null, nKey = null, keysChosen = false, total = 0;
+    let qKey = null, nKey = null, keysChosen = false, total = 0, propKeys = [];
+    const bounds = [Infinity, Infinity, -Infinity, -Infinity], qCounts = {}, qRaw = new Set();
+    let sample = null;
     for await (const f of geojsonFeatures(r.body)) {
         const g = f && f.geometry;
         if (!g || (g.type !== 'LineString' && g.type !== 'MultiLineString')) continue;
@@ -6111,9 +6113,12 @@ async function loadRomanRoads() {
             qKey = keys.find(k => /certain/i.test(k)) || keys.find(k => /confiden|accura|quality/i.test(k)) || null;
             nKey = keys.find(k => /^name$|^label$|^title$/i.test(k)) || keys.find(k => /name/i.test(k)) || null;
             keysChosen = true;
+            propKeys = keys;
             console.log('[roads] properties:', keys.join(','), '| certainty key:', qKey, '| name key:', nKey);
         }
         const q = qKey ? roadQuality(String(props[qKey] == null ? '' : props[qKey])) : 1;
+        qCounts[q] = (qCounts[q] || 0) + 1;
+        if (qKey && qRaw.size < 12) qRaw.add(String(props[qKey]));
         const name = nKey && typeof props[nKey] === 'string' ? props[nKey].slice(0, 60) : '';
         const lines = g.type === 'LineString' ? [g.coordinates] : g.coordinates;
         for (const line of lines) {
@@ -6127,11 +6132,15 @@ async function loadRomanRoads() {
                 if (y < minY) minY = y; if (y > maxY) maxY = y;
             }
             feats.push({ minX, minY, maxX, maxY, q, name, c });
+            if (minX < bounds[0]) bounds[0] = minX; if (minY < bounds[1]) bounds[1] = minY;
+            if (maxX > bounds[2]) bounds[2] = maxX; if (maxY > bounds[3]) bounds[3] = maxY;
+            if (!sample) sample = [c[0], c[1], c[2], c[3]];
             total += line.length;
         }
     }
     if (!feats.length) throw new Error('Itiner-e: no road features parsed');
     console.log(`[roads] loaded ${feats.length} segments, ${total} points`);
+    feats.stats = { segments: feats.length, points: total, boundsMinXMinYMaxXMaxY: bounds, propKeys, certaintyKey: qKey, nameKey: nKey, certaintyValues: [...qRaw], qualityCounts: qCounts, firstSegmentFirstTwoPoints: sample };
     return feats;
 }
 
@@ -6166,6 +6175,14 @@ function roadsInBox(feats, s, w, n, e, z) {
     }
     return { sure: { type: 'FeatureCollection', features: sure }, guess: { type: 'FeatureCollection', features: guess } };
 }
+
+// Diagnostics: what was loaded (open in a browser to check coordinates, bounds and the certainty field)
+app.get('/api/places/roman-roads/status', (req, res) => {
+    if (!roadsLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+    const feats = roadsData && roadsData.feats;
+    if (!feats) return res.json({ loaded: false, loading: !!roadsPromise, lastError: roadsLastError });
+    return res.json({ loaded: true, ...feats.stats });
+});
 
 app.get('/api/places/roman-roads', (req, res) => {
     if (!roadsLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
