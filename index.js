@@ -937,7 +937,7 @@ const SAMBANOVA_MODELS = (process.env.SAMBANOVA_MODELS || 'gpt-oss-120b,MiniMax-
 // Cloudflare Workers AI chat models (ids start with @cf/; catalog: developers.cloudflare.com/workers-ai/models).
 // Override: CLOUDFLARE_MODELS="@cf/openai/gpt-oss-120b,@cf/openai/gpt-oss-20b,..."
 const CLOUDFLARE_MODELS = (process.env.CLOUDFLARE_MODELS ||
-    '@cf/openai/gpt-oss-120b,@cf/openai/gpt-oss-20b,@cf/zai-org/glm-4.7-flash,@cf/meta/llama-4-scout-17b-16e-instruct,@cf/meta/llama-3.1-8b-instruct')
+    '@cf/openai/gpt-oss-120b,@cf/openai/gpt-oss-20b,@cf/zai-org/glm-4.7-flash,@cf/meta/llama-4-scout-17b-16e-instruct,@cf/meta/llama-3.1-8b-instruct,@cf/qwen/qwen3.8-27b')
     .split(',').map(x => x.trim()).filter(Boolean);
 const OPENAI_MODEL = OPENAI_MODELS[0];
 const CLAUDE_MODEL = CLAUDE_MODELS[0];
