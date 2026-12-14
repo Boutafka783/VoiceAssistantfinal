@@ -36,6 +36,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Unpack Zevorix bundle
+        run: bash zevorix_bundle.sh
+
       - name: Check GitHub Secrets (names only, values never printed)
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
