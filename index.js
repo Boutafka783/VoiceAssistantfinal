@@ -105,18 +105,17 @@ const OPENROUTER_API_KEYS = (process.env.OPENROUTER_API_KEY || '').split(',').ma
 // Mistral (Moderation 2). Several keys can be given, comma-separated, and are used in rotation.
 //   MISTRAL_API_KEY   console.mistral.ai   (mistral-moderation-2603: classifier, input is free)
 const MISTRAL_API_KEYS = (process.env.MISTRAL_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
-// SambaNova Cloud (OpenAI-compatible, free account with rate limits). Several keys, comma-separated, used in rotation.
-//   SAMBANOVA_API_KEY   cloud.sambanova.ai
-const SAMBANOVA_API_KEYS = (process.env.SAMBANOVA_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
 // Cloudflare Workers AI (OpenAI-compatible). Needs BOTH the API token and the account id:
 //   CLOUDFLARE_API_KEY      API token with "Workers AI" permission (comma-separated list = rotation)
 //   CLOUDFLARE_ACCOUNT_ID   dash.cloudflare.com -> Workers AI (free plan: 10,000 neurons/day)
 const CLOUDFLARE_API_KEYS = (process.env.CLOUDFLARE_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
 const CLOUDFLARE_ACCOUNT_ID = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-const rotatingKeyIdx = { openrouter: 0, mistral: 0, sambanova: 0, cloudflare: 0 };
+// Groq (OpenAI-compatible, free plan). The same keys are used for Whisper speech-to-text.
+const GROQ_API_KEYS = (process.env.GROQ_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
+const rotatingKeyIdx = { groq: 0, openrouter: 0, mistral: 0, cloudflare: 0 };
 function nextProviderKey(provider) {
     const list = provider === 'mistral' ? MISTRAL_API_KEYS
-        : provider === 'sambanova' ? SAMBANOVA_API_KEYS
+        : provider === 'groq' ? GROQ_API_KEYS
         : provider === 'cloudflare' ? CLOUDFLARE_API_KEYS : OPENROUTER_API_KEYS;
     if (list.length === 0) return null;
     const k = list[rotatingKeyIdx[provider] % list.length];
@@ -144,7 +143,7 @@ const ED25519_PRIVATE_KEY = (() => {
 const ED25519_PUBLIC_KEY = nacl.sign.keyPair.fromSecretKey(ED25519_PRIVATE_KEY).publicKey;
 
 console.log('🔐 Ed25519 loaded (pub: ' + Buffer.from(ED25519_PUBLIC_KEY).toString('hex').substring(0, 16) + '…)');
-console.log('🤖 AI keys: Gemini=' + (GEMINI_API_KEYS.length > 0 ? `✓ (${GEMINI_API_KEYS.length})` : '✗') + ' OpenAI=' + (OPENAI_API_KEY ? '✓' : '✗') + ' Claude=' + (CLAUDE_API_KEY ? '✓' : '✗') + ' DeepSeek=' + (DEEPSEEK_API_KEY ? '✓' : '✗') + ' OpenRouter=' + (OPENROUTER_API_KEYS.length ? `✓ (${OPENROUTER_API_KEYS.length})` : '✗') + ' Mistral=' + (MISTRAL_API_KEYS.length ? `✓ (${MISTRAL_API_KEYS.length})` : '✗') + ' SambaNova=' + (SAMBANOVA_API_KEYS.length ? `✓ (${SAMBANOVA_API_KEYS.length})` : '✗') + ' Cloudflare=' + (CLOUDFLARE_API_KEYS.length && CLOUDFLARE_ACCOUNT_ID ? `✓ (${CLOUDFLARE_API_KEYS.length})` : '✗'));
+console.log('🤖 AI keys: Gemini=' + (GEMINI_API_KEYS.length > 0 ? `✓ (${GEMINI_API_KEYS.length})` : '✗') + ' OpenAI=' + (OPENAI_API_KEY ? '✓' : '✗') + ' Claude=' + (CLAUDE_API_KEY ? '✓' : '✗') + ' DeepSeek=' + (DEEPSEEK_API_KEY ? '✓' : '✗') + ' OpenRouter=' + (OPENROUTER_API_KEYS.length ? `✓ (${OPENROUTER_API_KEYS.length})` : '✗') + ' Mistral=' + (MISTRAL_API_KEYS.length ? `✓ (${MISTRAL_API_KEYS.length})` : '✗') + ' Cloudflare=' + (CLOUDFLARE_API_KEYS.length && CLOUDFLARE_ACCOUNT_ID ? `✓ (${CLOUDFLARE_API_KEYS.length})` : '✗'));
 
 // ============================================================================
 // 2. Firebase Admin
@@ -930,14 +929,12 @@ const OPENROUTER_MODELS = (process.env.OPENROUTER_MODELS ||
 // Override: MISTRAL_MODELS="mistral-moderation-2603"
 const MISTRAL_MODELS = (process.env.MISTRAL_MODELS || 'mistral-moderation-2603')
     .split(',').map(x => x.trim()).filter(Boolean);
-// SambaNova Cloud models (all "Preview" on their side: limited capacity, may change; check docs.sambanova.ai/docs/en/models/sambacloud-models).
-// Override: SAMBANOVA_MODELS="gpt-oss-120b,MiniMax-M3.1-Flash,gemma-4-31B-it,GLM-5.3"
-const SAMBANOVA_MODELS = (process.env.SAMBANOVA_MODELS || 'gpt-oss-120b,MiniMax-M3.1-Flash,gemma-4-31B-it,GLM-5.3')
-    .split(',').map(x => x.trim()).filter(Boolean);
-// Cloudflare Workers AI chat models (ids start with @cf/; catalog: developers.cloudflare.com/workers-ai/models).
 // Override: CLOUDFLARE_MODELS="@cf/openai/gpt-oss-120b,@cf/openai/gpt-oss-20b,..."
 const CLOUDFLARE_MODELS = (process.env.CLOUDFLARE_MODELS ||
     '@cf/openai/gpt-oss-120b,@cf/openai/gpt-oss-20b,@cf/zai-org/glm-4.7-flash,@cf/meta/llama-4-scout-17b-16e-instruct,@cf/meta/llama-3.1-8b-instruct,@cf/qwen/qwen3.8-27b')
+    .split(',').map(x => x.trim()).filter(Boolean);
+// Groq chat models. Override: GROQ_MODELS="openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b"
+const GROQ_MODELS = (process.env.GROQ_MODELS || 'openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b')
     .split(',').map(x => x.trim()).filter(Boolean);
 const OPENAI_MODEL = OPENAI_MODELS[0];
 const CLAUDE_MODEL = CLAUDE_MODELS[0];
@@ -953,7 +950,7 @@ function pickModel(provider, requested) {
         : provider === 'deepseek' ? DEEPSEEK_MODELS
         : provider === 'openrouter' ? OPENROUTER_MODELS
         : provider === 'mistral' ? MISTRAL_MODELS
-        : provider === 'sambanova' ? SAMBANOVA_MODELS
+        : provider === 'groq' ? GROQ_MODELS
         : provider === 'cloudflare' ? CLOUDFLARE_MODELS : [];
     const m = requested && typeof requested === 'object' ? requested[provider] : null;
     return (typeof m === 'string' && list.includes(m)) ? m : null;
@@ -969,8 +966,9 @@ function pickModel(provider, requested) {
 // models/providers are used only if the selected one fails before sending any text.
 function resolveSelection({ provider, providers, model, models }) {
     const known = (p) => typeof p === 'string' && Object.prototype.hasOwnProperty.call(PROVIDER_MODELS, p);
-    const base = Array.isArray(providers) && providers.length > 0
-        ? providers.filter(known)
+    const listed = Array.isArray(providers) ? providers.filter(known) : [];
+    const base = listed.length > 0
+        ? listed
         : (known(provider) ? [provider] : ['gemini', 'openai', 'claude', 'deepseek', 'openrouter']);
     const primary = known(provider) ? provider : base[0] || null;
     const order = primary ? [primary, ...base.filter(p => p !== primary)] : base;
@@ -989,7 +987,7 @@ function resolveSelection({ provider, providers, model, models }) {
 // A model that just failed (404 / 429 / 5xx / timeout / empty) is moved to the back for a while,
 // so a dead model does not cost every new request a wait.
 // ----------------------------------------------------------------------------
-const PROVIDER_MODELS = { gemini: GEMINI_MODELS, openai: OPENAI_MODELS, claude: CLAUDE_MODELS, deepseek: DEEPSEEK_MODELS, openrouter: OPENROUTER_MODELS, mistral: MISTRAL_MODELS, sambanova: SAMBANOVA_MODELS, cloudflare: CLOUDFLARE_MODELS };
+const PROVIDER_MODELS = { gemini: GEMINI_MODELS, openai: OPENAI_MODELS, claude: CLAUDE_MODELS, deepseek: DEEPSEEK_MODELS, openrouter: OPENROUTER_MODELS, mistral: MISTRAL_MODELS, cloudflare: CLOUDFLARE_MODELS, groq: GROQ_MODELS };
 
 // Paid-model gate. FREE_MODELS applies only to Gemini and is intersected with GEMINI_MODELS.
 // OpenRouter models are free only when explicitly suffixed :free.
@@ -1003,11 +1001,11 @@ const isFreeModel = (provider, model) => {
     if (provider === 'gemini') return FREE_MODELS.has(model);
     if (provider === 'openrouter') return PROVIDER_MODELS[provider].includes(model) && model.endsWith(':free');
     if (provider === 'mistral') return PROVIDER_MODELS[provider].includes(model);   // moderation input costs nothing
-    if (provider === 'sambanova') return PROVIDER_MODELS[provider].includes(model); // free SambaCloud account
+    if (provider === 'groq') return PROVIDER_MODELS[provider].includes(model); // Groq free plan
     if (provider === 'cloudflare') return PROVIDER_MODELS[provider].includes(model); // Workers AI daily free allowance
     return false;
 };
-const FREE_CAPABLE_PROVIDERS = ['gemini', 'openrouter', 'mistral', 'sambanova', 'cloudflare'];
+const FREE_CAPABLE_PROVIDERS = ['gemini', 'openrouter', 'mistral', 'cloudflare', 'groq'];
 const MAX_MODELS_PER_PROVIDER = parseInt(process.env.MAX_MODELS_PER_PROVIDER) || 3;
 const MODEL_COOLDOWN_MS = parseInt(process.env.MODEL_COOLDOWN_MS) || 60_000;
 const FIRST_CHUNK_TIMEOUT_MS = parseInt(process.env.AI_FIRST_CHUNK_TIMEOUT_MS) || 90_000;
@@ -1022,7 +1020,7 @@ function providerHasKey(p) {
     if (p === 'deepseek') return !!DEEPSEEK_API_KEY;
     if (p === 'openrouter') return OPENROUTER_API_KEYS.length > 0;
     if (p === 'mistral') return MISTRAL_API_KEYS.length > 0;
-    if (p === 'sambanova') return SAMBANOVA_API_KEYS.length > 0;
+    if (p === 'groq') return GROQ_API_KEYS.length > 0;
     if (p === 'cloudflare') return CLOUDFLARE_API_KEYS.length > 0 && !!CLOUDFLARE_ACCOUNT_ID;
     return false;
 }
@@ -1030,7 +1028,7 @@ function providerHasKey(p) {
 function markModelFailed(provider, model, err) {
     const msg = String((err && err.message) || '');
     if (/: no key/.test(msg)) return;
-    const m = msg.match(/^(?:gemini|openai|claude|deepseek|openrouter|mistral|sambanova|cloudflare) (\d{3}):/);
+    const m = msg.match(/^(?:gemini|openai|claude|deepseek|openrouter|mistral|cloudflare|groq) (\d{3}):/);
     const status = m ? parseInt(m[1], 10) : 0;
     let ms = 0;
     if (status === 404) ms = 10 * 60_000;                       // model retired / not available for this key
@@ -1150,7 +1148,7 @@ async function callOne(provider, model, messages, systemPrompt, attachments, web
             if (!DEEPSEEK_API_KEY) throw new Error('deepseek: no key');
             return await callDeepSeek(DEEPSEEK_API_KEY, model, messages, systemPrompt, ac.signal);
         }
-        if (provider === 'openrouter' || provider === 'sambanova' || provider === 'cloudflare') {
+        if (provider === 'openrouter' || provider === 'groq' || provider === 'cloudflare') {
             const k = nextProviderKey(provider);
             if (!k) throw new Error(provider + ': no key');
             return await callFreeCompat(provider, k, model, messages, systemPrompt, ac.signal);
@@ -1354,8 +1352,8 @@ const FREE_COMPAT = {
         url: 'https://openrouter.ai/api/v1/chat/completions',
         headers: () => ({ 'HTTP-Referer': BASE_URL || 'https://zevorix.app', 'X-Title': 'Zevorix' })
     },
-    sambanova: {
-        url: 'https://api.sambanova.ai/v1/chat/completions',
+    groq: {
+        url: 'https://api.groq.com/openai/v1/chat/completions',
         headers: () => ({})
     },
     cloudflare: {
@@ -1368,7 +1366,7 @@ function freeCompatRequest(provider, apiKey, model, messages, systemPrompt, stre
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const msgs = systemPrompt ? [{ role: 'system', content: systemPrompt }, ...normalized] : normalized;
     // OpenRouter's OpenAI-compatible endpoint uses max_tokens.
-    const body = { model, messages: msgs, max_tokens: 8192 };
+    const body = { model, messages: msgs, max_tokens: provider === 'groq' ? 4096 : 8192 };
     if (stream) body.stream = true;
     return {
         url: typeof cfg.url === 'function' ? cfg.url() : cfg.url,
@@ -1619,7 +1617,7 @@ app.get('/', (req, res) => {
             firebase: firebaseReady,
             gradiometer: !!gradDb,
             replicate: !!REPLICATE_TOKEN,
-            ai: { gemini: GEMINI_API_KEYS.length > 0, openai: !!OPENAI_API_KEY, claude: !!CLAUDE_API_KEY, deepseek: !!DEEPSEEK_API_KEY, openrouter: OPENROUTER_API_KEYS.length > 0, mistral: MISTRAL_API_KEYS.length > 0, sambanova: SAMBANOVA_API_KEYS.length > 0, cloudflare: providerHasKey('cloudflare') },
+            ai: { gemini: GEMINI_API_KEYS.length > 0, openai: !!OPENAI_API_KEY, claude: !!CLAUDE_API_KEY, deepseek: !!DEEPSEEK_API_KEY, openrouter: OPENROUTER_API_KEYS.length > 0, mistral: MISTRAL_API_KEYS.length > 0, cloudflare: providerHasKey('cloudflare'), groq: GROQ_API_KEYS.length > 0 },
             license: 'ed25519',
             streaming: true,
             unbuffered_sse: true,
@@ -1757,7 +1755,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
                 stream = streamClaude(CLAUDE_API_KEY, model, messages, systemPrompt || '', attachments || [], ac.signal, usageMeter);
             } else if (p === 'deepseek' && DEEPSEEK_API_KEY) {
                 stream = streamDeepSeek(DEEPSEEK_API_KEY, model, messages, systemPrompt || '', ac.signal, usageMeter);
-            } else if ((p === 'openrouter' || p === 'sambanova' || p === 'cloudflare') && providerHasKey(p)) {
+            } else if ((p === 'openrouter' || p === 'groq' || p === 'cloudflare') && providerHasKey(p)) {
                 stream = streamFreeCompat(p, nextProviderKey(p), model, messages, systemPrompt || '', ac.signal);
             } else if (p === 'mistral' && providerHasKey(p)) {
                 stream = streamMistralModeration(nextProviderKey(p), model, messages, ac.signal, usageMeter);
@@ -3113,7 +3111,6 @@ app.post('/api/ai/tts', async (req, res) => {
 //   Body: { licenseKey, deviceId, audio (base64), mime? ("audio/wav"), language? ("ar" | "ar-SA" | ""), prompt? }
 //   200:  { text, language, provider, model }   (text === "" when nothing intelligible was said)
 // ----------------------------------------------------------------------------
-const GROQ_API_KEYS = (process.env.GROQ_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
 let groqKeyIdx = 0;
 function nextGroqKey() {
     if (GROQ_API_KEYS.length === 0) return null;
@@ -7879,8 +7876,8 @@ const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`⚙️ Mechanical Lab: accepted generate_mechanical & explain_mechanical`);
     console.log(`🔎 Web search (any model): ${[TAVILY_KEYS.length ? 'Tavily' : '', BRAVE_KEYS.length ? 'Brave' : '', 'DuckDuckGo', 'GoogleNews'].filter(Boolean).join(' → ')} · read ${WEB_SEARCH_READ_PAGES} page(s)`);
     console.log(`🤖 OpenRouter free models: ${OPENROUTER_API_KEYS.length ? OPENROUTER_MODELS.join(', ') : 'no key'}`);
+    console.log(`🚀 Groq chat: ${GROQ_API_KEYS.length ? GROQ_MODELS.join(', ') : 'no key (set GROQ_API_KEY)'}`);
     console.log(`☁️ Cloudflare Workers AI: ${providerHasKey('cloudflare') ? CLOUDFLARE_MODELS.join(', ') : 'no key (set CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID)'}`);
-    console.log(`⚡ SambaNova models: ${SAMBANOVA_API_KEYS.length ? SAMBANOVA_MODELS.join(', ') : 'no key (set SAMBANOVA_API_KEY)'}`);
     console.log(`🛡️ Mistral moderation: ${MISTRAL_API_KEYS.length ? MISTRAL_MODELS.join(', ') : 'no key (set MISTRAL_API_KEY)'}`);
     console.log(`🎙️ TTS: ${GEMINI_API_KEYS.length ? 'Gemini TTS (PCM 24kHz)' : 'unavailable (app falls back to phone)'}`);
     console.log(`🛡️ Rate limits: AI=30/min, TTS=20/min, Save=20/min per license`);
