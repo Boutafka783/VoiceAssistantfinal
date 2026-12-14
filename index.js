@@ -5873,11 +5873,11 @@ app.get('/api/places/pleiades', async (req, res) => {
 });
 
 // ============================================================================
-// SENTINEL-2 VEGETATION (NDVI) TILES — Copernicus Data Space Ecosystem (server-side proxy).
+// SENTINEL-2 INDEX TILES (NDVI vegetation + BSI bare soil) — Copernicus Data Space Ecosystem (server-side proxy).
 // Shows crop / vegetation vigour from the last NDVI_DAYS days (least-cloud mosaic). Buried walls and ditches often
 // show as lines of stronger or weaker growth. It is a lead to check on the ground, never proof of a site.
-//   GET /api/ndvi/session?deviceId=<id>&pkg=<applicationId>  -> { tiles: "<url with {z}/{x}/{y}>", expiresAt }
-//   GET /api/ndvi/tile/:z/:x/:yfile?t=<session token>        -> PNG tile (transparent where cloud/water/snow)
+//   GET /api/<ndvi|bsi>/session?deviceId=<id>&pkg=<applicationId>  -> { tiles: "<url with {z}/{x}/{y}>", expiresAt }
+//   GET /api/<ndvi|bsi>/tile/:z/:x/:yfile?t=<session token>        -> PNG tile (transparent where cloud/water/snow)
 // The OAuth client (env CDSE_CLIENT_ID / CDSE_CLIENT_SECRET) lives ONLY on this server. Sessions are HMAC-signed
 // (6 h), rate-limited, tiles are cached 24 h in memory, and only zoom 10..14 is served to protect the free quota.
 // Attribution shown by the app: "Contains modified Copernicus Sentinel data".
@@ -5887,19 +5887,17 @@ const CDSE_CLIENT_SECRET = (process.env.CDSE_CLIENT_SECRET || '').trim();
 const CDSE_TOKEN_URL = 'https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token';
 const CDSE_PROCESS_URL = 'https://sh.dataspace.copernicus.eu/api/v1/process';
 const NDVI_DAYS = Math.min(365, Math.max(15, Number(process.env.NDVI_DAYS) || 90));
-const NDVI_SESSION_TTL_MS = 6 * 3600 * 1000;
-const NDVI_TILE_TTL_MS = 24 * 3600 * 1000;
-const NDVI_TILE_CACHE_MAX = 800;
-const ndviSessionLimiter = new RateLimiter(20, 60_000, 'ndvi-session');
-const ndviTileLimiter = new RateLimiter(600, 60_000, 'ndvi-tile');
-const ndviTileCache = new Map();
+const S2_SESSION_TTL_MS = 6 * 3600 * 1000;
+const S2_TILE_TTL_MS = 24 * 3600 * 1000;
+const S2_TILE_CACHE_MAX = 800;
 let cdseToken = null;
 
+const S2_MASK = '[0, 1, 3, 6, 8, 9, 10, 11].indexOf(s.SCL) >= 0';
 const NDVI_EVALSCRIPT = `//VERSION=3
 function setup() { return { input: [{ bands: ["B04", "B08", "SCL", "dataMask"] }], output: { bands: 4 } }; }
 function mix(a, b, k) { return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]; }
 function evaluatePixel(s) {
-  if (s.dataMask === 0 || [0, 1, 3, 6, 8, 9, 10, 11].indexOf(s.SCL) >= 0) return [0, 0, 0, 0];
+  if (s.dataMask === 0 || ${S2_MASK}) return [0, 0, 0, 0];
   var d = s.B08 + s.B04;
   var n = d === 0 ? 0 : (s.B08 - s.B04) / d;
   var t = Math.max(0, Math.min(1, (n - 0.05) / 0.7));
@@ -5908,17 +5906,20 @@ function evaluatePixel(s) {
         : mix([0.45, 0.75, 0.25], [0.05, 0.35, 0.10], (t - 0.66) / 0.34);
   return [c[0], c[1], c[2], 1];
 }`;
-
-const ndviSign = (exp) => crypto.createHmac('sha256', LICENSE_SECRET).update('NDVI|' + exp).digest('hex').substring(0, 32);
-function ndviTokenOk(t) {
-    if (typeof t !== 'string' || !LICENSE_SECRET) return false;
-    const parts = t.split('.');
-    if (parts.length !== 2) return false;
-    const exp = Number(parts[0]);
-    if (!Number.isInteger(exp) || exp < Date.now()) return false;
-    const want = ndviSign(exp);
-    return parts[1].length === want.length && crypto.timingSafeEqual(Buffer.from(parts[1]), Buffer.from(want));
-}
+// Bare Soil Index = ((SWIR1 + Red) - (NIR + Blue)) / ((SWIR1 + Red) + (NIR + Blue)); high = bare / dry soil.
+const BSI_EVALSCRIPT = `//VERSION=3
+function setup() { return { input: [{ bands: ["B02", "B04", "B08", "B11", "SCL", "dataMask"] }], output: { bands: 4 } }; }
+function mix(a, b, k) { return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]; }
+function evaluatePixel(s) {
+  if (s.dataMask === 0 || ${S2_MASK}) return [0, 0, 0, 0];
+  var a = s.B11 + s.B04, b = s.B08 + s.B02;
+  var n = (a + b) === 0 ? 0 : (a - b) / (a + b);
+  var t = Math.max(0, Math.min(1, (n + 0.3) / 0.7));
+  var c = t < 0.33 ? mix([0.10, 0.35, 0.20], [0.85, 0.85, 0.55], t / 0.33)
+        : t < 0.66 ? mix([0.85, 0.85, 0.55], [0.90, 0.55, 0.20], (t - 0.33) / 0.33)
+        : mix([0.90, 0.55, 0.20], [0.50, 0.15, 0.10], (t - 0.66) / 0.34);
+  return [c[0], c[1], c[2], 1];
+}`;
 
 async function getCdseToken() {
     if (cdseToken && Date.now() < cdseToken.expiresAt) return cdseToken.value;
@@ -5933,78 +5934,237 @@ async function getCdseToken() {
     return cdseToken.value;
 }
 
-app.get('/api/ndvi/session', (req, res) => {
-    res.set('Access-Control-Allow-Origin', '*');
-    res.set('Cache-Control', 'no-store');
-    if (!CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET || !LICENSE_SECRET) return res.status(503).json({ error: 'Vegetation layer not configured' });
-    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
-    const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
-    if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
-    if (!ndviSessionLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
-    const exp = Date.now() + NDVI_SESSION_TTL_MS;
-    const base = `${req.protocol}://${req.get('host')}`;
-    return res.json({ tiles: `${base}/api/ndvi/tile/{z}/{x}/{y}.png?t=${exp}.${ndviSign(exp)}`, expiresAt: exp });
-});
+// Registers /api/<key>/session and /api/<key>/tile/... for one Sentinel-2 product.
+function registerS2Layer(key, evalscript) {
+    const sessionLimiter = new RateLimiter(20, 60_000, key + '-session');
+    const tileLimiter = new RateLimiter(600, 60_000, key + '-tile');
+    const cache = new Map();
+    const sign = (exp) => crypto.createHmac('sha256', LICENSE_SECRET).update('S2|' + key + '|' + exp).digest('hex').substring(0, 32);
+    const tokenOk = (t) => {
+        if (typeof t !== 'string' || !LICENSE_SECRET) return false;
+        const parts = t.split('.');
+        if (parts.length !== 2) return false;
+        const exp = Number(parts[0]);
+        if (!Number.isInteger(exp) || exp < Date.now()) return false;
+        const want = sign(exp);
+        return parts[1].length === want.length && crypto.timingSafeEqual(Buffer.from(parts[1]), Buffer.from(want));
+    };
+    const configured = () => CDSE_CLIENT_ID && CDSE_CLIENT_SECRET && LICENSE_SECRET;
 
-app.get('/api/ndvi/tile/:z/:x/:yfile', async (req, res) => {
-    res.set('Access-Control-Allow-Origin', '*');
-    if (!CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET || !LICENSE_SECRET) return res.status(503).json({ error: 'Vegetation layer not configured' });
-    if (!ndviTokenOk(req.query.t)) return res.status(401).json({ error: 'Invalid or expired session' });
-    const z = Number(req.params.z), x = Number(req.params.x), y = Number(String(req.params.yfile).replace(/\.png$/i, ''));
-    const n = 2 ** z;
-    if (![z, x, y].every(Number.isInteger) || z < 10 || z > 14 || x < 0 || y < 0 || x >= n || y >= n) return res.status(400).json({ error: 'Bad tile' });
-    if (!ndviTileLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+    app.get(`/api/${key}/session`, (req, res) => {
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Cache-Control', 'no-store');
+        if (!configured()) return res.status(503).json({ error: 'Layer not configured' });
+        const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+        const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+        if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+        if (!sessionLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+        const exp = Date.now() + S2_SESSION_TTL_MS;
+        const base = `${req.protocol}://${req.get('host')}`;
+        return res.json({ tiles: `${base}/api/${key}/tile/{z}/{x}/{y}.png?t=${exp}.${sign(exp)}`, expiresAt: exp });
+    });
 
-    const key = `${z}/${x}/${y}`;
-    const hit = ndviTileCache.get(key);
-    if (hit && hit.exp > Date.now()) {
-        res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
-        return res.send(hit.buf);
-    }
-    try {
-        // Web-Mercator bounds of the tile
-        const world = 40075016.68557849, half = world / 2, size = world / n;
-        const minx = -half + x * size, maxy = half - y * size, miny = maxy - size, maxx = minx + size;
-        const to = new Date(), from = new Date(Date.now() - NDVI_DAYS * 86_400_000);
-        const body = {
-            input: {
-                bounds: { bbox: [minx, miny, maxx, maxy], properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' } },
-                data: [{
-                    type: 'sentinel-2-l2a',
-                    dataFilter: { timeRange: { from: from.toISOString(), to: to.toISOString() }, maxCloudCoverage: 40, mosaickingOrder: 'leastCC' }
-                }]
-            },
-            output: { width: 256, height: 256, responses: [{ identifier: 'default', format: { type: 'image/png' } }] },
-            evalscript: NDVI_EVALSCRIPT
-        };
-        const token = await getCdseToken();
-        const r = await fetchWithTimeout(CDSE_PROCESS_URL, {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'image/png' },
-            body: JSON.stringify(body)
-        }, 30_000);
-        if (r.status === 401 || r.status === 403) {
-            console.error('[ndvi] CDSE rejected the credentials (' + r.status + ') — check CDSE_CLIENT_ID / CDSE_CLIENT_SECRET');
-            cdseToken = null;
-            return res.status(502).json({ error: 'Upstream auth failed' });
+    app.get(`/api/${key}/tile/:z/:x/:yfile`, async (req, res) => {
+        res.set('Access-Control-Allow-Origin', '*');
+        if (!configured()) return res.status(503).json({ error: 'Layer not configured' });
+        if (!tokenOk(req.query.t)) return res.status(401).json({ error: 'Invalid or expired session' });
+        const z = Number(req.params.z), x = Number(req.params.x), y = Number(String(req.params.yfile).replace(/\.png$/i, ''));
+        const n = 2 ** z;
+        if (![z, x, y].every(Number.isInteger) || z < 10 || z > 14 || x < 0 || y < 0 || x >= n || y >= n) return res.status(400).json({ error: 'Bad tile' });
+        if (!tileLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+
+        const ck = `${z}/${x}/${y}`;
+        const hit = cache.get(ck);
+        if (hit && hit.exp > Date.now()) {
+            res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
+            return res.send(hit.buf);
         }
-        if (r.status === 429) return res.status(503).set('Retry-After', '60').json({ error: 'Upstream rate limit' });
-        if (!r.ok) {
-            const detail = (await r.text().catch(() => '')).slice(0, 300);
-            console.warn('[ndvi] tile rejected:', r.status, detail);
-            return res.status(502).json({ error: 'Upstream error', status: r.status, detail });
+        try {
+            const world = 40075016.68557849, half = world / 2, size = world / n;   // Web-Mercator bounds of the tile
+            const minx = -half + x * size, maxy = half - y * size, miny = maxy - size, maxx = minx + size;
+            const to = new Date(), from = new Date(Date.now() - NDVI_DAYS * 86_400_000);
+            const body = {
+                input: {
+                    bounds: { bbox: [minx, miny, maxx, maxy], properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' } },
+                    data: [{
+                        type: 'sentinel-2-l2a',
+                        dataFilter: { timeRange: { from: from.toISOString(), to: to.toISOString() }, maxCloudCoverage: 40, mosaickingOrder: 'leastCC' }
+                    }]
+                },
+                output: { width: 256, height: 256, responses: [{ identifier: 'default', format: { type: 'image/png' } }] },
+                evalscript
+            };
+            const token = await getCdseToken();
+            const r = await fetchWithTimeout(CDSE_PROCESS_URL, {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'image/png' },
+                body: JSON.stringify(body)
+            }, 30_000);
+            if (r.status === 401 || r.status === 403) {
+                console.error(`[${key}] CDSE rejected the credentials (${r.status}) — check CDSE_CLIENT_ID / CDSE_CLIENT_SECRET`);
+                cdseToken = null;
+                return res.status(502).json({ error: 'Upstream auth failed' });
+            }
+            if (r.status === 429) return res.status(503).set('Retry-After', '60').json({ error: 'Upstream rate limit' });
+            if (!r.ok) {
+                const detail = (await r.text().catch(() => '')).slice(0, 300);
+                console.warn(`[${key}] tile rejected:`, r.status, detail);
+                return res.status(502).json({ error: 'Upstream error', status: r.status, detail });
+            }
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (cache.size >= S2_TILE_CACHE_MAX) cache.delete(cache.keys().next().value);
+            cache.set(ck, { buf, exp: Date.now() + S2_TILE_TTL_MS });
+            res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
+            return res.send(buf);
+        } catch (e) {
+            console.warn(`[${key}] tile failed:`, e.message);
+            return res.status(502).json({ error: 'Upstream error', detail: String(e.message).slice(0, 350) });
         }
-        const buf = Buffer.from(await r.arrayBuffer());
-        if (ndviTileCache.size >= NDVI_TILE_CACHE_MAX) ndviTileCache.delete(ndviTileCache.keys().next().value);
-        ndviTileCache.set(key, { buf, exp: Date.now() + NDVI_TILE_TTL_MS });
-        res.set('Content-Type', 'image/png').set('Cache-Control', 'public, max-age=3600');
-        return res.send(buf);
-    } catch (e) {
-        console.warn('[ndvi] tile failed:', e.message);
-        return res.status(502).json({ error: 'Upstream error', detail: String(e.message).slice(0, 350) });
+    });
+}
+registerS2Layer('ndvi', NDVI_EVALSCRIPT);
+registerS2Layer('bsi', BSI_EVALSCRIPT);
+console.log(`🌱 Sentinel-2 NDVI + BSI layers: credentials=${CDSE_CLIENT_ID && CDSE_CLIENT_SECRET ? '✓' : '✗ (set CDSE_CLIENT_ID and CDSE_CLIENT_SECRET)'}`);
+
+// ============================================================================
+// ROMAN ROADS — Itiner-e (Brughmans, Pažout, de Soto, Vahlstrup; CC BY 4.0), static 2024 version on Zenodo.
+//   GET /api/places/roman-roads?s&w&n&e&z -> { sure: FeatureCollection, guess: FeatureCollection }
+// The 78 MB GeoJSON is streamed once (first request, then kept in memory for 24 h), reduced to compact typed arrays
+// and filtered by map box. First request answers 202 while the data loads. Override the source with ROMAN_ROADS_URL.
+// Attribution shown by the app: "Roman roads: Itiner-e (CC BY 4.0)".
+// ============================================================================
+const ROADS_URL = (process.env.ROMAN_ROADS_URL || 'https://zenodo.org/records/17122148/files/itinere_roads.geojson?download=1').trim();
+const roadsLimiter = new RateLimiter(60, 60_000, 'roman-roads');
+let roadsData = null;        // { feats, expiresAt }
+let roadsPromise = null;
+let roadsFailedAt = 0;
+
+// certainty text -> 0 (hypothetical) / 1 (approximate) / 2 (certain)
+function roadQuality(v) {
+    if (typeof v !== 'string') return 1;
+    const s = v.toLowerCase();
+    if (/uncertain|unknown|hypothe|conject|inferred|low|speculat|doubt/.test(s)) return 0;
+    if (/approx|probab|likely|medium|moderate|possible/.test(s)) return 1;
+    if (/certain|known|sure|high|confirm|definite/.test(s)) return 2;
+    return 1;
+}
+
+// Pulls every GeoJSON feature out of a text stream without holding the whole file (brace counting, string-aware).
+async function* geojsonFeatures(stream) {
+    const dec = new TextDecoder('utf-8');
+    let depth = 0, inStr = false, esc = false, parts = [], capturing = false;
+    for await (const chunk of stream) {
+        const text = dec.decode(chunk, { stream: true });
+        let segStart = capturing ? 0 : -1;
+        for (let i = 0; i < text.length; i++) {
+            const ch = text.charCodeAt(i);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch === 92) esc = true;      // backslash
+                else if (ch === 34) inStr = false;   // quote
+                continue;
+            }
+            if (ch === 34) { inStr = true; continue; }
+            if (ch === 123 || ch === 91) {           // { [
+                depth++;
+                if (ch === 123 && depth === 3 && !capturing) { capturing = true; segStart = i; parts = []; }
+            } else if (ch === 125 || ch === 93) {    // } ]
+                if (capturing && ch === 125 && depth === 3) {
+                    parts.push(text.slice(segStart, i + 1));
+                    capturing = false; segStart = -1;
+                    const raw = parts.join(''); parts = [];
+                    try { yield JSON.parse(raw); } catch (_) { /* skip a malformed feature */ }
+                }
+                depth--;
+            }
+        }
+        if (capturing) { parts.push(text.slice(Math.max(segStart, 0))); }
     }
+}
+
+async function loadRomanRoads() {
+    const r = await fetchWithTimeout(ROADS_URL, {}, 60_000);
+    if (!r.ok || !r.body) throw new Error('Itiner-e download ' + r.status);
+    const feats = [];
+    let qKey = null, nKey = null, keysChosen = false, total = 0;
+    for await (const f of geojsonFeatures(r.body)) {
+        const g = f && f.geometry;
+        if (!g || (g.type !== 'LineString' && g.type !== 'MultiLineString')) continue;
+        const props = f.properties || {};
+        if (!keysChosen) {
+            const keys = Object.keys(props);
+            qKey = keys.find(k => /certain/i.test(k)) || keys.find(k => /confiden|accura|quality/i.test(k)) || null;
+            nKey = keys.find(k => /^name$|^label$|^title$/i.test(k)) || keys.find(k => /name/i.test(k)) || null;
+            keysChosen = true;
+            console.log('[roads] properties:', keys.join(','), '| certainty key:', qKey, '| name key:', nKey);
+        }
+        const q = qKey ? roadQuality(String(props[qKey] == null ? '' : props[qKey])) : 1;
+        const name = nKey && typeof props[nKey] === 'string' ? props[nKey].slice(0, 60) : '';
+        const lines = g.type === 'LineString' ? [g.coordinates] : g.coordinates;
+        for (const line of lines) {
+            if (!Array.isArray(line) || line.length < 2) continue;
+            const c = new Float32Array(line.length * 2);
+            let minX = 180, minY = 90, maxX = -180, maxY = -90;
+            for (let i = 0; i < line.length; i++) {
+                const x = line[i][0], y = line[i][1];
+                c[2 * i] = x; c[2 * i + 1] = y;
+                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                if (y < minY) minY = y; if (y > maxY) maxY = y;
+            }
+            feats.push({ minX, minY, maxX, maxY, q, name, c });
+            total += line.length;
+        }
+    }
+    if (!feats.length) throw new Error('Itiner-e: no road features parsed');
+    console.log(`[roads] loaded ${feats.length} segments, ${total} points`);
+    return feats;
+}
+
+function ensureRoads() {
+    if (roadsData && Date.now() < roadsData.expiresAt) return roadsData.feats;
+    if (!roadsPromise && Date.now() - roadsFailedAt > 5 * 60_000) {
+        roadsPromise = loadRomanRoads()
+            .then(feats => { roadsData = { feats, expiresAt: Date.now() + 24 * 3600 * 1000 }; return feats; })
+            .catch(e => { roadsFailedAt = Date.now(); console.warn('[roads] load failed:', e.message); throw e; })
+            .finally(() => { roadsPromise = null; });
+        roadsPromise.catch(() => {});
+    }
+    return roadsData ? roadsData.feats : null;
+}
+
+function roadsInBox(feats, s, w, n, e, z) {
+    const step = z < 9 ? 4 : z < 11 ? 2 : 1;
+    const sure = [], guess = [];
+    let count = 0;
+    for (const f of feats) {
+        if (f.maxX < w || f.minX > e || f.maxY < s || f.minY > n) continue;
+        if (count >= 6000) break;
+        const coords = [];
+        const len = f.c.length / 2;
+        for (let i = 0; i < len; i += step) coords.push([+f.c[2 * i].toFixed(5), +f.c[2 * i + 1].toFixed(5)]);
+        const last = len - 1;
+        if ((len - 1) % step !== 0) coords.push([+f.c[2 * last].toFixed(5), +f.c[2 * last + 1].toFixed(5)]);
+        if (coords.length < 2) continue;
+        const feature = { type: 'Feature', properties: { q: f.q, n: f.name }, geometry: { type: 'LineString', coordinates: coords } };
+        (f.q >= 2 ? sure : guess).push(feature);
+        count++;
+    }
+    return { sure: { type: 'FeatureCollection', features: sure }, guess: { type: 'FeatureCollection', features: guess } };
+}
+
+app.get('/api/places/roman-roads', (req, res) => {
+    if (!roadsLimiter.check(req.ip).allowed) return res.status(429).json({ error: 'Too many requests' });
+    const [s, w, n, e] = ['s', 'w', 'n', 'e'].map(k => parseFloat(req.query[k]));
+    const z = parseFloat(req.query.z) || 8;
+    if (![s, w, n, e].every(Number.isFinite) || n < s || e < w || n - s > 6 || e - w > 6) return res.status(400).json({ error: 'Bad box' });
+    const feats = ensureRoads();
+    if (!feats) {
+        if (roadsPromise) return res.status(202).json({ loading: true });
+        return res.status(502).json({ error: 'Roman roads unavailable', retryInMs: Math.max(0, 5 * 60_000 - (Date.now() - roadsFailedAt)) });
+    }
+    return res.json(roadsInBox(feats, s, w, n, e, z));
 });
-console.log(`🌱 Sentinel-2 NDVI layer: credentials=${CDSE_CLIENT_ID && CDSE_CLIENT_SECRET ? '✓' : '✗ (set CDSE_CLIENT_ID and CDSE_CLIENT_SECRET)'}`);
+console.log('🛣️ Roman roads (Itiner-e): loads on first request');
 
 console.log(`🐟 GFW trawler layer: token=${GFW_API_TOKEN ? '✓' : '✗ (set GFW_API_TOKEN)'}`);
 
