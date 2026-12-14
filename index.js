@@ -1380,13 +1380,13 @@ function freeCompatRequest(provider, apiKey, model, messages, systemPrompt, stre
     };
 }
 function freeCompatText(content) {
-    if (typeof content === 'string') return content.trim();
+    if (typeof content === 'string') return content;
     if (Array.isArray(content)) {
         return content.map(part => {
             if (typeof part === 'string') return part;
             if (part && typeof part.text === 'string') return part.text;
             return '';
-        }).join('').trim();
+        }).join('');
     }
     return '';
 }
@@ -1401,7 +1401,7 @@ async function callFreeCompat(provider, apiKey, model, messages, systemPrompt, s
     catch (_) { throw new Error(`${provider} 502: invalid JSON response`); }
     // OpenRouter can answer HTTP 200 with an error object when the upstream free provider fails.
     if (json && json.error) throw new Error(`${provider} ${parseInt(json.error.code, 10) || 502}: ${String(json.error.message || '').slice(0, 200)}`);
-    const text = freeCompatText(json.choices?.[0]?.message?.content);
+    const text = freeCompatText(json.choices?.[0]?.message?.content).trim();
     if (!text) throw new Error(`${provider}: empty response (finish_reason=${String(json.choices?.[0]?.finish_reason || 'unknown')})`);
     return { text, provider, model };
 }
