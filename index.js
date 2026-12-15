@@ -6151,16 +6151,18 @@ async function loadRomanRoads() {
     if (certKey && hasCert(feats.slice(0, 2000).map(f => f.cv))) qField = 'cv';
     else if (hasCert(Object.keys(counts.Type))) qField = 't';
     else if (hasCert(Object.keys(counts.Route_Type))) qField = 'rt';
+    const hasMain = Object.keys(counts.Type).some(v => /main|primary|major/i.test(v));
     const qCounts = {};
     for (const f of feats) {
-        f.q = qField ? roadQuality(f[qField]) : 1;
+        // Itiner-e has no certainty field: its Type is "Main Road" / "Secondary Road". Main roads (q=2) draw solid red, secondary (q=1) dashed orange.
+        f.q = qField ? roadQuality(f[qField]) : (hasMain ? (/main|primary|major/i.test(f.t) ? 2 : 1) : 1);
         qCounts[f.q] = (qCounts[f.q] || 0) + 1;
     }
     console.log(`[roads] loaded ${feats.length} segments, ${total} points | projected=${projected} | quality field=${qField}`);
     feats.stats = {
         segments: feats.length, points: total, convertedFromWebMercator: !!projected,
         boundsLonLat_minLon_minLat_maxLon_maxLat: bounds, propKeys, nameKey: nKey, certaintyKey: certKey,
-        qualityFieldUsed: qField, qualityCounts: qCounts,
+        qualityFieldUsed: qField || (hasMain ? 'Type (main vs secondary)' : null), qualityCounts: qCounts,
         TypeValues: counts.Type, RouteTypeValues: counts.Route_Type, firstSegmentFirstTwoPointsLonLat: sample
     };
     return feats;
