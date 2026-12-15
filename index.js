@@ -6097,38 +6097,46 @@ async function loadRomanRoads() {
         }
     }
     if (!r) throw new Error('download failed: ' + errs.join(' | '));
+
+    // Itiner-e ships coordinates in Web Mercator metres (EPSG:3857); the map needs lon/lat degrees.
+    const R = 6378137;
+    const toLon = (x) => (x / R) * 180 / Math.PI;
+    const toLat = (y) => (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI;
+    let projected = null;                       // decided from the first coordinate seen
     const feats = [];
-    let qKey = null, nKey = null, keysChosen = false, total = 0, propKeys = [];
-    const bounds = [Infinity, Infinity, -Infinity, -Infinity], qCounts = {}, qRaw = new Set();
-    let sample = null;
+    const counts = { Type: {}, Route_Type: {} };
+    const bounds = [Infinity, Infinity, -Infinity, -Infinity];
+    let nKey = null, certKey = null, propKeys = [], first = true, total = 0, sample = null;
     for await (const f of geojsonFeatures(r.body)) {
         const g = f && f.geometry;
         if (!g || (g.type !== 'LineString' && g.type !== 'MultiLineString')) continue;
         const props = f.properties || {};
-        if (!keysChosen) {
-            const keys = Object.keys(props);
-            qKey = keys.find(k => /certain/i.test(k)) || keys.find(k => /confiden|accura|quality/i.test(k)) || null;
-            nKey = keys.find(k => /^name$|^label$|^title$/i.test(k)) || keys.find(k => /name/i.test(k)) || null;
-            keysChosen = true;
-            propKeys = keys;
-            console.log('[roads] properties:', keys.join(','), '| certainty key:', qKey, '| name key:', nKey);
+        if (first) {
+            propKeys = Object.keys(props);
+            certKey = propKeys.find(k => /certain/i.test(k)) || null;
+            nKey = propKeys.find(k => /^name$|^label$|^title$/i.test(k)) || propKeys.find(k => /name/i.test(k)) || null;
+            first = false;
+            console.log('[roads] properties:', propKeys.join(','), '| name key:', nKey, '| certainty key:', certKey);
         }
-        const q = qKey ? roadQuality(String(props[qKey] == null ? '' : props[qKey])) : 1;
-        qCounts[q] = (qCounts[q] || 0) + 1;
-        if (qKey && qRaw.size < 12) qRaw.add(String(props[qKey]));
+        const str = (v) => (v == null ? '' : String(v).slice(0, 40));
         const name = nKey && typeof props[nKey] === 'string' ? props[nKey].slice(0, 60) : '';
+        const tv = str(props.Type), rv = str(props.Route_Type), cv = certKey ? str(props[certKey]) : '';
+        counts.Type[tv] = (counts.Type[tv] || 0) + 1;
+        counts.Route_Type[rv] = (counts.Route_Type[rv] || 0) + 1;
         const lines = g.type === 'LineString' ? [g.coordinates] : g.coordinates;
         for (const line of lines) {
             if (!Array.isArray(line) || line.length < 2) continue;
+            if (projected === null) projected = Math.abs(line[0][0]) > 180 || Math.abs(line[0][1]) > 90;
             const c = new Float32Array(line.length * 2);
-            let minX = 180, minY = 90, maxX = -180, maxY = -90;
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
             for (let i = 0; i < line.length; i++) {
-                const x = line[i][0], y = line[i][1];
+                let x = line[i][0], y = line[i][1];
+                if (projected) { x = toLon(x); y = toLat(y); }
                 c[2 * i] = x; c[2 * i + 1] = y;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
                 if (y < minY) minY = y; if (y > maxY) maxY = y;
             }
-            feats.push({ minX, minY, maxX, maxY, q, name, c });
+            feats.push({ minX, minY, maxX, maxY, q: 1, name, t: tv, rt: rv, cv, c });
             if (minX < bounds[0]) bounds[0] = minX; if (minY < bounds[1]) bounds[1] = minY;
             if (maxX > bounds[2]) bounds[2] = maxX; if (maxY > bounds[3]) bounds[3] = maxY;
             if (!sample) sample = [c[0], c[1], c[2], c[3]];
@@ -6136,8 +6144,25 @@ async function loadRomanRoads() {
         }
     }
     if (!feats.length) throw new Error('Itiner-e: no road features parsed');
-    console.log(`[roads] loaded ${feats.length} segments, ${total} points`);
-    feats.stats = { segments: feats.length, points: total, boundsMinXMinYMaxXMaxY: bounds, propKeys, certaintyKey: qKey, nameKey: nKey, certaintyValues: [...qRaw], qualityCounts: qCounts, firstSegmentFirstTwoPoints: sample };
+
+    // Pick the field that actually holds location certainty (a "certainty" field, else Type, else Route_Type).
+    const hasCert = (vals) => vals.some(v => /certain|approx|hypothe|conject|probab/i.test(v));
+    let qField = null;
+    if (certKey && hasCert(feats.slice(0, 2000).map(f => f.cv))) qField = 'cv';
+    else if (hasCert(Object.keys(counts.Type))) qField = 't';
+    else if (hasCert(Object.keys(counts.Route_Type))) qField = 'rt';
+    const qCounts = {};
+    for (const f of feats) {
+        f.q = qField ? roadQuality(f[qField]) : 1;
+        qCounts[f.q] = (qCounts[f.q] || 0) + 1;
+    }
+    console.log(`[roads] loaded ${feats.length} segments, ${total} points | projected=${projected} | quality field=${qField}`);
+    feats.stats = {
+        segments: feats.length, points: total, convertedFromWebMercator: !!projected,
+        boundsLonLat_minLon_minLat_maxLon_maxLat: bounds, propKeys, nameKey: nKey, certaintyKey: certKey,
+        qualityFieldUsed: qField, qualityCounts: qCounts,
+        TypeValues: counts.Type, RouteTypeValues: counts.Route_Type, firstSegmentFirstTwoPointsLonLat: sample
+    };
     return feats;
 }
 
