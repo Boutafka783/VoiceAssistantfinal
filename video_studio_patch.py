@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Zevorix Video Studio Patch (video_studio_patch.py)  -  v3 (CapCut-style editor)
+Zevorix Video Studio Patch (video_studio_patch.py)  -  v4 (CapCut-style editor + Merge + Translate/Dub)
 
 Injects an AI-powered Video Studio (Media3 Transformer + ExoPlayer + AI Video Generation)
 into Zevorix AI (com.zevorix.assistant).
 
-Editor tools (bottom toolbar):  Trim | Speed | Text | Audio | Canvas/Flip
+Editor tools (bottom toolbar):  Trim | Speed | Text | Audio | Canvas/Flip | Translate/Dub
+Merge:                          dialog (top bar / empty state / toolbar) -> Media3 sequence -> loaded back into the editor
+Translate/Dub:                  server endpoint  <base>/api/translate-video  (result pushed via FCM / VideoReadyBus)
 Export:                         Media3 Transformer -> Movies/ZevorixStudio, then quick Share.
-AI generate / AI edit:          BuildConfig.VIDEO_SERVER_URL (fallback voiceassistantfinal-1.onrender.com).
+AI generate / AI edit:          BuildConfig.VIDEO_SERVER_URL (fallback voiceassistantfinal.enzonic.dev, with automatic failover to Render).
 """
 
 import os
@@ -110,6 +112,7 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -182,7 +185,7 @@ import java.util.concurrent.TimeUnit
 // ─────────────────────────────────────────────────────────────────────────────
 // Editor model
 // ─────────────────────────────────────────────────────────────────────────────
-private enum class StudioTool { TRIM, SPEED, TEXT, AUDIO, CANVAS }
+private enum class StudioTool { TRIM, SPEED, TEXT, AUDIO, CANVAS, TRANSLATE }
 
 private enum class TextPos { TOP, MIDDLE, BOTTOM }
 
@@ -196,6 +199,32 @@ private val TEXT_COLORS = listOf(
 )
 
 private val SPEED_OPTIONS = listOf(0.5f, 1.0f, 1.5f, 2.0f)
+
+// ── Merge model ──
+private class MergeClip(val uri: Uri, val name: String, val durationMs: Long)
+
+private val MERGE_SIZES = listOf("16:9", "9:16", "1:1")
+
+// ── Translate / Dub model ──
+private class LangOption(val code: String, val label: String)
+
+private val TARGET_LANGS = listOf(
+    LangOption("ar", "العربية"),
+    LangOption("en", "English"),
+    LangOption("fr", "Français"),
+    LangOption("es", "Español"),
+    LangOption("de", "Deutsch"),
+    LangOption("tr", "Türkçe"),
+    LangOption("ru", "Русский"),
+    LangOption("pt", "Português"),
+    LangOption("it", "Italiano"),
+    LangOption("hi", "हिन्दी"),
+    LangOption("ur", "اردو"),
+    LangOption("id", "Indonesia"),
+    LangOption("zh", "中文"),
+    LangOption("ja", "日本語"),
+    LangOption("ko", "한국어")
+)
 
 private class ExportOptions(
     val sourceUri: Uri,
@@ -284,6 +313,19 @@ fun VideoStudioScreen(
     var aspect by remember { mutableStateOf("original") }
     var cropToFill by remember { mutableStateOf(false) }
 
+    // Merge state
+    val mergeClips = remember { mutableStateListOf<MergeClip>() }
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var mergeSize by remember { mutableStateOf("16:9") }
+    var isMerging by remember { mutableStateOf(false) }
+
+    // Translate / dub state
+    var trMode by remember { mutableStateOf("both") }          // subtitles | dub | both
+    var trLang by remember { mutableStateOf("ar") }
+    var trVoice by remember { mutableStateOf("female") }       // female | male
+    var trOriginalVolume by remember { mutableFloatStateOf(0.15f) }
+    var isTranslating by remember { mutableStateOf(false) }
+
     // Export state
     var isExporting by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("") }
@@ -317,6 +359,15 @@ fun VideoStudioScreen(
             extraAudioUri = uri
             extraAudioName = displayName(context, uri)
         }
+    }
+
+    val mergePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris: List<Uri> ->
+        uris.forEach { u ->
+            mergeClips.add(MergeClip(u, displayName(context, u), mediaDurationMs(context, u)))
+        }
+        if (uris.isNotEmpty()) showMergeDialog = true
     }
 
     val exoPlayer = remember { ExoPlayer.Builder(context).build() }
@@ -530,6 +581,141 @@ fun VideoStudioScreen(
         )
     }
 
+    // ── Merge dialog ─────────────────────────────────────────────────────────
+    if (showMergeDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isMerging) showMergeDialog = false },
+            title = { Text("دمج مقاطع الفيديو", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !isMerging,
+                            onClick = { mergePicker.launch("video/*") },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("إضافة مقاطع")
+                        }
+                        val current = selectedVideoUri
+                        if (current != null) {
+                            OutlinedButton(
+                                enabled = !isMerging,
+                                onClick = {
+                                    mergeClips.add(MergeClip(current, "الفيديو الحالي", videoDurationMs))
+                                }
+                            ) {
+                                Text("+ الحالي")
+                            }
+                        }
+                    }
+                    if (mergeClips.size < 2) {
+                        Text(
+                            "أضف مقطعين على الأقل. يتم الدمج بحسب الترتيب أدناه.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    mergeClips.forEachIndexed { index, clip ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                (index + 1).toString() + ". " + clip.name + " (" + formatMs(clip.durationMs) + ")",
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            IconButton(
+                                enabled = !isMerging && index > 0,
+                                onClick = {
+                                    val c = mergeClips.removeAt(index)
+                                    mergeClips.add(index - 1, c)
+                                }
+                            ) { Icon(Icons.Default.KeyboardArrowUp, contentDescription = "أعلى") }
+                            IconButton(
+                                enabled = !isMerging && index < mergeClips.size - 1,
+                                onClick = {
+                                    val c = mergeClips.removeAt(index)
+                                    mergeClips.add(index + 1, c)
+                                }
+                            ) { Icon(Icons.Default.KeyboardArrowDown, contentDescription = "أسفل") }
+                            IconButton(
+                                enabled = !isMerging,
+                                onClick = { mergeClips.removeAt(index) }
+                            ) { Icon(Icons.Default.Delete, contentDescription = "حذف") }
+                        }
+                    }
+                    Text("أبعاد الناتج", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MERGE_SIZES.forEach { sz ->
+                            FilterChip(
+                                selected = mergeSize == sz,
+                                enabled = !isMerging,
+                                onClick = { mergeSize = sz },
+                                label = { Text(sz) }
+                            )
+                        }
+                    }
+                    Text(
+                        "المدة الإجمالية: " + formatMs(mergeClips.sumOf { it.durationMs }),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (isMerging) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("جاري دمج المقاطع...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = mergeClips.size >= 2 && !isMerging,
+                    onClick = {
+                        isMerging = true
+                        statusMessage = ""
+                        exoPlayer.pause()
+                        mergeVideos(
+                            context = context,
+                            clips = mergeClips.toList(),
+                            size = mergeSize,
+                            onSuccess = { file ->
+                                isMerging = false
+                                selectedVideoUri = Uri.fromFile(file)
+                                trimRange = 0f..1f
+                                playbackSpeed = 1.0f
+                                lastSavedUri = null
+                                mergeClips.clear()
+                                showMergeDialog = false
+                                statusMessage = "تم دمج المقاطع! يمكنك الآن تعديل الفيديو الناتج وتصديره."
+                            },
+                            onError = { err ->
+                                isMerging = false
+                                statusMessage = "خطأ أثناء الدمج: " + err
+                            }
+                        )
+                    }
+                ) {
+                    Text("دمج الآن")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isMerging,
+                    onClick = { showMergeDialog = false }
+                ) {
+                    Text("إغلاق")
+                }
+            }
+        )
+    }
+
     // ── Main layout ──────────────────────────────────────────────────────────
     Scaffold(
         topBar = {
@@ -541,6 +727,11 @@ fun VideoStudioScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = { showMergeDialog = true }) {
+                        Icon(Icons.Default.MergeType, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("دمج")
+                    }
                     TextButton(onClick = { showAiDialog = true }) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
@@ -653,6 +844,12 @@ fun VideoStudioScreen(
                             ToolButton("أبعاد", Icons.Default.Crop, activeTool == StudioTool.CANVAS) {
                                 activeTool = StudioTool.CANVAS
                             }
+                            ToolButton("ترجمة", Icons.Default.Translate, activeTool == StudioTool.TRANSLATE) {
+                                activeTool = StudioTool.TRANSLATE
+                            }
+                            ToolButton("دمج", Icons.Default.MergeType, false) {
+                                showMergeDialog = true
+                            }
                         }
                     }
                 }
@@ -710,6 +907,15 @@ fun VideoStudioScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("مقطع AI جديد")
                     }
+                }
+                OutlinedButton(
+                    onClick = { mergePicker.launch("video/*") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.MergeType, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("دمج عدة مقاطع فيديو")
                 }
             } else {
                 // 1) Live preview (trim loop, speed, flip, canvas, text overlay, mute)
@@ -993,6 +1199,118 @@ fun VideoStudioScreen(
                                     Switch(checked = flipHorizontal, onCheckedChange = { flipHorizontal = it })
                                 }
                             }
+
+                            StudioTool.TRANSLATE -> {
+                                Text("الترجمة والدبلجة بالذكاء الاصطناعي", fontWeight = FontWeight.SemiBold)
+                                Text("نوع المخرجات", style = MaterialTheme.typography.bodySmall)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = trMode == "subtitles",
+                                        onClick = { trMode = "subtitles" },
+                                        label = { Text("ترجمة نصية") }
+                                    )
+                                    FilterChip(
+                                        selected = trMode == "dub",
+                                        onClick = { trMode = "dub" },
+                                        label = { Text("دبلجة صوتية") }
+                                    )
+                                    FilterChip(
+                                        selected = trMode == "both",
+                                        onClick = { trMode = "both" },
+                                        label = { Text("الاثنان معاً") }
+                                    )
+                                }
+                                Text("اللغة المستهدفة", style = MaterialTheme.typography.bodySmall)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    TARGET_LANGS.forEach { lang ->
+                                        FilterChip(
+                                            selected = trLang == lang.code,
+                                            onClick = { trLang = lang.code },
+                                            label = { Text(lang.label) }
+                                        )
+                                    }
+                                }
+                                if (trMode != "subtitles") {
+                                    Text("صوت المعلّق", style = MaterialTheme.typography.bodySmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        FilterChip(
+                                            selected = trVoice == "female",
+                                            onClick = { trVoice = "female" },
+                                            label = { Text("صوت أنثوي") }
+                                        )
+                                        FilterChip(
+                                            selected = trVoice == "male",
+                                            onClick = { trVoice = "male" },
+                                            label = { Text("صوت ذكوري") }
+                                        )
+                                    }
+                                    Text(
+                                        "مستوى الصوت الأصلي في الخلفية: " + (trOriginalVolume * 100).toInt() + "%",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Slider(
+                                        value = trOriginalVolume,
+                                        onValueChange = { trOriginalVolume = it },
+                                        valueRange = 0f..1f
+                                    )
+                                }
+                                Text(
+                                    "تتم المعالجة على الخادم للفيديو كاملاً (حتى 100MB) وقد تستهلك رصيداً. بعد الانتهاء يُفتح الناتج هنا لتكمل عليه القص والتصدير.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (isTranslating) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(10.dp))
+                                        Text("جاري الترجمة، قد يستغرق عدة دقائق...", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                                Button(
+                                    enabled = !isTranslating && !isExporting,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    onClick = {
+                                        val src = selectedVideoUri ?: return@Button
+                                        isTranslating = true
+                                        statusMessage = ""
+                                        exoPlayer.pause()
+                                        scope.launch {
+                                            val result = requestTranslatedVideo(
+                                                context = context,
+                                                sourceUri = src,
+                                                mode = trMode,
+                                                targetLang = trLang,
+                                                voice = trVoice,
+                                                originalVolume = trOriginalVolume
+                                            )
+                                            isTranslating = false
+                                            when (result) {
+                                                is AiVideoResult.Ready -> {
+                                                    selectedVideoUri = result.uri
+                                                    trimRange = 0f..1f
+                                                    playbackSpeed = 1.0f
+                                                    lastSavedUri = null
+                                                    statusMessage = "تمت الترجمة بنجاح! راجع النتيجة ثم صدّرها."
+                                                }
+                                                is AiVideoResult.Failed -> {
+                                                    statusMessage = "خطأ أثناء الترجمة: " + result.message
+                                                    Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.Translate, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("ابدأ الترجمة / الدبلجة", fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 }
@@ -1022,7 +1340,7 @@ private fun ToolButton(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(icon, contentDescription = label, tint = tint)
@@ -1039,7 +1357,8 @@ private sealed class AiVideoResult {
 }
 
 private val studioHttp: OkHttpClient by lazy {
-    OkHttpClient.Builder()
+    // Failover: Enzonic first, then Render (ServerFailoverInterceptor is generated by setup.py).
+    OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(60, TimeUnit.SECONDS)
         .readTimeout(240, TimeUnit.SECONDS)
         .writeTimeout(300, TimeUnit.SECONDS)
@@ -1049,7 +1368,7 @@ private val studioHttp: OkHttpClient by lazy {
 /** BuildConfig.VIDEO_SERVER_URL (fallback below) points at generate-video; the sibling endpoints share its base. */
 private fun videoApiUrl(endpoint: String): String {
     val base = BuildConfig.VIDEO_SERVER_URL.ifBlank {
-        "https://voiceassistantfinal-1.onrender.com/generate-video"
+        "https://voiceassistantfinal.enzonic.dev/generate-video"
     }
     val url = if (base.contains("generate-video")) base.replace("generate-video", endpoint)
     else base.trimEnd('/') + "/" + endpoint
@@ -1084,14 +1403,20 @@ private fun httpErrorMessage(code: Int): String = when (code) {
 
 private suspend fun fetchVideoQuote(quality: String, seconds: Int): Int? = withContext(Dispatchers.IO) {
     try {
-        val url = URL(videoApiUrl("video-pricing") + "?quality=" + quality + "&duration=" + seconds)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000
-            readTimeout = 30000
+        val request = Request.Builder()
+            .url(videoApiUrl("video-pricing") + "?quality=" + quality + "&duration=" + seconds)
+            .get()
+            .build()
+        // newBuilder() keeps the failover interceptor; shorter timeouts for this small request.
+        val quoteHttp = studioHttp.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        quoteHttp.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext null
+            val json = JSONObject(resp.body?.string().orEmpty())
+            json.optJSONObject("quote")?.optInt("cost", -1)?.takeIf { it > 0 }
         }
-        if (conn.responseCode !in 200..299) return@withContext null
-        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-        json.optJSONObject("quote")?.optInt("cost", -1)?.takeIf { it > 0 }
     } catch (e: Exception) {
         null
     }
@@ -1183,6 +1508,135 @@ private suspend fun requestAiVideo(
 // ─────────────────────────────────────────────────────────────────────────────
 // Export (Media3 Transformer)
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// Merge (Media3 Transformer): clips -> one sequence -> cache file, loaded back into the editor
+// ─────────────────────────────────────────────────────────────────────────────
+@OptIn(UnstableApi::class)
+private fun mergeVideos(
+    context: Context,
+    clips: List<MergeClip>,
+    size: String,
+    onSuccess: (File) -> Unit,
+    onError: (String) -> Unit
+) {
+    val outFile = File(context.cacheDir, "zevorix_merge_" + System.currentTimeMillis() + ".mp4")
+    val w: Int
+    val h: Int
+    when (size) {
+        "9:16" -> { w = 720; h = 1280 }
+        "1:1" -> { w = 1080; h = 1080 }
+        else -> { w = 1280; h = 720 }
+    }
+
+    // Every clip is scaled to the same canvas so clips of different sizes/orientations can be joined.
+    val items = clips.map { clip ->
+        val fit = Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
+        EditedMediaItem.Builder(MediaItem.fromUri(clip.uri))
+            .setEffects(Effects(emptyList<AudioProcessor>(), listOf<Effect>(fit)))
+            .build()
+    }
+    val composition = Composition.Builder(listOf(EditedMediaItemSequence(items))).build()
+
+    val transformer = Transformer.Builder(context)
+        .addListener(object : Transformer.Listener {
+            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                onSuccess(outFile)
+            }
+
+            override fun onError(
+                composition: Composition,
+                exportResult: ExportResult,
+                exportException: ExportException
+            ) {
+                outFile.delete()
+                onError(exportException.localizedMessage ?: "فشل الدمج")
+            }
+        })
+        .build()
+
+    transformer.start(composition, outFile.absolutePath)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Translate / Dub: POST <base>/api/translate-video, result is pushed via FCM -> VideoReadyBus
+// ─────────────────────────────────────────────────────────────────────────────
+private fun translateErrorMessage(code: Int): String = when (code) {
+    404, 501 -> "ميزة الترجمة والدبلجة غير مفعّلة على الخادم بعد"
+    422 -> "لم يتم العثور على كلام واضح في الفيديو (أُعيد رصيدك)"
+    413 -> "الفيديو كبير أو طويل جداً للترجمة (الحد الأقصى 3 دقائق)"
+    429 -> "الخادم مشغول بمعالجة فيديو آخر، حاول بعد دقيقة"
+    502 -> "تعذر تفريغ الكلام من الفيديو (أُعيد رصيدك)"
+    else -> httpErrorMessage(code)
+}
+
+/** Starts the translate job on the server. Returns null when it started, otherwise an error message. */
+private suspend fun startTranslateJob(
+    context: Context,
+    sourceUri: Uri,
+    mode: String,
+    targetLang: String,
+    voice: String,
+    originalVolume: Float
+): String? {
+    val deviceId = studioDeviceId(context)
+    val license = studioLicenseKey()
+    val src = File(context.cacheDir, "translate_src_" + System.currentTimeMillis() + ".mp4")
+    return try {
+        val input = context.contentResolver.openInputStream(sourceUri)
+            ?: return "تعذر قراءة الفيديو المحدد"
+        input.use { i -> src.outputStream().use { o -> i.copyTo(o) } }
+        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("deviceId", deviceId)
+            .addFormDataPart("licenseKey", license)
+            .addFormDataPart("mode", mode)
+            .addFormDataPart("sourceLang", "auto")
+            .addFormDataPart("targetLang", targetLang)
+            .addFormDataPart("voice", voice)
+            .addFormDataPart("originalVolume", originalVolume.toString())
+            .addFormDataPart("video", "video.mp4", src.asRequestBody("video/mp4".toMediaType()))
+            .build()
+        val request = Request.Builder().url(videoApiUrl("translate-video")).post(form).build()
+        studioHttp.newCall(request).execute().use { resp ->
+            if (resp.isSuccessful) null else translateErrorMessage(resp.code)
+        }
+    } catch (e: Exception) {
+        "تعذر الاتصال بالخادم: " + (e.message ?: "")
+    } finally {
+        src.delete()
+    }
+}
+
+private suspend fun requestTranslatedVideo(
+    context: Context,
+    sourceUri: Uri,
+    mode: String,
+    targetLang: String,
+    voice: String,
+    originalVolume: Float
+): AiVideoResult {
+    val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
+    val error = withContext(Dispatchers.IO) {
+        startTranslateJob(context, sourceUri, mode, targetLang, voice, originalVolume)
+    }
+    if (error != null) return AiVideoResult.Failed(error)
+
+    val event = withTimeoutOrNull(900_000L) {
+        VideoReadyBus.events.first { it.url !in seen }
+    } ?: return AiVideoResult.Failed("انتهت مهلة الانتظار. إن نجحت المعالجة سيصلك إشعار بالفيديو الجاهز.")
+
+    return withContext(Dispatchers.IO) {
+        try {
+            val outFile = File(context.cacheDir, "translated_video_" + System.currentTimeMillis() + ".mp4")
+            URL(event.url).openStream().use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            AiVideoResult.Ready(Uri.fromFile(outFile))
+        } catch (e: Exception) {
+            AiVideoResult.Failed("تعذر تنزيل الفيديو المترجم: " + (e.message ?: ""))
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 private fun exportEditedVideo(
     context: Context,
