@@ -78,7 +78,7 @@ const REPLICATE_TOKEN          = process.env.REPLICATE_TOKEN;
 // ── Failover URLs: Render first, then Enzonic. BASE_URL env may hold a comma-separated list to override.
 const RENDER_URL  = 'https://voiceassistantfinal-1.onrender.com';
 const ENZONIC_URL = 'https://voiceassistantfinal.enzonic.dev';
-const BASE_URLS = (process.env.BASE_URL || (RENDER_URL + ',' + ENZONIC_URL))
+const BASE_URLS = (process.env.BASE_URL || (ENZONIC_URL + ',' + RENDER_URL))
     .split(',').map(u => u.trim().replace(/\/+$/, '')).filter(Boolean);
 // This server's own URL: in-memory jobs (GitHub compile, AppBuilder) must call back to the SAME instance.
 const SELF_URL = (process.env.SELF_URL || process.env.RENDER_EXTERNAL_URL || (process.env.RENDER ? RENDER_URL : ENZONIC_URL)).trim().replace(/\/+$/, '');
