@@ -43,6 +43,7 @@ Also creates res/xml/appbuilder_file_paths.xml (FileProvider paths).
 Edits: AndroidManifest.xml (activity + INTERNET if missing, REQUEST_INSTALL_PACKAGES, FileProvider) and ui/MainScreen.kt (one menu item, marker
 APP_BUILDER_MENU_V1). A one-time .bak backup of both is written before the first edit. Running the patch twice is safe.
 
+Failover: ServerFailover.kt tries Enzonic first, then Render, and keeps using the one that works.
 Server URL order: env var APPBUILDER_SERVER_URL -> DEFAULT_SERVER_URL in CodeStudioActivity.kt -> any *.onrender.com
 URL found in the app sources -> built-in default https://voiceassistantfinal-1.onrender.com
 """
@@ -67,7 +68,7 @@ MAIN_SCREEN = os.path.join(PKG, 'ui', 'MainScreen.kt')
 MENU_MARKER = 'APP_BUILDER_MENU_V1'
 CS_MENU_MARKER = 'CODE_STUDIO_MENU_V1'
 MCU_MENU_MARKER = 'MCU_FLASH_MENU_V3'
-DEFAULT_SERVER_URL = 'https://voiceassistantfinal-1.onrender.com'
+DEFAULT_SERVER_URL = 'https://voiceassistantfinal.enzonic.dev'
 URL_PATTERN = re.compile(r'^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?$')
 
 
@@ -127,8 +128,6 @@ def valid_url(url):
 
 def migrate_legacy(url):
     """A legacy Enzonic URL (*.enzonic.dev) is replaced by the current Render server URL."""
-    if url and re.match(r'^https?://[A-Za-z0-9-]+\.enzonic\.dev', url):
-        return DEFAULT_SERVER_URL
     return url
 
 
@@ -170,6 +169,53 @@ SERVER_URL = detect_server_url()
 print('ℹ️ App Builder server URL: ' + SERVER_URL)
 
 # ───────────────────────── 2. Kotlin sources ─────────────────────────
+SERVER_FAILOVER = r'''package com.zevorix.assistant.service
+
+import java.net.URI
+
+/**
+ * Server failover: Enzonic first, then Render. The server that answers keeps being used until it stops answering,
+ * then the other one is tried (and becomes the current one if it works).
+ * A custom URL typed by the user (not one of ours) is used alone, with no failover.
+ */
+object ServerFailover {
+    private val URLS = listOf(
+        "https://voiceassistantfinal.enzonic.dev",
+        "https://voiceassistantfinal-1.onrender.com"
+    )
+
+    @Volatile private var current = 0
+
+    private fun norm(u: String): String = u.trim().trimEnd('/')
+
+    private fun hostOf(u: String): String = try { URI(norm(u)).host ?: "" } catch (e: Exception) { "" }
+
+    private fun isOurs(u: String): Boolean = URLS.any { hostOf(it).equals(hostOf(u), ignoreCase = true) }
+
+    /** The servers to try, in order: the one that worked last first. */
+    fun order(baseUrl: String): List<String> {
+        if (!isOurs(baseUrl)) return listOf(norm(baseUrl))
+        val start = current
+        return List(URLS.size) { URLS[(start + it) % URLS.size] }
+    }
+
+    /** The server that is currently in use (for polling a job that lives in that server's memory). */
+    fun sticky(baseUrl: String): String = if (isOurs(baseUrl)) URLS[current] else norm(baseUrl)
+
+    fun markGood(url: String) {
+        val i = URLS.indexOfFirst { hostOf(it).equals(hostOf(url), ignoreCase = true) }
+        if (i >= 0) current = i
+    }
+
+    /** Gateway answers that mean "this server is down / still waking up". A plain 500 is NOT one of them. */
+    fun isGatewayDown(status: Int): Boolean = status == 502 || status == 503 || status == 504 || status in 520..524
+
+    fun isDownCode(code: String): Boolean =
+        code == "NET_ERROR" || code == "NET_TIMEOUT" ||
+            (code.startsWith("HTTP_") && code.removePrefix("HTTP_").toIntOrNull()?.let { isGatewayDown(it) } == true)
+}
+'''
+
 APP_BUILDER_CLIENT = r'''package com.zevorix.assistant.service
 
 import kotlinx.coroutines.CancellationException
@@ -961,7 +1007,8 @@ object AppBuilderClient {
     }
 
     private fun authedGet(baseUrl: String, path: String, licenseKey: String, deviceId: String, readTimeoutMs: Int, accept: String): HttpURLConnection {
-        val url = URL(baseUrl.trim().trimEnd('/') + path)
+        // The build job lives in the memory of the server that accepted it: keep polling that same server.
+        val url = URL(ServerFailover.sticky(baseUrl) + path)
         val licenseHeader = headerSafe(licenseKey)
         val deviceHeader = headerSafe(deviceId)
         return (url.openConnection() as HttpURLConnection).apply {
@@ -1023,6 +1070,25 @@ object AppBuilderClient {
     private fun headerSafe(v: String): String = v.filter { it.code in 0x20..0x7E }.trim()
 
     private fun postJson(baseUrl: String, path: String, body: JSONObject, readTimeoutMs: Int): Reply {
+        // Failover: Render first, then Enzonic; the server that answers stays the current one.
+        val cands = ServerFailover.order(baseUrl)
+        var lastErr: IOException? = null
+        for ((i, cand) in cands.withIndex()) {
+            val isLast = i == cands.lastIndex
+            try {
+                val r = postJsonOnce(cand, path, body, readTimeoutMs)
+                if (!isLast && ServerFailover.isGatewayDown(r.status)) continue
+                ServerFailover.markGood(cand)
+                return r
+            } catch (e: IOException) {
+                lastErr = e
+                if (isLast) throw e
+            }
+        }
+        throw lastErr ?: IOException("No server available")
+    }
+
+    private fun postJsonOnce(baseUrl: String, path: String, body: JSONObject, readTimeoutMs: Int): Reply {
         var conn: HttpURLConnection? = null
         try {
             val url = URL(baseUrl.trim().trimEnd('/') + path)
@@ -2114,6 +2180,8 @@ internal object AppBuilderRepository {
 }
 '''
 
+res = write_generated(os.path.join(SERVICE_DIR, 'ServerFailover.kt'), SERVER_FAILOVER)
+print('✅ ServerFailover.kt ' + res)
 res = write_generated(os.path.join(SERVICE_DIR, 'AppBuilderClient.kt'), APP_BUILDER_CLIENT)
 print('✅ AppBuilderClient.kt ' + res)
 res = write_generated(os.path.join(PKG, 'AppBuilderActivity.kt'), APP_BUILDER_ACTIVITY)

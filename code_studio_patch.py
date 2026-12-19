@@ -19,6 +19,7 @@ v3 (compatible with the new payment system and the current server):
     paid model the server answers 402 PAYMENT_REQUIRED and the request is retried once with the server's free default.
   - The server keeps the connection alive during the long GitHub compile (blank bytes), so the app no longer waits for its timeout.
 
+Failover: ServerFailover.kt tries Enzonic first, then Render, and keeps using the one that works.
 Optional env var:  CODE_STUDIO_SERVER_URL  -> default server URL baked into the screen.
 If it is empty, the patch looks for an https://<name>.onrender.com URL inside the app sources.
 The user can always change it from the screen's "Server settings" section.
@@ -63,7 +64,7 @@ for need in (
         fail(need + ' not found - run esp32_patch.py before code_studio_patch.py')
 
 # ───────────────────────── 1. default server URL ─────────────────────────
-FIXED_SERVER_URL = 'https://voiceassistantfinal-1.onrender.com'
+FIXED_SERVER_URL = 'https://voiceassistantfinal.enzonic.dev'
 
 
 def detect_server_url():
@@ -95,6 +96,53 @@ DEFAULT_URL = detect_server_url()
 print('ℹ️ Default server URL: ' + (DEFAULT_URL or '(none - the user types it once in the screen)'))
 
 # ───────────────────────── 2. Kotlin sources ─────────────────────────
+SERVER_FAILOVER = r'''package com.zevorix.assistant.service
+
+import java.net.URI
+
+/**
+ * Server failover: Enzonic first, then Render. The server that answers keeps being used until it stops answering,
+ * then the other one is tried (and becomes the current one if it works).
+ * A custom URL typed by the user (not one of ours) is used alone, with no failover.
+ */
+object ServerFailover {
+    private val URLS = listOf(
+        "https://voiceassistantfinal.enzonic.dev",
+        "https://voiceassistantfinal-1.onrender.com"
+    )
+
+    @Volatile private var current = 0
+
+    private fun norm(u: String): String = u.trim().trimEnd('/')
+
+    private fun hostOf(u: String): String = try { URI(norm(u)).host ?: "" } catch (e: Exception) { "" }
+
+    private fun isOurs(u: String): Boolean = URLS.any { hostOf(it).equals(hostOf(u), ignoreCase = true) }
+
+    /** The servers to try, in order: the one that worked last first. */
+    fun order(baseUrl: String): List<String> {
+        if (!isOurs(baseUrl)) return listOf(norm(baseUrl))
+        val start = current
+        return List(URLS.size) { URLS[(start + it) % URLS.size] }
+    }
+
+    /** The server that is currently in use (for polling a job that lives in that server's memory). */
+    fun sticky(baseUrl: String): String = if (isOurs(baseUrl)) URLS[current] else norm(baseUrl)
+
+    fun markGood(url: String) {
+        val i = URLS.indexOfFirst { hostOf(it).equals(hostOf(url), ignoreCase = true) }
+        if (i >= 0) current = i
+    }
+
+    /** Gateway answers that mean "this server is down / still waking up". A plain 500 is NOT one of them. */
+    fun isGatewayDown(status: Int): Boolean = status == 502 || status == 503 || status == 504 || status in 520..524
+
+    fun isDownCode(code: String): Boolean =
+        code == "NET_ERROR" || code == "NET_TIMEOUT" ||
+            (code.startsWith("HTTP_") && code.removePrefix("HTTP_").toIntOrNull()?.let { isGatewayDown(it) } == true)
+}
+'''
+
 MCU_BOARD = r'''package com.zevorix.assistant.service
 
 /**
@@ -224,7 +272,7 @@ object McuCompileClient {
         board: String,
         code: String
     ): McuCompileResult = withContext(Dispatchers.IO) {
-        val base = baseUrl.trim().trimEnd('/')
+        var base = baseUrl.trim().trimEnd('/')
         val body = JSONObject()
             .put("licenseKey", licenseKey)
             .put("deviceId", deviceId)
@@ -235,14 +283,31 @@ object McuCompileClient {
 
         var startStatus = 0
         var startText = ""
-        try {
-            val r = call("POST", base + "/api/esp32/compile", body, START_READ_MS)
-            startStatus = r.first
-            startText = r.second
-        } catch (e: java.net.SocketTimeoutException) {
-            return@withContext McuCompileResult.Failure("NET_TIMEOUT", "The server did not answer in time", "", false)
-        } catch (e: java.io.IOException) {
-            return@withContext McuCompileResult.Failure("NET_ERROR", e.message ?: "Network error", "", false)
+        // Failover: Render first, then Enzonic. The job lives in the memory of the server that accepted it,
+        // so polling below stays on that same server.
+        val cands = ServerFailover.order(base)
+        var startFailure: McuCompileResult.Failure? = null
+        var started = false
+        for ((i, cand) in cands.withIndex()) {
+            val isLast = i == cands.lastIndex
+            try {
+                val r = call("POST", cand + "/api/esp32/compile", body, START_READ_MS)
+                if (!isLast && ServerFailover.isGatewayDown(r.first)) continue
+                ServerFailover.markGood(cand)
+                base = cand
+                startStatus = r.first
+                startText = r.second
+                started = true
+                break
+            } catch (e: java.net.SocketTimeoutException) {
+                startFailure = McuCompileResult.Failure("NET_TIMEOUT", "The server did not answer in time", "", false)
+            } catch (e: java.io.IOException) {
+                startFailure = McuCompileResult.Failure("NET_ERROR", e.message ?: "Network error", "", false)
+            }
+        }
+        if (!started) {
+            return@withContext startFailure
+                ?: McuCompileResult.Failure("NET_ERROR", "Network error", "", false)
         }
 
         val startJson = try { JSONObject(startText) } catch (e: Exception) { JSONObject() }
@@ -333,6 +398,31 @@ object McuAiClient {
     }
 
     private fun post(
+        baseUrl: String,
+        licenseKey: String,
+        deviceId: String,
+        mode: String,
+        board: String,
+        prompt: String,
+        code: String,
+        log: String,
+        lang: String,
+        withSelection: Boolean
+    ): McuAiResult {
+        // Failover: Render first, then Enzonic; the server that works stays the current one.
+        val cands = ServerFailover.order(baseUrl)
+        var last: McuAiResult = McuAiResult.Failure("NET_ERROR", "Network error")
+        for ((i, cand) in cands.withIndex()) {
+            val r = postOnce(cand, licenseKey, deviceId, mode, board, prompt, code, log, lang, withSelection)
+            last = r
+            if (r is McuAiResult.Failure && ServerFailover.isDownCode(r.code) && i < cands.lastIndex) continue
+            if (!(r is McuAiResult.Failure && ServerFailover.isDownCode(r.code))) ServerFailover.markGood(cand)
+            return r
+        }
+        return last
+    }
+
+    private fun postOnce(
         baseUrl: String,
         licenseKey: String,
         deviceId: String,
@@ -514,7 +604,7 @@ fun CodeStudioScreen(initialCode: String?, initialBoard: String?) {
     var aiPrompt by remember { mutableStateOf(prefs.getString("ai_prompt", null) ?: "") }
     var autoFix by remember { mutableStateOf(prefs.getBoolean("auto_fix", true)) }
     var serverUrl by remember {
-        mutableStateOf(prefs.getString("server_url", null)?.takeIf { it.isNotBlank() && !it.contains("voiceassistantfinal.onrender.com") && !it.contains("voiceassistantfinal.enzonic.dev") } ?: DEFAULT_SERVER_URL)
+        mutableStateOf(prefs.getString("server_url", null)?.takeIf { it.isNotBlank() && !it.contains("voiceassistantfinal.onrender.com") } ?: DEFAULT_SERVER_URL)
     }
     val licenseKey = remember { csLicenseKey() }
     val deviceId = remember { csDeviceId(defaultDeviceId) }
@@ -920,6 +1010,7 @@ fun CodeStudioScreen(initialCode: String?, initialBoard: String?) {
 
 CODE_STUDIO_ACTIVITY = CODE_STUDIO_ACTIVITY.replace('__DEFAULT_SERVER_URL__', DEFAULT_URL)
 
+write(os.path.join(SERVICE_DIR, 'ServerFailover.kt'), SERVER_FAILOVER)
 write(os.path.join(SERVICE_DIR, 'McuBoard.kt'), MCU_BOARD)
 write(os.path.join(SERVICE_DIR, 'McuCompileClient.kt'), MCU_COMPILE_CLIENT)
 write(os.path.join(SERVICE_DIR, 'McuAiClient.kt'), MCU_AI_CLIENT)
