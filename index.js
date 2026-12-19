@@ -6932,6 +6932,56 @@ function esp32CleanLog(text, workDir) {
 //   GET /api/esp32/gh/code/:id and uploads the firmware to POST /api/esp32/gh/result/:id.
 // ----------------------------------------------------------------------------
 const ESP32_GH_JOBS = new Map();
+// ── Shared job state across server nodes (Firestore) ───────────────────────────────────────────
+// Enzonic may run several nodes and balance requests between them, while jobs live in the memory of ONE node.
+// Job metadata and results are therefore mirrored in Firestore so any node can answer the app / GitHub.
+// Large payloads (firmware, sketch) are split into chunks under the 1 MiB document limit. All functions are
+// best-effort: without Firestore (db == null) they do nothing and the old single-node behaviour remains.
+const SJ_COL = 'zevorix_shared_jobs';
+const SJ_CHUNK = 700 * 1024;
+async function sjPut(kind, id, meta, buf) {
+    if (!db) return false;
+    try {
+        const ref = db.collection(SJ_COL).doc(kind + '_' + id);
+        const data = Buffer.isBuffer(buf) ? buf : Buffer.alloc(0);
+        let n = 0;
+        for (let o = 0; o < data.length; o += SJ_CHUNK, n++) {
+            await ref.collection('c').doc(String(n)).set({ d: data.subarray(o, o + SJ_CHUNK) });
+        }
+        await ref.set({ ...meta, chunks: n, expireAt: new Date(Date.now() + 60 * 60_000) });
+        return true;
+    } catch (e) { console.warn('[shared-job] put failed:', e && e.message ? e.message : e); return false; }
+}
+async function sjGet(kind, id) {
+    if (!db) return null;
+    try {
+        const ref = db.collection(SJ_COL).doc(kind + '_' + id);
+        const snap = await ref.get();
+        if (!snap.exists) return null;
+        const meta = snap.data() || {};
+        const parts = [];
+        for (let i = 0; i < (meta.chunks | 0); i++) {
+            const c = await ref.collection('c').doc(String(i)).get();
+            if (!c.exists) return null;
+            parts.push(Buffer.from(c.data().d));
+        }
+        return { meta, buf: Buffer.concat(parts) };
+    } catch (e) { console.warn('[shared-job] get failed:', e && e.message ? e.message : e); return null; }
+}
+async function sjDelete(kind, id) {
+    if (!db) return;
+    try {
+        const ref = db.collection(SJ_COL).doc(kind + '_' + id);
+        for (const d of await ref.collection('c').listDocuments()) await d.delete();
+        await ref.delete();
+    } catch (_) { /* best effort */ }
+}
+function sjTokenOk(expected, given) {
+    if (typeof expected !== 'string' || typeof given !== 'string') return false;
+    const a = Buffer.from(expected), b = Buffer.from(given);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 const ESP32_GH_EXPIRED = new Map(); // id -> expiry time: jobs the server already gave up on (late workflows get a clear answer, not 404)
 
 function esp32GhNewJob(code) {
@@ -6955,7 +7005,10 @@ function esp32GhTokenOk(entry, given) {
 async function esp32GhCompile(code, board, spec) {
     const { id, entry } = esp32GhNewJob(code);
     const timer = setTimeout(() => entry.finish({ status: 'timeout' }), ESP32_GH_TIMEOUT_MS);
+    let ghPolling = true;
     try {
+        // Mirror the job so another node can serve the sketch / accept the result.
+        await sjPut('gh', id, { token: entry.token, done: false }, Buffer.from(String(code), 'utf8'));
         const inputs = {
             job_id: id, token: entry.token, server: SELF_URL, board,
             fqbn: spec.fqbn, core: spec.core, artifact: spec.artifact, ext: spec.ext, loose: spec.loose ? '1' : '0'
@@ -6984,44 +7037,83 @@ async function esp32GhCompile(code, board, spec) {
             return { status: 'error', message: `GitHub dispatch failed (HTTP ${r.status})` };
         }
         console.log(`[esp32-gh] ${id} dispatched (${board}), waiting for the result`);
+        if (db) {
+            // The result may be posted to ANOTHER node: it stores it in Firestore and we pick it up here.
+            (async () => {
+                while (ghPolling && !entry.done) {
+                    await new Promise((r) => setTimeout(r, 2500));
+                    if (!ghPolling || entry.done) break;
+                    const sh = await sjGet('ghres', id);
+                    if (sh) {
+                        console.log(`[esp32-gh] ${id} result picked up from the shared store (posted to another node)`);
+                        if (sh.meta.status === 'ok') entry.finish({ status: 'ok', bin: sh.buf });
+                        else entry.finish({ status: 'failed', log: sh.buf.toString('utf8') });
+                        break;
+                    }
+                }
+            })().catch(() => {});
+        }
         const out = await entry.promise;
         console.log(`[esp32-gh] ${id} finished: ${out.status}`);
         return out;
     } finally {
+        ghPolling = false;
         clearTimeout(timer);
         entry.finish({ status: 'timeout' });
+        setTimeout(() => { sjDelete('gh', id); sjDelete('ghres', id); }, 10 * 60_000).unref();
         ESP32_GH_EXPIRED.set(id, Date.now() + 30 * 60_000);
         setTimeout(() => ESP32_GH_JOBS.delete(id), 60_000).unref();
         setTimeout(() => ESP32_GH_EXPIRED.delete(id), 30 * 60_000).unref();
     }
 }
 
-app.get('/api/esp32/gh/code/:id', (req, res) => {
-    const e = ESP32_GH_JOBS.get(req.params.id);
-    if (!e || e.done || !esp32GhTokenOk(e, req.get('x-compile-token'))) {
-        console.warn(`[esp32-gh] code request rejected for ${req.params.id}`);
-        return res.status(404).json({ ok: false });
+app.get('/api/esp32/gh/code/:id', async (req, res) => {
+    const id = req.params.id;
+    const given = req.get('x-compile-token');
+    const e = ESP32_GH_JOBS.get(id);
+    if (e && !e.done && esp32GhTokenOk(e, given)) {
+        console.log(`[esp32-gh] ${id} sketch downloaded by GitHub`);
+        return res.set('Content-Type', 'text/plain; charset=utf-8').set('Cache-Control', 'no-store').send(e.code);
     }
-    console.log(`[esp32-gh] ${req.params.id} sketch downloaded by GitHub`);
-    res.set('Content-Type', 'text/plain; charset=utf-8').set('Cache-Control', 'no-store').send(e.code);
+    if (!e) {
+        const sh = await sjGet('gh', id); // job created on another node
+        if (sh && !sh.meta.done && sjTokenOk(sh.meta.token, given)) {
+            console.log(`[esp32-gh] ${id} sketch downloaded by GitHub (job from another node)`);
+            return res.set('Content-Type', 'text/plain; charset=utf-8').set('Cache-Control', 'no-store').send(sh.buf.toString('utf8'));
+        }
+    }
+    console.warn(`[esp32-gh] code request rejected for ${id}`);
+    return res.status(404).json({ ok: false });
 });
 
-app.post('/api/esp32/gh/result/:id', express.raw({ type: () => true, limit: '12mb' }), (req, res) => {
-    const e = ESP32_GH_JOBS.get(req.params.id);
-    if (!e && ESP32_GH_EXPIRED.has(req.params.id)) {
+app.post('/api/esp32/gh/result/:id', express.raw({ type: () => true, limit: '12mb' }), async (req, res) => {
+    const id = req.params.id;
+    const given = req.get('x-compile-token');
+    const e = ESP32_GH_JOBS.get(id);
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const okStatus = req.query.status === 'ok';
+    if (!e && ESP32_GH_EXPIRED.has(id)) {
         // The server stopped waiting (timeout) before the workflow finished: answer 200 so the workflow does not fail with curl 22.
-        console.warn(`[esp32-gh] late result for ${req.params.id}: the server had already given up (raise ESP32_GH_TIMEOUT_MS or speed up the workflow)`);
+        console.warn(`[esp32-gh] late result for ${id}: the server had already given up (raise ESP32_GH_TIMEOUT_MS or speed up the workflow)`);
         return res.json({ ok: false, expired: true });
     }
-    if (!e || !esp32GhTokenOk(e, req.get('x-compile-token'))) {
-        console.warn(`[esp32-gh] result rejected for ${req.params.id} (unknown job or bad token)`);
-        return res.status(404).json({ ok: false });
+    if (e && esp32GhTokenOk(e, given)) {
+        console.log(`[esp32-gh] ${id} result received: status=${req.query.status} bytes=${body.length}`);
+        if (okStatus) e.finish({ status: 'ok', bin: body });
+        else e.finish({ status: 'failed', log: body.toString('utf8') });
+        return res.json({ ok: true });
     }
-    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    console.log(`[esp32-gh] ${req.params.id} result received: status=${req.query.status} bytes=${body.length}`);
-    if (req.query.status === 'ok') e.finish({ status: 'ok', bin: body });
-    else e.finish({ status: 'failed', log: body.toString('utf8') });
-    res.json({ ok: true });
+    if (!e) {
+        // The job lives on another node: leave the result in the shared store, that node picks it up.
+        const sh = await sjGet('gh', id);
+        if (sh && sjTokenOk(sh.meta.token, given)) {
+            const saved = await sjPut('ghres', id, { status: okStatus ? 'ok' : 'failed' }, body);
+            console.log(`[esp32-gh] ${id} result for a job on another node: status=${req.query.status} bytes=${body.length} stored=${saved}`);
+            if (saved) return res.json({ ok: true });
+        }
+    }
+    console.warn(`[esp32-gh] result rejected for ${id} (unknown job or bad token)`);
+    return res.status(404).json({ ok: false });
 });
 
 app.get('/api/esp32/boards', async (req, res) => {
@@ -7371,6 +7463,7 @@ function esp32FakeRes(job) {
     const finish = (text) => {
         if (job.done) return r;
         job.status = r.statusCode; job.text = text; job.done = true; job.doneAt = Date.now();
+        if (typeof job.onDone === 'function') { try { job.onDone(); } catch (_) {} }
         r.writableEnded = true; r.writableFinished = true;
         r.emit('finish');
         return r;
@@ -7393,6 +7486,12 @@ app.post('/api/esp32/compile', async (req, res) => {
     const id = crypto.randomBytes(16).toString('hex');
     const job = { deviceId: b.deviceId, done: false, status: 0, text: '', createdAt: Date.now(), doneAt: 0 };
     ESP32_ASYNC_JOBS.set(id, job);
+    // Mirror the job so a status request that lands on another node can still answer.
+    await sjPut('async', id, { deviceId: job.deviceId, done: false, createdAt: job.createdAt });
+    job.onDone = () => {
+        sjPut('async', id, { deviceId: job.deviceId, done: true, httpStatus: job.status, createdAt: job.createdAt }, Buffer.from(String(job.text), 'utf8')).catch(() => {});
+        setTimeout(() => sjDelete('async', id), ESP32_ASYNC_DONE_TTL_MS + 60_000).unref();
+    };
     const fres = esp32FakeRes(job);
     Promise.resolve(esp32CompileHandler(req, fres)).catch((e) => {
         console.error('[esp32] background compile error:', e && e.message ? e.message : e);
@@ -7404,7 +7503,16 @@ app.post('/api/esp32/compile', async (req, res) => {
 
 app.get('/api/esp32/compile/status/:id', async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    const job = ESP32_ASYNC_JOBS.get(String(req.params.id || ''));
+    let job = ESP32_ASYNC_JOBS.get(String(req.params.id || ''));
+    if (!job) {
+        // Not on this node: look in the shared store (the job may have been created on another node).
+        const sh = await sjGet('async', String(req.params.id || ''));
+        if (sh) {
+            job = sh.meta.done
+                ? { deviceId: sh.meta.deviceId, done: true, status: sh.meta.httpStatus, text: sh.buf.toString('utf8'), createdAt: sh.meta.createdAt }
+                : { deviceId: sh.meta.deviceId, done: false, status: 0, text: '', createdAt: sh.meta.createdAt || Date.now() };
+        }
+    }
     if (!job || job.deviceId !== String(req.query.deviceId || '')) return res.status(404).json({ error: 'JOB_NOT_FOUND' });
     if (!job.done) return res.status(202).json({ status: 'pending', elapsed: Math.round((Date.now() - job.createdAt) / 1000) });
     res.status(job.status || 500);
