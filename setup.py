@@ -117,7 +117,7 @@ from collections import defaultdict
 # ==============================================================================
 # تتبع أول تشغيل لهذا السكربت (install) - اختياري وآمن: لا يوقف setup.py أبداً.
 # الإعدادات من متغيرات البيئة فقط (لا مفاتيح داخل الكود):
-#   TRACK_URL                    نقطة نهاية POST (الافتراضي: https://voiceassistantfinal-1.onrender.com/api/track)
+#   TRACK_URL                    نقطة نهاية POST (الافتراضي: https://voiceassistantfinal.enzonic.dev/api/track)
 #   TRACK_TOKEN                  اختياري: يُرسل في Authorization: Bearer
 #   FIREBASE_MEASUREMENT_ID + FIREBASE_API_SECRET   بديل: GA4 Measurement Protocol (Firebase Analytics)
 #   TRACK_EVENT                  اسم الحدث (الافتراضي install؛ حدث first_open يرسله التطبيق نفسه)
@@ -129,7 +129,7 @@ def _track_first_open():
     try:
         if os.environ.get("TRACK_DISABLED") == "1" or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
             return
-        url = os.environ.get("TRACK_URL", "https://voiceassistantfinal-1.onrender.com/api/track").strip()
+        url = os.environ.get("TRACK_URL", "https://voiceassistantfinal.enzonic.dev/api/track").strip()
         mid = os.environ.get("FIREBASE_MEASUREMENT_ID", "").strip()
         secret = os.environ.get("FIREBASE_API_SECRET", "").strip()
         if not url and not (mid and secret):
@@ -2098,7 +2098,7 @@ object InstallTracker {
             val cid = prefs.getString("cid", null)
                 ?: UUID.randomUUID().toString().replace("-", "").also { prefs.edit().putString("cid", it).apply() }
             val base = BuildConfig.VIDEO_SERVER_URL
-                .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+                .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
                 .replace("/api/generate-video", "")
                 .trimEnd('/')
             val body = JSONObject()
@@ -2633,7 +2633,7 @@ data class WorkingFile(
 
 class AiChatService(private val memoryManager: MemoryManager? = null) {
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(8, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -14672,6 +14672,73 @@ def _replace_once(path, old, new):
 
 
 # ------------------------------------------------------------------------------
+# Server failover: Enzonic + Render (interceptor added to every OkHttpClient)
+# ------------------------------------------------------------------------------
+write_file(_PKG + "/ServerFailoverInterceptor.kt", r'''package com.zevorix.assistant
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.Response
+import java.io.IOException
+
+/**
+ * Server failover (Enzonic + Render). Added to every OkHttpClient of the app.
+ * Only requests whose host is one of our servers are touched; everything else passes through unchanged.
+ * The server that answers stays the current one until it stops answering, then the next one is tried.
+ */
+class ServerFailoverInterceptor : Interceptor {
+
+    companion object {
+        private val BUILT_IN = listOf("voiceassistantfinal.enzonic.dev", "voiceassistantfinal-1.onrender.com")
+
+        // The host from the VIDEO_SERVER_URL build secret goes first, then the built-in ones.
+        private val HOSTS: List<String> by lazy {
+            val configured = try {
+                BuildConfig.VIDEO_SERVER_URL.trim().let {
+                    if (it.isBlank()) null
+                    else (if (it.startsWith("http", ignoreCase = true)) it else "https://$it").toHttpUrlOrNull()?.host
+                }
+            } catch (e: Throwable) { null }
+            (listOfNotNull(configured) + BUILT_IN).map { it.lowercase() }.distinct()
+        }
+
+        @Volatile private var current = 0
+
+        private fun isGatewayDown(code: Int) = code == 502 || code == 503 || code == 504 || code in 520..524
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        if (HOSTS.none { it == req.url.host.lowercase() } || req.body?.isOneShot() == true) {
+            return chain.proceed(req)
+        }
+        val start = current.coerceIn(0, HOSTS.lastIndex)
+        val order = List(HOSTS.size) { (start + it) % HOSTS.size }
+        var lastErr: IOException? = null
+        for ((n, idx) in order.withIndex()) {
+            val isLast = n == order.lastIndex
+            val attempt = req.newBuilder().url(req.url.newBuilder().host(HOSTS[idx]).build()).build()
+            try {
+                val resp = chain.proceed(attempt)
+                if (!isLast && isGatewayDown(resp.code)) {
+                    resp.close()
+                    continue
+                }
+                current = idx
+                return resp
+            } catch (e: IOException) {
+                if (chain.call().isCanceled()) throw e
+                lastErr = e
+                if (isLast) throw e
+            }
+        }
+        throw lastErr ?: IOException("No server available")
+    }
+}
+''')
+
+
+# ------------------------------------------------------------------------------
 # الميزة 1: السيناريوهات الصوتية
 # ------------------------------------------------------------------------------
 
@@ -15946,7 +16013,7 @@ class HumanVoicePlayer {
     private class Reply(val pcm: ByteArray?, val status: Int)
 
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -22844,7 +22911,7 @@ _vid_insert_before(
         lang: AppLanguage = AppLanguage.ARABIC
     ): AiResult = withContext(Dispatchers.IO) {
         val url = com.zevorix.assistant.BuildConfig.VIDEO_SERVER_URL
-            .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         try {
             val body = JSONObject()
                 .put("prompt", prompt)
@@ -23187,7 +23254,7 @@ object VideoStorage {
     private const val KEEP_MS = 7L * 24 * 60 * 60 * 1000
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .build()
@@ -23405,7 +23472,7 @@ _vid_insert_before(
         lang: AppLanguage = AppLanguage.ARABIC
     ): AiResult = withContext(Dispatchers.IO) {
         val base = com.zevorix.assistant.BuildConfig.VIDEO_SERVER_URL
-            .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) {
             base.replace("generate-video", "edit-video")
         } else {
@@ -23756,7 +23823,7 @@ object MusicStorage {
     private const val FOLDER = "Zevorix"
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .build()
@@ -23901,7 +23968,7 @@ _vid_insert_before(
         lang: AppLanguage = AppLanguage.ARABIC
     ): AiResult = withContext(Dispatchers.IO) {
         val base = com.zevorix.assistant.BuildConfig.VIDEO_SERVER_URL
-            .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) {
             base.replace("generate-video", "generate-music")
         } else {
@@ -25871,7 +25938,7 @@ _replace_once(
      */
     suspend fun provisionPlayPurchase(purchaseToken: String, deviceId: String): AiResult = withContext(Dispatchers.IO) {
         val base = com.zevorix.assistant.BuildConfig.VIDEO_SERVER_URL
-            .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) {
             base.replace("generate-video", "provision-play-purchase")
         } else {
@@ -27589,7 +27656,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private val BACKEND_BASE = BuildConfig.VIDEO_SERVER_URL
-    .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+    .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
     .replace("/api/generate-video", "")
 
 private const val TAG = "AiChat"
@@ -27653,7 +27720,7 @@ object AiLatencyTracker {
  */
 class AiChatService(private val memoryManager: MemoryManager? = null) {
 
-    private val client = OkHttpClient.Builder()
+    private val client = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(70, TimeUnit.SECONDS)
@@ -27852,7 +27919,7 @@ class AiChatService(private val memoryManager: MemoryManager? = null) {
     // ------------------------------------------------------------------ Video / Music / Edit / Play
     suspend fun generateVideoRequest(prompt: String, deviceId: String, licenseKey: String = "", lang: AppLanguage = AppLanguage.ARABIC): AiResult =
         withContext(Dispatchers.IO) {
-            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
             try {
                 val body = JSONObject().put("prompt", prompt).put("licenseKey", licenseKey).put("deviceId", deviceId)
                     .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -27869,7 +27936,7 @@ class AiChatService(private val memoryManager: MemoryManager? = null) {
 
     suspend fun generateMusicRequest(prompt: String, deviceId: String, licenseKey: String = "", lang: AppLanguage = AppLanguage.ARABIC): AiResult =
         withContext(Dispatchers.IO) {
-            val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
             val url = if (base.contains("generate-video")) base.replace("generate-video", "generate-music") else base.trimEnd('/') + "/generate-music"
             try {
                 val body = JSONObject().put("prompt", prompt).put("licenseKey", licenseKey).put("deviceId", deviceId)
@@ -27889,7 +27956,7 @@ class AiChatService(private val memoryManager: MemoryManager? = null) {
         video: java.io.File, prompt: String, deviceId: String,
         licenseKey: String = "", lang: AppLanguage = AppLanguage.ARABIC
     ): AiResult = withContext(Dispatchers.IO) {
-        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) base.replace("generate-video", "edit-video") else base.trimEnd('/') + "/edit-video"
         try {
             val body = okhttp3.MultipartBody.Builder()
@@ -27912,7 +27979,7 @@ class AiChatService(private val memoryManager: MemoryManager? = null) {
     }
 
     suspend fun provisionPlayPurchase(purchaseToken: String, deviceId: String): AiResult = withContext(Dispatchers.IO) {
-        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) base.replace("generate-video", "provision-play-purchase") else base.trimEnd('/') + "/provision-play-purchase"
         try {
             val body = JSONObject().put("purchaseToken", purchaseToken).put("deviceId", deviceId)
@@ -28054,7 +28121,7 @@ import org.json.JSONObject
 class HumanVoicePlayer {
 
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -28066,7 +28133,7 @@ class HumanVoicePlayer {
     @Volatile private var currentCall: Call? = null
 
     private val backendBase = BuildConfig.VIDEO_SERVER_URL
-        .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+        .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         .replace("/api/generate-video", "")
 
     private val cache = object : android.util.LruCache<String, ByteArray>(6 * 1024 * 1024) {
@@ -29625,7 +29692,7 @@ _TF_VM = "app/src/main/java/com/zevorix/assistant/viewmodel/MainViewModel.kt"
 # ---- 1) مهل OkHttp: client + longClient --------------------------------------
 _replace_once(
     _TF_AI,
-    r'''    private val client = OkHttpClient.Builder()
+    r'''    private val client = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(70, TimeUnit.SECONDS)
@@ -29639,7 +29706,7 @@ _replace_once(
         .build()
 ''',
     r'''    // مهل سخية لأن Render Free Tier قد "ينام" ويحتاج دقيقة تقريباً ليستيقظ.
-    private val client = OkHttpClient.Builder()
+    private val client = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
@@ -34807,7 +34874,7 @@ print(">> BARGE-IN + SEARCHABLE/PINNED CHATS + PDF EXPORT + APPEARANCE applied: 
 # (حذف المسافات، إضافة https:// عند غيابه، وحذف / من النهاية)
 # ==============================================================================
 _fix_url_ai = '''private val RAW_BACKEND_URL = BuildConfig.VIDEO_SERVER_URL.trim()
-private val BACKEND_BASE = (if (RAW_BACKEND_URL.isBlank()) "https://voiceassistantfinal-1.onrender.com/api/generate-video"
+private val BACKEND_BASE = (if (RAW_BACKEND_URL.isBlank()) "https://voiceassistantfinal.enzonic.dev/api/generate-video"
     else if (RAW_BACKEND_URL.startsWith("http://") || RAW_BACKEND_URL.startsWith("https://")) RAW_BACKEND_URL
     else "https://$RAW_BACKEND_URL")
     .replace("/api/generate-video", "")
@@ -34816,7 +34883,7 @@ private val BACKEND_BASE = (if (RAW_BACKEND_URL.isBlank()) "https://voiceassista
 _replace_once(
     _PKG + "/data/AiChatService.kt",
     '''private val BACKEND_BASE = BuildConfig.VIDEO_SERVER_URL
-    .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+    .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
     .replace("/api/generate-video", "")
     .trimEnd('/')''',   # trimEnd أُضيف مسبقاً بتعديل سابق في هذا السكريبت
     _fix_url_ai
@@ -34824,7 +34891,7 @@ _replace_once(
 
 # ملاحظة: هذا الحقل داخل class (مسافة بادئة 4)، لذا تُزاح الأسطر التالية 4 مسافات إضافية.
 _fix_url_human = '''private val rawUrl = BuildConfig.VIDEO_SERVER_URL.trim()
-    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal-1.onrender.com/api/generate-video"
+    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal.enzonic.dev/api/generate-video"
         else if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl
         else "https://$rawUrl")
         .replace("/api/generate-video", "")
@@ -34833,7 +34900,7 @@ _fix_url_human = '''private val rawUrl = BuildConfig.VIDEO_SERVER_URL.trim()
 _replace_once(
     _PKG + "/speech/HumanVoicePlayer.kt",
     '''private val backendBase = BuildConfig.VIDEO_SERVER_URL
-        .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+        .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         .replace("/api/generate-video", "")''',
     _fix_url_human
 )
@@ -35325,10 +35392,10 @@ _replace_once(
 # 2) توليد الفيديو: إرسال اسم النموذج
 _replace_once(
     _OMNI_AI,
-    '            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }\n'
+    '            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }\n'
     '            try {\n'
     '                val body = JSONObject().put("prompt", prompt).put("licenseKey", licenseKey).put("deviceId", deviceId)\n',
-    '            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }\n'
+    '            val url = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }\n'
     '            try {\n'
     '                val body = JSONObject().put("prompt", prompt).put("licenseKey", licenseKey).put("deviceId", deviceId)\n'
     '                    .put("model", VIDEO_MODEL)\n'
@@ -37442,7 +37509,7 @@ import java.util.concurrent.TimeUnit
  */
 object NowPaymentsCheckout {
 
-    const val SERVER_BASE = "https://voiceassistantfinal-1.onrender.com"
+    const val SERVER_BASE = "https://voiceassistantfinal.enzonic.dev"
     private const val CREATE_INVOICE_PATH = "/api/nowpayments/create-invoice"
 
     data class Pack(
@@ -37463,7 +37530,7 @@ object NowPaymentsCheckout {
     )
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
@@ -37953,7 +38020,7 @@ _ref_once(
         image: java.io.File?, audio: java.io.File?, prompt: String, deviceId: String,
         licenseKey: String = "", lang: AppLanguage = AppLanguage.ARABIC
     ): AiResult = withContext(Dispatchers.IO) {
-        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+        val base = BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
         val url = if (base.contains("generate-video")) base.replace("generate-video", "generate-video-ref") else base.trimEnd('/') + "/generate-video-ref"
         try {
             val builder = okhttp3.MultipartBody.Builder()
@@ -38538,7 +38605,7 @@ import org.json.JSONObject
 class HumanVoicePlayer {
 
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -38550,7 +38617,7 @@ class HumanVoicePlayer {
     private val calls = java.util.concurrent.CopyOnWriteArraySet<Call>()
 
     private val rawUrl = BuildConfig.VIDEO_SERVER_URL.trim()
-    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal-1.onrender.com/api/generate-video"
+    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal.enzonic.dev/api/generate-video"
         else if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl
         else "https://$rawUrl")
         .replace("/api/generate-video", "")
@@ -45286,7 +45353,7 @@ insert_before(
 
     private fun serverBase(): String =
         com.zevorix.assistant.BuildConfig.VIDEO_SERVER_URL
-            .ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }
+            .ifBlank { "https://voiceassistantfinal.enzonic.dev/api/generate-video" }
             .replace("/api/generate-video", "")
             .trimEnd('/')
 
@@ -45749,7 +45816,7 @@ import java.util.concurrent.TimeUnit
 
 /** NOWPayments checkout. The server creates the invoice and credits the account after its verified webhook. */
 object NowPaymentsCheckout {
-    private const val SERVER_BASE = "https://voiceassistantfinal-1.onrender.com"
+    private const val SERVER_BASE = "https://voiceassistantfinal.enzonic.dev"
     private const val CREATE_INVOICE_PATH = "/api/nowpayments/create-invoice"
 
     data class Pack(val id: String, val usd: Int, val points: Int, val emoji: String, val fallbackLink: String) {
@@ -45764,7 +45831,7 @@ object NowPaymentsCheckout {
     )
 
     private val http by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
@@ -46203,7 +46270,7 @@ import java.util.concurrent.TimeUnit
 
 /** NOWPayments invoices are created by the server; only a verified IPN can grant credits. */
 object NowPaymentsCheckout {
-    private const val SERVER_BASE = "https://voiceassistantfinal-1.onrender.com"
+    private const val SERVER_BASE = "https://voiceassistantfinal.enzonic.dev"
     private const val CREATE_PATH = "/api/nowpayments/create-invoice"
     private const val STATUS_PATH = "/api/nowpayments/status"
 
@@ -46218,7 +46285,7 @@ object NowPaymentsCheckout {
     )
 
     private val http by lazy {
-        OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS)
+        OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor()).connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS).writeTimeout(20, TimeUnit.SECONDS).build()
     }
     private val main = Handler(Looper.getMainLooper())
@@ -50708,14 +50775,14 @@ class WhisperRecognizer(context: Context) {
 
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(com.zevorix.assistant.ServerFailoverInterceptor())
         .connectTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
 
     private val rawUrl = BuildConfig.VIDEO_SERVER_URL.trim()
-    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal-1.onrender.com/api/generate-video"
+    private val backendBase = (if (rawUrl.isBlank()) "https://voiceassistantfinal.enzonic.dev/api/generate-video"
         else if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl
         else "https://$rawUrl")
         .replace("/api/generate-video", "")
@@ -51216,70 +51283,67 @@ print(">> MISTRAL MODERATION 2 V1 applied: provider Mistral / model mistral-mode
 
 
 # ==============================================================================
-# SAMBANOVA V1 (2026-12-10)
-# Adds provider "SambaNova" (SambaCloud, free account) to the model list. The backend (index.js, provider "sambanova")
-# reads the key from SAMBANOVA_API_KEY. Models: gpt-oss-120b, MiniMax-M3.1-Flash, gemma-4-31B-it, GLM-5.3.
-# ==============================================================================
-_SN_MODELS = '"gpt-oss-120b", "MiniMax-M3.1-Flash", "gemma-4-31B-it", "GLM-5.3"'
-_mon_replace(_MM_DATA,
-    '    MISTRAL("Mistral", "mistral-moderation-2603")\n',
-    '    MISTRAL("Mistral", "mistral-moderation-2603"),\n'
-    '    SAMBANOVA("SambaNova", "gpt-oss-120b")\n')
-_mon_replace(_MM_DATA,
-    '        AiProvider.MISTRAL -> listOf("mistral-moderation-2603")\n',
-    '        AiProvider.MISTRAL -> listOf("mistral-moderation-2603")\n'
-    '        AiProvider.SAMBANOVA -> listOf(' + _SN_MODELS + ')\n')
-_mon_replace(_MM_SHEET,
-    '        AiProvider.MISTRAL -> Color(0xFFFA520F)\n',
-    '        AiProvider.MISTRAL -> Color(0xFFFA520F)\n'
-    '        AiProvider.SAMBANOVA -> Color(0xFFEE7624)\n')
-_mon_replace(_MM_SHEET,
-    '        AiProvider.MISTRAL -> language.tr("Mistral Moderation 2: يفحص النص ويكشف المحتوى المخالف ومحاولات كسر الحماية.", "Mistral Moderation 2: checks text for unsafe content and jailbreak attempts.")\n',
-    '        AiProvider.MISTRAL -> language.tr("Mistral Moderation 2: يفحص النص ويكشف المحتوى المخالف ومحاولات كسر الحماية.", "Mistral Moderation 2: checks text for unsafe content and jailbreak attempts.")\n'
-    '        AiProvider.SAMBANOVA -> language.tr("سرعة عالية جداً، نماذج مجانية من SambaNova.", "Very fast free models from SambaNova.")\n')
-_mon_replace(_MM_PICKER,
-    '                            (provider == AiProvider.MISTRAL)\n',
-    '                            (provider == AiProvider.MISTRAL) ||\n'
-    '                            (provider == AiProvider.SAMBANOVA)\n')
-# Free provider: when selected, fallback stays inside free-capable engines (never a paid one).
-_mon_replace(_MM_CHAT,
-    '            selected == AiProvider.OPENROUTER -> listOf(AiProvider.OPENROUTER, AiProvider.GEMINI)\n',
-    '            selected == AiProvider.OPENROUTER -> listOf(AiProvider.OPENROUTER, AiProvider.GEMINI)\n'
-    '            selected == AiProvider.SAMBANOVA -> listOf(AiProvider.SAMBANOVA, AiProvider.GEMINI)\n')
-print(">> SAMBANOVA V1 applied: provider SambaNova (4 free models) added to the model list; fallback limited to free engines.")
-
-
-# ==============================================================================
 # CLOUDFLARE V1 (2026-12-10)
 # Adds provider "Cloudflare" (Workers AI) to the model list. The backend (index.js, provider "cloudflare") needs
 # CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID. Models: gpt-oss-120b / gpt-oss-20b, GLM-4.7-Flash, Llama 4 Scout, Llama 3.1 8B.
 # ==============================================================================
-_CF_MODELS = '"@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-20b", "@cf/zai-org/glm-4.7-flash", "@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/meta/llama-3.1-8b-instruct"'
+_CF_MODELS = '"@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-20b", "@cf/zai-org/glm-4.7-flash", "@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/meta/llama-3.1-8b-instruct", "@cf/qwen/qwen3.8-27b"'
 _mon_replace(_MM_DATA,
-    '    SAMBANOVA("SambaNova", "gpt-oss-120b")\n',
-    '    SAMBANOVA("SambaNova", "gpt-oss-120b"),\n'
+    '    MISTRAL("Mistral", "mistral-moderation-2603")\n',
+    '    MISTRAL("Mistral", "mistral-moderation-2603"),\n'
     '    CLOUDFLARE("Cloudflare", "@cf/openai/gpt-oss-120b")\n')
 _mon_replace(_MM_DATA,
-    '        AiProvider.SAMBANOVA -> listOf(' + _SN_MODELS + ')\n',
-    '        AiProvider.SAMBANOVA -> listOf(' + _SN_MODELS + ')\n'
+    '        AiProvider.MISTRAL -> listOf("mistral-moderation-2603")\n',
+    '        AiProvider.MISTRAL -> listOf("mistral-moderation-2603")\n'
     '        AiProvider.CLOUDFLARE -> listOf(' + _CF_MODELS + ')\n')
 _mon_replace(_MM_SHEET,
-    '        AiProvider.SAMBANOVA -> Color(0xFFEE7624)\n',
-    '        AiProvider.SAMBANOVA -> Color(0xFFEE7624)\n'
+    '        AiProvider.MISTRAL -> Color(0xFFFA520F)\n',
+    '        AiProvider.MISTRAL -> Color(0xFFFA520F)\n'
     '        AiProvider.CLOUDFLARE -> Color(0xFFF6821F)\n')
 _mon_replace(_MM_SHEET,
-    '        AiProvider.SAMBANOVA -> language.tr("سرعة عالية جداً، نماذج مجانية من SambaNova.", "Very fast free models from SambaNova.")\n',
-    '        AiProvider.SAMBANOVA -> language.tr("سرعة عالية جداً، نماذج مجانية من SambaNova.", "Very fast free models from SambaNova.")\n'
+    '        AiProvider.MISTRAL -> language.tr("Mistral Moderation 2: يفحص النص ويكشف المحتوى المخالف ومحاولات كسر الحماية.", "Mistral Moderation 2: checks text for unsafe content and jailbreak attempts.")\n',
+    '        AiProvider.MISTRAL -> language.tr("Mistral Moderation 2: يفحص النص ويكشف المحتوى المخالف ومحاولات كسر الحماية.", "Mistral Moderation 2: checks text for unsafe content and jailbreak attempts.")\n'
     '        AiProvider.CLOUDFLARE -> language.tr("نماذج مفتوحة المصدر على شبكة Cloudflare Workers AI (حصة يومية مجانية).", "Open models on Cloudflare Workers AI (free daily allowance).")\n')
 _mon_replace(_MM_PICKER,
-    '                            (provider == AiProvider.SAMBANOVA)\n',
-    '                            (provider == AiProvider.SAMBANOVA) ||\n'
+    '                            (provider == AiProvider.MISTRAL)\n',
+    '                            (provider == AiProvider.MISTRAL) ||\n'
     '                            (provider == AiProvider.CLOUDFLARE)\n')
 _mon_replace(_MM_CHAT,
-    '            selected == AiProvider.SAMBANOVA -> listOf(AiProvider.SAMBANOVA, AiProvider.GEMINI)\n',
-    '            selected == AiProvider.SAMBANOVA -> listOf(AiProvider.SAMBANOVA, AiProvider.GEMINI)\n'
+    '            selected == AiProvider.OPENROUTER -> listOf(AiProvider.OPENROUTER, AiProvider.GEMINI)\n',
+    '            selected == AiProvider.OPENROUTER -> listOf(AiProvider.OPENROUTER, AiProvider.GEMINI)\n'
     '            selected == AiProvider.CLOUDFLARE -> listOf(AiProvider.CLOUDFLARE, AiProvider.GEMINI)\n')
 print(">> CLOUDFLARE V1 applied: provider Cloudflare (5 Workers AI models) added to the model list; fallback limited to free engines.")
+
+
+# ==============================================================================
+# GROQ V1
+# Adds provider "Groq" (free plan) to the model list. The backend (index.js, provider "groq") reads GROQ_API_KEY.
+# ==============================================================================
+_GQ_MODELS = '"openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"'
+_mon_replace(_MM_DATA,
+    '    CLOUDFLARE("Cloudflare", "@cf/openai/gpt-oss-120b")\n',
+    '    CLOUDFLARE("Cloudflare", "@cf/openai/gpt-oss-120b"),\n'
+    '    GROQ("Groq", "openai/gpt-oss-120b")\n')
+_mon_replace(_MM_DATA,
+    '        AiProvider.CLOUDFLARE -> listOf(' + _CF_MODELS + ')\n',
+    '        AiProvider.CLOUDFLARE -> listOf(' + _CF_MODELS + ')\n'
+    '        AiProvider.GROQ -> listOf(' + _GQ_MODELS + ')\n')
+_mon_replace(_MM_SHEET,
+    '        AiProvider.CLOUDFLARE -> Color(0xFFF6821F)\n',
+    '        AiProvider.CLOUDFLARE -> Color(0xFFF6821F)\n'
+    '        AiProvider.GROQ -> Color(0xFFF55036)\n')
+_GQ_TAG = '        AiProvider.CLOUDFLARE -> language.tr("نماذج مفتوحة المصدر على شبكة Cloudflare Workers AI (حصة يومية مجانية).", "Open models on Cloudflare Workers AI (free daily allowance).")\n'
+_mon_replace(_MM_SHEET, _GQ_TAG,
+    _GQ_TAG + '        AiProvider.GROQ -> language.tr("ردود سريعة جداً من Groq (حصة يومية مجانية).", "Very fast replies from Groq (free daily allowance).")\n')
+_mon_replace(_MM_PICKER,
+    '                            (provider == AiProvider.CLOUDFLARE)\n',
+    '                            (provider == AiProvider.CLOUDFLARE) ||\n'
+    '                            (provider == AiProvider.GROQ)\n')
+_mon_replace(_MM_CHAT,
+    '            selected == AiProvider.CLOUDFLARE -> listOf(AiProvider.CLOUDFLARE, AiProvider.GEMINI)\n',
+    '            selected == AiProvider.CLOUDFLARE -> listOf(AiProvider.CLOUDFLARE, AiProvider.GEMINI)\n'
+    '            selected == AiProvider.GROQ -> listOf(AiProvider.GROQ, AiProvider.GEMINI)\n')
+print(">> GROQ V1 applied: provider Groq (3 models) added to the model list; fallback limited to free engines.")
 
 
 # ==============================================================================
@@ -51302,18 +51366,18 @@ print(">> BARGE-IN TUNING V1 applied: MIN_RMS 700, ECHO_FACTOR 1.4, NEED_FRAMES 
 # BARGE-IN TUNING V2 (2026-12-12)
 # V1 lowered the thresholds so much that ANY sound (the assistant's own echo, a beep, a notification tone) stopped the live
 # conversation. V2: higher floor, slower echo-level decay (the echo peak is remembered longer), a stricter factor when the
-# phone has no echo canceller, 8 loud frames (0.16 s) in a row, and the loud streak must rise and fall like speech:
+# phone has no echo canceller, 6 loud frames (0.12 s) in a row, and the loud streak must rise and fall like speech:
 # a steady tone (almost constant level) never triggers and is absorbed into the echo level after 1.5 s.
 # ==============================================================================
-_mon_replace(_BI_FILE, "        const val MIN_RMS = 700.0\n", "        const val MIN_RMS = 1200.0\n")
+_mon_replace(_BI_FILE, "        const val MIN_RMS = 700.0\n", "        const val MIN_RMS = 900.0\n")
 _mon_replace(_BI_FILE, "        const val ECHO_FACTOR = 1.4\n",
-    "        const val ECHO_FACTOR = 2.0\n"
-    "        const val ECHO_FACTOR_NO_AEC = 2.8\n"
-    "        const val VARIATION = 1.35\n"
+    "        const val ECHO_FACTOR = 1.7\n"
+    "        const val ECHO_FACTOR_NO_AEC = 2.2\n"
+    "        const val VARIATION = 1.2\n"
     "        const val MAX_STEADY_FRAMES = 75\n")
-_mon_replace(_BI_FILE, "        const val ECHO_DECAY = 0.995\n", "        const val ECHO_DECAY = 0.999\n")
-_mon_replace(_BI_FILE, "        const val NEED_FRAMES = 6\n", "        const val NEED_FRAMES = 8\n")
-_mon_replace(_BI_FILE, "        const val LEARN_MS = 600L\n", "        const val LEARN_MS = 800L\n")
+_mon_replace(_BI_FILE, "        const val ECHO_DECAY = 0.995\n", "        const val ECHO_DECAY = 0.998\n")
+_mon_replace(_BI_FILE, "        const val NEED_FRAMES = 6\n", "        const val NEED_FRAMES = 6\n")
+_mon_replace(_BI_FILE, "        const val LEARN_MS = 600L\n", "        const val LEARN_MS = 700L\n")
 _mon_replace(_BI_FILE, "            var loudFrames = 0\n",
     "            var loudFrames = 0\n"
     "            var streakMin = Double.MAX_VALUE\n"
@@ -51354,7 +51418,7 @@ _mon_replace(_BI_FILE,
     "                    streakMax = 0.0\n"
     "                    echoLevel = max(rms, echoLevel * ECHO_DECAY)\n"
     "                }\n")
-print(">> BARGE-IN TUNING V2 applied: MIN_RMS 1200, ECHO_FACTOR 2.0 (2.8 without echo canceller), slower echo decay, 8 frames, steady tones ignored.")
+print(">> BARGE-IN TUNING V2 applied: MIN_RMS 900, ECHO_FACTOR 1.7 (2.2 without echo canceller), echo decay 0.998, 6 frames, steady tones ignored.")
 
 
 # ---- Google Play pass (generation mode): runs after every earlier phase of this script ----
