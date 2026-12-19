@@ -6241,6 +6241,71 @@ app.get('/api/places/roman-roads', (req, res) => {
 });
 console.log('🛣️ Roman roads (Itiner-e): loads on first request');
 
+// ============================================================================
+// ESRI WORLD IMAGERY + WORLD HILLSHADE through ArcGIS Location Platform (official, licensed access).
+//   GET /api/esri-sat/session?deviceId=<id>&pkg=<applicationId>  -> { tiles: "<url with {z}/{y}/{x}>", expiresAt }
+//   GET /api/esri-hill/session?deviceId=<id>&pkg=<applicationId> -> same, for the hillshade layer
+// Credentials live ONLY on this server (env vars), choose one:
+//   ESRI_CLIENT_ID + ESRI_CLIENT_SECRET  (OAuth app credentials: the app receives a temporary token, preferred)
+//   ESRI_API_KEY                         (long-lived API key, simplest; shared with the app inside the tile URL)
+// Optional paid gate: ESRI_REQUIRE_PRO=1 limits these layers to device ids listed in ESRI_PRO_DEVICE_IDS (comma list)
+// until a real entitlement check is connected in esriAccessOk().
+// Attribution shown by the app: "Esri, Maxar, Earthstar Geographics, and the GIS User Community".
+// ============================================================================
+const ESRI_CLIENT_ID = (process.env.ESRI_CLIENT_ID || '').trim();
+const ESRI_CLIENT_SECRET = (process.env.ESRI_CLIENT_SECRET || '').trim();
+const ESRI_API_KEY = (process.env.ESRI_API_KEY || '').trim();
+const ESRI_TOKEN_URL = 'https://www.arcgis.com/sharing/rest/oauth2/token';
+const ESRI_REQUIRE_PRO = process.env.ESRI_REQUIRE_PRO === '1';
+const ESRI_PRO_DEVICES = new Set((process.env.ESRI_PRO_DEVICE_IDS || '').split(',').map(s => s.trim()).filter(Boolean));
+let esriToken = null;   // { value, expiresAt }
+
+function esriConfigured() { return !!((ESRI_CLIENT_ID && ESRI_CLIENT_SECRET) || ESRI_API_KEY); }
+function esriAccessOk(deviceId) { return !ESRI_REQUIRE_PRO || ESRI_PRO_DEVICES.has(deviceId); }
+
+async function getEsriToken() {
+    if (ESRI_CLIENT_ID && ESRI_CLIENT_SECRET) {
+        if (esriToken && Date.now() < esriToken.expiresAt - 10 * 60_000) return esriToken;
+        const r = await fetchWithTimeout(ESRI_TOKEN_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ client_id: ESRI_CLIENT_ID, client_secret: ESRI_CLIENT_SECRET, grant_type: 'client_credentials', f: 'json' }).toString()
+        }, 20_000);
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.access_token) {
+            const why = j && j.error ? JSON.stringify(j.error).slice(0, 200) : 'HTTP ' + r.status;
+            throw new Error('Esri token request failed: ' + why);
+        }
+        esriToken = { value: j.access_token, expiresAt: Date.now() + (Number(j.expires_in) || 7200) * 1000 };
+        return esriToken;
+    }
+    return { value: ESRI_API_KEY, expiresAt: Date.now() + 24 * 3600 * 1000 };
+}
+
+function registerEsriLayer(key, serviceUrl) {
+    const limiter = new RateLimiter(20, 60_000, key + '-session');
+    app.get(`/api/${key}/session`, async (req, res) => {
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Cache-Control', 'no-store');
+        if (!esriConfigured()) return res.status(503).json({ error: 'Layer not configured' });
+        const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+        const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+        if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+        if (!limiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+        if (!esriAccessOk(deviceId)) return res.status(402).json({ error: 'Pro required' });
+        try {
+            const t = await getEsriToken();
+            return res.json({ tiles: `${serviceUrl}/tile/{z}/{y}/{x}?token=${encodeURIComponent(t.value)}`, expiresAt: t.expiresAt });
+        } catch (e) {
+            console.warn(`[${key}] token failed:`, e.message);
+            return res.status(502).json({ error: 'Upstream error' });
+        }
+    });
+}
+registerEsriLayer('esri-sat', 'https://ibasemaps-api.arcgis.com/arcgis/rest/services/World_Imagery/MapServer');
+registerEsriLayer('esri-hill', 'https://ibasemaps-api.arcgis.com/arcgis/rest/services/Elevation/World_Hillshade/MapServer');
+console.log(`🛰️ Esri imagery + hillshade: credentials=${esriConfigured() ? '✓' : '✗ (set ESRI_CLIENT_ID+ESRI_CLIENT_SECRET or ESRI_API_KEY)'} proOnly=${ESRI_REQUIRE_PRO}`);
+
 console.log(`🐟 GFW trawler layer: token=${GFW_API_TOKEN ? '✓' : '✗ (set GFW_API_TOKEN)'}`);
 
 // AI-generated content reports (Google Play "AI-Generated Content" policy)
