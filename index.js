@@ -6474,9 +6474,15 @@ app.post('/api/delete-data', async (req, res) => {
 // 17. Circuit Lab — AI endpoint (uses handleChatCore directly, no loopback)
 // ============================================================================
 // ✅ تم إضافة الأنواع الميكانيكية هنا
-const CIRCUIT_MODES = new Set(['generate', 'explain', 'fix', 'arduino_code', 'generate_mechanical', 'explain_mechanical']);
+const CIRCUIT_MODES = new Set(['generate', 'explain', 'fix', 'arduino_code', 'generate_mechanical', 'explain_mechanical', 'agent', 'agent_mechanical']);
 
 function circuitSystemPrompt(mode, lang) {
+    if (mode === 'agent') {
+        return circuitSystemPrompt('generate', lang) +
+            ' AGENT MODE (overrides the output format above): you get JSON with a goal, the current comps and wires, and measurements from the simulator (null on round 1). ' +
+            'Reply with ONE JSON object: {"done":boolean,"report":"one short sentence in ' + (lang === 'en' ? 'English' : 'Arabic') + ' about what you changed or verified","comps":[...],"wires":[...]} with the FULL circuit using the same schema. ' +
+            'Set done=true only if the measurements prove the goal is met; otherwise change the circuit.';
+    }
     const language = lang === 'en' ? 'English' : 'Arabic';
     
     // ✅ إضافة برومبت المختبر الميكانيكي
@@ -6485,6 +6491,11 @@ function circuitSystemPrompt(mode, lang) {
                'Reply with ONE JSON object and nothing else (no markdown, no code fences). ' +
                'Schema: {"bodies":[{"type":"motor|gear|pulley|spring|ball|pendulum","x":100,"y":100,"size":30,"rpm":30,"k":60,"len":120}],"note":"short explanation in ' + language + '"}. ' +
                'x and y are screen coordinates (pixels). size is radius. rpm is motor speed. k is spring constant. len is pendulum or spring length.';
+    }
+    if (mode === 'agent_mechanical') {
+        return 'You are an autonomous mechanical-engineering agent inside a 2D mechanics simulator. ' +
+               'Follow the user message exactly. Reply with ONE JSON object and nothing else (no markdown, no code fences). ' +
+               'Write the short "report" sentence in ' + language + ' unless the goal is written in another language.';
     }
     if (mode === 'explain_mechanical') {
         return 'You are a physics teacher. Explain the given mechanical design (JSON with bodies) in ' + language + ', ' +
