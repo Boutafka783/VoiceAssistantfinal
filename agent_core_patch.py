@@ -215,6 +215,7 @@ app.get('/api/agent/tools', (req, res) => {
 app.post('/api/agent/step', async (req, res) => {
     const body = req.body || {};
     const { deviceId, licenseKey } = body;
+    if (licenseKey === 'POINTS_MODE' && isValidDeviceId(deviceId)) return res.status(402).json({ error: 'LICENSE_REQUIRED', reason: 'no_license' });
     if (!isValidDeviceId(deviceId) || !isAcceptedKey(licenseKey)) return res.status(400).json({ error: 'Invalid request' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
     const realKey = body._realLicenseKey;
@@ -365,8 +366,8 @@ object AgentService {
     suspend fun step(messages: List<Pair<String, String>>, stepNo: Int, lang: String): AgentStepResult = withContext(Dispatchers.IO) {
         val realKey = LicenseManager.getBackendKey()
         val freeMode = !PaymentConfigManager.isPaymentEnabled.value
-        val key = if (realKey.isNotEmpty()) realKey else if (freeMode) "FREE_MODE" else ""
-        if (key.isEmpty()) return@withContext AgentStepResult.Error("NOT_CONFIGURED", "no license")
+        // No local refusal: without a license the server decides (free mode / free models / LICENSE_REQUIRED).
+        val key = if (realKey.isNotEmpty()) realKey else if (freeMode) "FREE_MODE" else "POINTS_MODE"
         val did = CreditsManager.currentDeviceId()
         if (did.isEmpty()) return@withContext AgentStepResult.Error("NOT_CONFIGURED", "no device id")
 
