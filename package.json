@@ -4,7 +4,9 @@
   "description": "Zevorix AI backend",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test repo_agent.test.js",
+    "check": "node --check index.js && node --check repo_agent.js"
   },
   "engines": {
     "node": ">=18.17"
