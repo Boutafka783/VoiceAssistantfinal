@@ -23,10 +23,15 @@ def die(msg):
     sys.exit("agent_ui_patch: " + msg)
 
 
-def find_one(name):
+def find_one(name, sub=None):
+    """sub: اسم المجلد الأب المطلوب. ضروري لأن حزمة zevorix_bundle.sh تنسخ نسخة قديمة صغيرة من
+    MainViewModel.kt إلى جذر الحزمة (assistant/MainViewModel.kt) بجانب النسخة الحقيقية في viewmodel/."""
     hits = [p for p in glob.glob("app/src/main/java/**/" + name, recursive=True) if os.path.isfile(p)]
+    if sub:
+        hits = [p for p in hits if os.path.basename(os.path.dirname(p)) == sub]
     if len(hits) != 1:
-        die("%s: وجدت %d ملفاً (المتوقع 1) - شغّل الباتش من جذر المشروع بعد setup.py" % (name, len(hits)))
+        die("%s%s: وجدت %d ملفاً (المتوقع 1): %s - شغّل الباتش من جذر المشروع بعد setup.py"
+            % (sub + "/" if sub else "", name, len(hits), ", ".join(hits)))
     return hits[0]
 
 
@@ -38,6 +43,9 @@ def read(p):
 def write(p, s):
     with open(p, "w", encoding="utf-8", newline="\n") as f:
         f.write(s)
+
+
+PENDING = {}   # path -> new text; nothing is written until every anchor was found
 
 
 def replace_once(src, old, new, label):
@@ -56,7 +64,7 @@ find_one("AgentService.kt")
 # ---------------------------------------------------------------------------
 # 1) MainUiState.kt
 # ---------------------------------------------------------------------------
-p_state = find_one("MainUiState.kt")
+p_state = find_one("MainUiState.kt", "viewmodel")
 s = read(p_state)
 if MARK not in s:
     s = replace_once(
@@ -70,8 +78,7 @@ if MARK not in s:
         "    val agentConfirm: String? = null\n)",
         "MainUiState.showPaywall",
     )
-    write(p_state, s)
-    print(">> agent_ui: MainUiState.kt")
+    PENDING[p_state] = s
 
 # ---------------------------------------------------------------------------
 # 2) MainViewModel.kt
@@ -188,7 +195,7 @@ VM_MEMBERS = r'''    // ---------------- /* ZV-AGENT-UI V1 */ App agent --------
 
 '''
 
-p_vm = find_one("MainViewModel.kt")
+p_vm = find_one("MainViewModel.kt", "viewmodel")
 s = read(p_vm)
 if MARK not in s:
     # (a) الأعضاء: قبل openPaywall
@@ -205,8 +212,7 @@ if MARK not in s:
         "            if (parsed is ParsedCommand.Unknown) {\n                if (isImageRequest(text)) {\n",
         "MainViewModel.process Unknown branch",
     )
-    write(p_vm, s)
-    print(">> agent_ui: MainViewModel.kt")
+    PENDING[p_vm] = s
 
 # ---------------------------------------------------------------------------
 # 3) MainScreen.kt
@@ -243,7 +249,7 @@ DIALOG = r'''        // ZV-AGENT-UI V1: the agent asks before an expensive actio
         }
 '''
 
-p_screen = find_one("MainScreen.kt")
+p_screen = find_one("MainScreen.kt", "ui")
 s = read(p_screen)
 if MARK not in s:
     s = replace_once(s, "                                // APP_BUILDER_MENU_V1\n", MENU_ITEM + "                                // APP_BUILDER_MENU_V1\n", "MainScreen menu (APP_BUILDER_MENU_V1)")
@@ -253,7 +259,9 @@ if MARK not in s:
         DIALOG + "        val paymentOnForSheet by com.zevorix.assistant.data.PaymentConfigManager.isPaymentEnabled.collectAsStateWithLifecycle()\n",
         "MainScreen dialog (paymentOnForSheet)",
     )
-    write(p_screen, s)
-    print(">> agent_ui: MainScreen.kt")
+    PENDING[p_screen] = s
 
+for _p, _txt in PENDING.items():
+    write(_p, _txt)
+    print(">> agent_ui: wrote", _p)
 print(">> AGENT UI V1 applied")
