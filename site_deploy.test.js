@@ -167,3 +167,43 @@ test('daily limit per device', async () => {
     m.srv.close();
     assert.equal(fourth.body.error, 'DAILY_LIMIT');
 });
+
+test('auto: Cloudflare first, falls back to Netlify when Cloudflare fails', async () => {
+    const cf = await startMock((req, res) => send(res, 500, { success: false, errors: [{ message: 'boom' }] }));
+    const nl = await startMock((req, res, body) => {
+        if (req.method === 'GET' && req.url.startsWith('/sites/')) return send(res, 200, { id: 's1', ssl_url: 'https://fallback.netlify.app' });
+        if (req.url === '/sites/s1/deploys') return send(res, 200, { id: 'd1', required: [], state: 'ready' });
+        send(res, 200, {});
+    });
+    const { routes, charges, refunds } = load({ NETLIFY_TOKEN: 'T', NETLIFY_API_BASE: nl.base, CLOUDFLARE_API_TOKEN: 'C', CLOUDFLARE_ACCOUNT_ID: 'A', CLOUDFLARE_API_BASE: cf.base });
+    const out = await call(routes['/api/site/deploy'], good({ provider: 'auto', deviceId: 'device_auto01' }));
+    assert.equal(out.code, 200, JSON.stringify(out.body));
+    assert.equal(out.body.provider, 'netlify');
+    assert.ok(cf.calls.length > 0, 'Cloudflare must be tried first');
+    assert.equal(charges.length, 1);
+    assert.equal(refunds.length, 0);
+    cf.srv.close(); nl.srv.close();
+});
+
+test('auto: uses Cloudflare when it works, and omitted provider means auto', async () => {
+    const cf = await startMock((req, res, body) => {
+        const u = req.url;
+        if (req.method === 'GET' && u.endsWith('/upload-token')) return send(res, 200, { result: { jwt: 'J' } });
+        if (req.method === 'GET') return send(res, 200, { result: { subdomain: 'ok-site.pages.dev' } });
+        if (u === '/pages/assets/check-missing') return send(res, 200, { result: [] });
+        send(res, 200, { success: true, result: { id: 'x' } });
+    });
+    const nl = await startMock((req, res) => send(res, 500, {}));
+    const { routes } = load({ NETLIFY_TOKEN: 'T', NETLIFY_API_BASE: nl.base, CLOUDFLARE_API_TOKEN: 'C', CLOUDFLARE_ACCOUNT_ID: 'A', CLOUDFLARE_API_BASE: cf.base });
+    const body = good({ deviceId: 'device_auto02' }); delete body.provider;
+    const out = await call(routes['/api/site/deploy'], body);
+    assert.equal(out.body.provider, 'cloudflare', JSON.stringify(out.body));
+    assert.equal(out.body.url, 'https://ok-site.pages.dev');
+    assert.equal(nl.calls.length, 0, 'Netlify must not be touched');
+    cf.srv.close(); nl.srv.close();
+});
+
+test('auto: only Netlify configured -> Netlify; nothing configured -> SITE_NOT_CONFIGURED', async () => {
+    const { routes } = load({ NETLIFY_TOKEN: '', CLOUDFLARE_API_TOKEN: '', CLOUDFLARE_ACCOUNT_ID: '' });
+    assert.equal((await call(routes['/api/site/deploy'], good({ provider: 'auto' }))).body.error, 'SITE_NOT_CONFIGURED');
+});

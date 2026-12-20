@@ -9,7 +9,7 @@ website_patch.py  (WEBSITE_PATCH_V1)
     1) بطاقة رابعة «Website» في اختيار النظام المستهدف.
     2) قواعد وكيل البرمجة تتبدّل إلى «موقع ثابت» (صفحات HTML متعددة + SEO + استجابة للجوال، بدون window.AB ولا libs/).
     3) المعاينة داخل التطبيق تسمح بالتنقل بين صفحات الموقع.
-    4) أزرار جديدة في شاشة المشروع: «ZIP» (يُصدَّر محليًا بلا خادم) و«Netlify» و«Cloudflare» للنشر برابط حي.
+    4) أزرار جديدة في شاشة المشروع: «ZIP» (يُصدَّر محليًا بلا خادم) و«نشر الموقع» برابط حي (الخادم يجرّب Cloudflare أولًا ثم Netlify تلقائيًا).
     5) الرابط المنشور يُحفظ مع المشروع (فتح / نسخ) وإعادة النشر تحدّث نفس الموقع.
   الخادم (index.js، يُشغَّل مرة واحدة محليًا ثم يُرفع إلى GitHub/Render):
     6) المسار POST /api/site/deploy: يتحقق من الملفات، يخصم كريدت (إن وُجد ترخيص)، وينشر على Netlify أو Cloudflare Pages
@@ -176,7 +176,7 @@ object SiteDeployClient {
     private fun parse(status: Int, json: JSONObject, provider: String): SiteDeployResult {
         val url = json.optString("url")
         if (status in 200..299 && json.optBoolean("ok", false) && url.startsWith("https://")) {
-            return SiteDeployResult.Success(url, provider)
+            return SiteDeployResult.Success(url, json.optString("provider").ifBlank { provider })
         }
         val code = json.optString("error").ifBlank { "HTTP_$status" }
         return SiteDeployResult.Failure(code, json.optString("message"))
@@ -298,7 +298,7 @@ SCREEN_STATE_NEW = r'''    var savedFile by remember { mutableStateOf<AbSavedFil
 
 SCREEN_FUNCS = r'''    // WEBSITE_PATCH_V1 ---------------------------------------------------------------------------------------------
     fun siteErrorText(f: SiteDeployResult.Failure): String = when {
-        f.code == "SITE_NOT_CONFIGURED" -> tr("تعذّر النشر: هذا المزوّد غير مفعّل على الخادم بعد", "Could not publish: this provider is not enabled on the server yet")
+        f.code == "SITE_NOT_CONFIGURED" -> tr("تعذّر النشر: لم تُضبط مفاتيح Cloudflare أو Netlify على الخادم بعد", "Could not publish: no Cloudflare or Netlify keys are set on the server yet")
         f.code == "BAD_SITE" -> tr("تعذّر النشر: ملفات الموقع غير صالحة. ", "Could not publish: invalid site files. ") + f.message.take(160)
         f.code == "SITE_TOO_LARGE" -> tr("تعذّر النشر: حجم الموقع كبير جداً", "Could not publish: the site is too large")
         f.code == "SITE_BLOCKED" -> tr("تعذّر النشر: الصفحات التي فيها حقل كلمة مرور غير مسموحة", "Could not publish: pages with a password field are not allowed")
@@ -364,12 +364,12 @@ SCREEN_FUNCS = r'''    // WEBSITE_PATCH_V1 -------------------------------------
                     is SiteDeployResult.Success -> {
                         withContext(Dispatchers.IO) {
                             try {
-                                AbSiteStore.save(context, current.id, provider, r.url)
+                                AbSiteStore.save(context, current.id, r.provider, r.url)
                             } catch (e: Throwable) {
                                 // the link is still shown below; it just will not survive closing the project
                             }
                         }
-                        siteLinks = siteLinks + (provider to r.url)
+                        siteLinks = siteLinks + (r.provider to r.url)
                         status = tr("تم نشر الموقع: ", "Website published: ") + r.url
                     }
                     is SiteDeployResult.Failure -> status = siteErrorText(r)
@@ -395,8 +395,7 @@ SCREEN_SITE_ROW = r'''            if (abIsSite(cur.prompt)) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedButton(enabled = !busy, onClick = { exportSiteZip() }) { Text("\uD83D\uDCE6 ZIP") }
-                    Button(enabled = !busy, onClick = { deploySite("netlify") }) { Text("Netlify") }
-                    Button(enabled = !busy, onClick = { deploySite("cloudflare") }) { Text("Cloudflare") }
+                    Button(enabled = !busy, onClick = { deploySite("auto") }) { Text("\uD83C\uDF10 " + tr("نشر الموقع", "Publish")) }
                 }
                 siteLinks.forEach { (provider, link) ->
                     Row(
@@ -505,7 +504,7 @@ def patch_android(root):
                          '            )\n'
                          '            if (selectedPlatform == "iOS") Text(', 'iOS note')
         t = replace_once(t, 'else tr("الملفات جاهزة. جرّب المعاينة ثم اضغط «APK» لبناء الملف", "The files are ready. Try the preview, then tap APK to build the file")',
-                         'else if (selectedPlatform == "Website") tr("الموقع جاهز. جرّب المعاينة ثم انشره على Netlify أو Cloudflare أو صدّره ZIP", "The website is ready. Preview it, then publish it to Netlify or Cloudflare, or export a ZIP")\n'
+                         'else if (selectedPlatform == "Website") tr("الموقع جاهز. جرّب المعاينة ثم انشره بزر «نشر الموقع» أو صدّره ZIP", "The website is ready. Preview it, then publish it with the Publish button, or export a ZIP")\n'
                          '                        else tr("الملفات جاهزة. جرّب المعاينة ثم اضغط «APK» لبناء الملف", "The files are ready. Try the preview, then tap APK to build the file")',
                          'ready message')
         write(screen, t)
@@ -518,6 +517,7 @@ SERVER_BLOCK_JS = r'''// =======================================================
 //        -> { ok:true, url, provider, siteName }
 //   Env: NETLIFY_TOKEN (or NETLIFY_AUTH_TOKEN)                         -> enables provider "netlify"
 //        CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID                  -> enables provider "cloudflare" (token needs Pages:Edit)
+//        SITE_PROVIDER_ORDER (default "cloudflare,netlify"): provider "auto" tries them in this order and falls back to the next one on failure
 //        SITE_DEPLOY_COST (2) · SITE_MAX_DEPLOYS_PER_DAY (10) · SITE_MAX_FILES (12) · SITE_MAX_BYTES (5242880)
 //        SITE_ALLOW_PASSWORD_FORMS=1 (default: pages with a password field are refused, to stop phishing pages on your account)
 //        NETLIFY_API_BASE / CLOUDFLARE_API_BASE (tests only)
@@ -532,6 +532,8 @@ const SITE_MAX_PER_DAY   = Math.max(1, parseInt(process.env.SITE_MAX_DEPLOYS_PER
 const SITE_MAX_FILES     = Math.max(1, parseInt(process.env.SITE_MAX_FILES || '', 10) || 12);
 const SITE_MAX_BYTES     = Math.max(10_000, parseInt(process.env.SITE_MAX_BYTES || '', 10) || 5 * 1024 * 1024);
 const SITE_ALLOW_PW      = process.env.SITE_ALLOW_PASSWORD_FORMS === '1';
+const SITE_ORDER = (process.env.SITE_PROVIDER_ORDER || 'cloudflare,netlify').split(',').map(x => x.trim().toLowerCase()).filter((x, i, a) => (x === 'netlify' || x === 'cloudflare') && a.indexOf(x) === i);
+if (!SITE_ORDER.length) SITE_ORDER.push('cloudflare', 'netlify');
 const siteDeployLimiter  = new RateLimiter(4, 60_000, 'sitedeploy');
 const siteDailyCount     = new Map();   // deviceId -> { day, n }
 const SITE_EXT_OK = new Set(['html', 'htm', 'css', 'js', 'json', 'svg', 'txt', 'xml', 'webmanifest']);
@@ -726,9 +728,10 @@ app.post('/api/site/deploy', async (req, res) => {
     const { licenseKey, deviceId } = b;
     if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid device' });
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
-    const provider = typeof b.provider === 'string' ? b.provider.trim().toLowerCase() : '';
-    if (provider !== 'netlify' && provider !== 'cloudflare') return res.status(400).json({ error: 'BAD_PROVIDER' });
-    if (!siteProviderReady(provider)) return res.status(503).json({ error: 'SITE_NOT_CONFIGURED', provider });
+    const wanted = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim().toLowerCase() : 'auto';
+    if (wanted !== 'netlify' && wanted !== 'cloudflare' && wanted !== 'auto') return res.status(400).json({ error: 'BAD_PROVIDER' });
+    const candidates = wanted === 'auto' ? SITE_ORDER.filter(siteProviderReady) : (siteProviderReady(wanted) ? [wanted] : []);
+    if (!candidates.length) return res.status(503).json({ error: 'SITE_NOT_CONFIGURED', provider: wanted });
     const appId = typeof b.appId === 'string' ? b.appId.trim() : '';
     if (!/^[A-Za-z0-9]{3,30}$/.test(appId)) return res.status(400).json({ error: 'BAD_SITE', message: 'bad appId' });
     let files;
@@ -742,22 +745,26 @@ app.post('/api/site/deploy', async (req, res) => {
     const name = siteProjectName(b.title, deviceId, appId);
     let charge;
     try {
-        charge = await deductCredits(licenseKey, deviceId, SITE_DEPLOY_COST, 'sitedeploy', `${provider}: ${name}`.slice(0, 100));
+        charge = await deductCredits(licenseKey, deviceId, SITE_DEPLOY_COST, 'sitedeploy', `${candidates[0]}: ${name}`.slice(0, 100));
     } catch (e) {
         return sendTtsChargeError(res, e);
     }
     const creditJobId = (charge && charge.jobId) || null;
-    try {
-        const r = provider === 'netlify' ? await siteDeployNetlify(name, files) : await siteDeployCloudflare(name, files);
-        siteDailyBump(deviceId);
-        console.log(`[site] ${provider} ${r.siteName} deployed (${files.length} files)`);
-        res.set('Cache-Control', 'no-store').json({ ok: true, url: r.url, provider, siteName: r.siteName });
-    } catch (e) {
-        if (creditJobId) failJob(creditJobId, `sitedeploy failed (${provider})`).catch(() => {});
-        const code = (e && e.code) || 'DEPLOY_FAILED';
-        console.error(`[site] ${provider} ${name} failed:`, e && e.message ? e.message : e);
-        res.status((e && e.httpStatus) || 502).json({ error: code, message: String((e && e.message) || '').slice(0, 300), refunded: !!creditJobId });
+    let lastErr = null;
+    for (const provider of candidates) {                 // "auto": Cloudflare first, then Netlify (SITE_PROVIDER_ORDER)
+        try {
+            const r = provider === 'netlify' ? await siteDeployNetlify(name, files) : await siteDeployCloudflare(name, files);
+            siteDailyBump(deviceId);
+            console.log(`[site] ${provider} ${r.siteName} deployed (${files.length} files)`);
+            return res.set('Cache-Control', 'no-store').json({ ok: true, url: r.url, provider, siteName: r.siteName });
+        } catch (e) {
+            lastErr = e;
+            console.error(`[site] ${provider} ${name} failed:`, e && e.message ? e.message : e);
+        }
     }
+    if (creditJobId) failJob(creditJobId, `sitedeploy failed (${candidates.join('>')})`).catch(() => {});
+    const e = lastErr;
+    res.status((e && e.httpStatus) || 502).json({ error: (e && e.code) || 'DEPLOY_FAILED', message: String((e && e.message) || '').slice(0, 300), refunded: !!creditJobId });
 });
 // ============================================================================
 // /WEBSITE_PATCH_V1 (server)
