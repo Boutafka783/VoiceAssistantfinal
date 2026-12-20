@@ -215,7 +215,6 @@ app.get('/api/agent/tools', (req, res) => {
 app.post('/api/agent/step', async (req, res) => {
     const body = req.body || {};
     const { deviceId, licenseKey } = body;
-    if (licenseKey === 'POINTS_MODE' && isValidDeviceId(deviceId)) return res.status(402).json({ error: 'LICENSE_REQUIRED', reason: 'no_license' });
     if (!isValidDeviceId(deviceId) || !isAcceptedKey(licenseKey)) return res.status(400).json({ error: 'Invalid request' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
     const realKey = body._realLicenseKey;

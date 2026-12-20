@@ -544,8 +544,25 @@ app.post('/api/admin/owner-license', async (req, res) => {
             if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
             return res.status(401).json({ ok: false, error: 'unauthorized' });
         }
+        const deviceId = (req.body || {}).deviceId;
+        if (!isValidDeviceId(deviceId)) return res.status(400).json({ ok: false, error: 'invalid deviceId' });
+        if (!firebaseReady) return res.status(503).json({ ok: false, error: 'DB not ready' });
+        // The signature alone is not enough: credits are charged against licenses/{key} in Firestore, so the doc must exist.
+        const ownerCredits = Math.max(1, parseInt(process.env.OWNER_CREDITS || '', 10) || 1000000);
+        let key = null;
+        const existing = await db.collection('licenses').where('deviceId', '==', deviceId).limit(1).get();
+        if (!existing.empty) {
+            key = existing.docs[0].id;
+            if ((existing.docs[0].data().credits || 0) < ownerCredits) await existing.docs[0].ref.update({ credits: ownerCredits, owner: true });
+        } else {
+            key = generateLicenseKey();
+            await db.collection('licenses').doc(key).create({
+                deviceId, credits: ownerCredits, owner: true,
+                createdAt: admin.firestore.FieldValue.serverTimestamp()
+            });
+        }
         console.log('[admin] owner license issued');
-        return res.json({ ok: true, key: generateLicenseKey() });
+        return res.json({ ok: true, key });
     } catch (e) { return res.status(500).json({ ok: false, error: 'server error' }); }
 });
 app.get('/api/admin/stats', async (req, res) => {
@@ -8342,7 +8359,6 @@ app.get('/api/agent/tools', (req, res) => {
 app.post('/api/agent/step', async (req, res) => {
     const body = req.body || {};
     const { deviceId, licenseKey } = body;
-    if (licenseKey === 'POINTS_MODE' && isValidDeviceId(deviceId)) return res.status(402).json({ error: 'LICENSE_REQUIRED', reason: 'no_license' });
     if (!isValidDeviceId(deviceId) || !isAcceptedKey(licenseKey)) return res.status(400).json({ error: 'Invalid request' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
     const realKey = body._realLicenseKey;

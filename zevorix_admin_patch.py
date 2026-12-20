@@ -191,14 +191,17 @@ private fun fetchAdminStats(base: String, token: String, onDone: (Result<List<Ad
     }.start()
 }
 
-private fun fetchOwnerLicense(base: String, token: String, onDone: (Result<String>) -> Unit) {
+private fun fetchOwnerLicense(base: String, token: String, deviceId: String, onDone: (Result<String>) -> Unit) {
     Thread {
         val r = runCatching {
             val conn = URL(base.trim().trimEnd('/') + "/api/admin/owner-license").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 20000
             conn.readTimeout = 70000
+            conn.doOutput = true
             conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(JSONObject().put("deviceId", deviceId).toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
             conn.disconnect()
@@ -206,6 +209,7 @@ private fun fetchOwnerLicense(base: String, token: String, onDone: (Result<Strin
             if (code == 429) error("محاولات كثيرة، انتظر دقيقة ثم أعد المحاولة")
             if (code == 503) error("ADMIN_TOKEN غير مضبوط في الخادم")
             if (code == 404) error("المسار غير موجود: انشر index.js المحدَّث على الخادم")
+            if (code == 400) error("معرّف الجهاز غير جاهز بعد")
             if (code !in 200..299) error("خطأ من الخادم ($code)")
             JSONObject(body).optString("key").ifBlank { error("لم يرجع الخادم كوداً") }
         }
@@ -231,7 +235,7 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
         if (token.isBlank() || licBusy) return
         licBusy = true
         licMsg = null
-        fetchOwnerLicense(base, token) { res ->
+        fetchOwnerLicense(base, token, com.zevorix.assistant.data.CreditsManager.currentDeviceId()) { res ->
             licBusy = false
             res.onSuccess { key ->
                 val ok = com.zevorix.assistant.data.LicenseManager.grantLifetime(key)
