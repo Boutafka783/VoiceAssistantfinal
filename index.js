@@ -530,6 +530,24 @@ async function collectAuthSummary(app) {
     }
     return adminSummarize(times, total, active);
 }
+// OWNER_LICENSE_V1 — POST /api/admin/owner-license (Bearer ADMIN_TOKEN): returns a freshly signed license key for the owner's own device.
+app.post('/api/admin/owner-license', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set on the server' });
+        const now = Date.now();
+        const f = adminFails.get(req.ip);
+        if (f && now - f.t < 60000 && f.n >= 10) return res.status(429).json({ ok: false, error: 'too many attempts' });
+        const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+        const want = Buffer.from(ADMIN_TOKEN);
+        if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+            if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        console.log('[admin] owner license issued');
+        return res.json({ ok: true, key: generateLicenseKey() });
+    } catch (e) { return res.status(500).json({ ok: false, error: 'server error' }); }
+});
 app.get('/api/admin/stats', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {

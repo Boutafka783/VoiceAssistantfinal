@@ -191,6 +191,28 @@ private fun fetchAdminStats(base: String, token: String, onDone: (Result<List<Ad
     }.start()
 }
 
+private fun fetchOwnerLicense(base: String, token: String, onDone: (Result<String>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = URL(base.trim().trimEnd('/') + "/api/admin/owner-license").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 20000
+            conn.readTimeout = 70000
+            conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+            conn.disconnect()
+            if (code == 401) error("رمز المشرف غير صحيح")
+            if (code == 429) error("محاولات كثيرة، انتظر دقيقة ثم أعد المحاولة")
+            if (code == 503) error("ADMIN_TOKEN غير مضبوط في الخادم")
+            if (code == 404) error("المسار غير موجود: انشر index.js المحدَّث على الخادم")
+            if (code !in 200..299) error("خطأ من الخادم ($code)")
+            JSONObject(body).optString("key").ifBlank { error("لم يرجع الخادم كوداً") }
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
+    }.start()
+}
+
 @Composable
 private fun AdminStatsScreen(onClose: () -> Unit) {
     val ctx = LocalContext.current
@@ -201,6 +223,22 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
     var loading by remember { mutableStateOf(false) }
     var errMsg by remember { mutableStateOf<String?>(null) }
     var sections by remember { mutableStateOf<List<AdminSection>>(emptyList()) }
+    var licMsg by remember { mutableStateOf<String?>(null) }
+    var licBusy by remember { mutableStateOf(false) }
+
+    // Owner license: the server (ADMIN_TOKEN-protected) signs a key; the app verifies it (Ed25519) and stores it on this device only.
+    fun activateOwnerLicense() {
+        if (token.isBlank() || licBusy) return
+        licBusy = true
+        licMsg = null
+        fetchOwnerLicense(base, token) { res ->
+            licBusy = false
+            res.onSuccess { key ->
+                val ok = com.zevorix.assistant.data.LicenseManager.grantLifetime(key)
+                licMsg = if (ok) "تم تفعيل الترخيص الدائم على هذا الجهاز ✅" else "الكود رُفض: تحقق أن مفتاح الخادم يطابق المفتاح العام في التطبيق"
+            }.onFailure { e -> licMsg = e.message ?: "تعذّر الاتصال بالخادم" }
+        }
+    }
 
     fun load() {
         if (token.isBlank() || loading) return
@@ -241,6 +279,10 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
             }
             OutlinedButton(onClick = onClose) { Text("إغلاق") }
         }
+        OutlinedButton(onClick = { activateOwnerLicense() }, enabled = token.isNotBlank() && !licBusy, modifier = Modifier.fillMaxWidth()) {
+            Text(if (licBusy) "جارٍ التفعيل…" else "تفعيل ترخيص المالك على هذا الجهاز")
+        }
+        licMsg?.let { Text(it) }
         errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         sections.forEach { sec ->
             Card(Modifier.fillMaxWidth()) {
