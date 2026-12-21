@@ -217,6 +217,34 @@ private fun fetchOwnerLicense(base: String, token: String, deviceId: String, onD
     }.start()
 }
 
+private fun fetchOpenRouterCredits(base: String, token: String, onDone: (Result<String>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = URL(base.trim().trimEnd('/') + "/api/admin/openrouter-credits").openConnection() as HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 70000
+            conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+            conn.disconnect()
+            if (code == 401) error("رمز المشرف غير صحيح")
+            if (code == 429) error("محاولات كثيرة، انتظر دقيقة ثم أعد المحاولة")
+            if (code == 503) error("ADMIN_TOKEN غير مضبوط في الخادم")
+            if (code == 404) error("المسار غير موجود: انشر index.js المحدَّث على الخادم")
+            if (code !in 200..299) error("خطأ من الخادم ($code)")
+            val j = JSONObject(body)
+            if (!j.optBoolean("ok")) when (val e = j.optString("error")) {
+                "no_key" -> error("لا يوجد مفتاح OpenRouter في الخادم")
+                "key_rejected" -> error("المفتاح مرفوض: أضف OPENROUTER_MANAGEMENT_KEY في الخادم")
+                else -> error("تعذّر جلب الرصيد ($e)")
+            }
+            String.format(java.util.Locale.US, "المتبقي: $%.2f\nالمشحون: $%.2f\nالمستهلك: $%.2f",
+                j.getDouble("remaining"), j.getDouble("total"), j.getDouble("used"))
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
+    }.start()
+}
+
 @Composable
 private fun AdminStatsScreen(onClose: () -> Unit) {
     val ctx = LocalContext.current
@@ -241,6 +269,19 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
                 val ok = com.zevorix.assistant.data.LicenseManager.grantLifetime(key)
                 licMsg = if (ok) "تم تفعيل الترخيص الدائم على هذا الجهاز ✅" else "الكود رُفض: تحقق أن مفتاح الخادم يطابق المفتاح العام في التطبيق"
             }.onFailure { e -> licMsg = e.message ?: "تعذّر الاتصال بالخادم" }
+        }
+    }
+
+    var orMsg by remember { mutableStateOf<String?>(null) }
+    var orBusy by remember { mutableStateOf(false) }
+
+    fun loadOpenRouter() {
+        if (token.isBlank() || orBusy) return
+        orBusy = true
+        orMsg = null
+        fetchOpenRouterCredits(base, token) { res ->
+            orBusy = false
+            res.onSuccess { orMsg = it }.onFailure { e -> orMsg = e.message ?: "تعذّر الاتصال بالخادم" }
         }
     }
 
@@ -287,6 +328,21 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
             Text(if (licBusy) "جارٍ التفعيل…" else "تفعيل ترخيص المالك على هذا الجهاز")
         }
         licMsg?.let { Text(it) }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("رصيد OpenRouter", style = MaterialTheme.typography.titleMedium)
+                orMsg?.let { Text(it) }
+                Button(onClick = { loadOpenRouter() }, enabled = token.isNotBlank() && !orBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (orBusy) "جارٍ التحميل…" else "عرض الرصيد")
+                }
+                OutlinedButton(
+                    onClick = {
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://openrouter.ai/settings/credits"))) }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("إضافة رصيد (موقع OpenRouter)") }
+            }
+        }
         errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         sections.forEach { sec ->
             Card(Modifier.fillMaxWidth()) {

@@ -642,6 +642,40 @@ app.post('/api/admin/owner-license', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
+// OPENROUTER_CREDITS_V1 — GET /api/admin/openrouter-credits   header "Authorization: Bearer <ADMIN_TOKEN>"
+// Read-only balance of the OpenRouter account. The OpenRouter key never leaves the server.
+// Key used: OPENROUTER_MANAGEMENT_KEY if set, otherwise OPENROUTER_PAID_API_KEY.
+// ----------------------------------------------------------------------------
+app.get('/api/admin/openrouter-credits', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set on the server' });
+        const now = Date.now();
+        const f = adminFails.get(req.ip);
+        if (f && now - f.t < 60000 && f.n >= 10) return res.status(429).json({ ok: false, error: 'too many attempts' });
+        const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+        const want = Buffer.from(ADMIN_TOKEN);
+        if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+            if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
+            if (adminFails.size > 2000) adminFails.clear();
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        const key = (process.env.OPENROUTER_MANAGEMENT_KEY || process.env.OPENROUTER_PAID_API_KEY || '').trim();
+        if (!key) return res.json({ ok: false, error: 'no_key' });
+        const r = await fetchWithTimeout('https://openrouter.ai/api/v1/credits', { headers: { Authorization: `Bearer ${key}` } });
+        if (r.status === 401 || r.status === 403) return res.json({ ok: false, error: 'key_rejected' });
+        if (!r.ok) return res.json({ ok: false, error: 'openrouter_' + r.status });
+        const d = (await r.json()).data || {};
+        const total = Number(d.total_credits), used = Number(d.total_usage);
+        if (!Number.isFinite(total) || !Number.isFinite(used)) return res.json({ ok: false, error: 'bad_response' });
+        res.json({ ok: true, total, used, remaining: total - used });
+    } catch (e) {
+        console.warn('[admin] openrouter-credits failed:', e.message);
+        res.status(500).json({ ok: false });
+    }
+});
+
+// ----------------------------------------------------------------------------
 // APP CONFIG — tells the app whether to show the "Top Up" button.
 //   GET /api/config  ->  { "paymentEnabled": true | false }   (?package=<applicationId>: that app's own Firebase switch)
 //   Same value as the free-mode switch (Remote Config -> is_payment_enabled):
