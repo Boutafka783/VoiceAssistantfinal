@@ -1344,9 +1344,13 @@ async function orEditImage(model, prompt, mime, image, timeoutMs) {
     err.refusal = String(msg?.content || '').slice(0, 200);
     throw err;
 }
-async function orVideo(prompt) {
+const orVideoOpts = new AsyncLocalStorage();   // seconds + quality the user paid for
+async function orVideo(prompt, image) {
+    const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
+    if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
     const model = await orModelId('gemini', GEMINI_VIDEO_MODEL);
-    let job = await (await orFetch('videos', { model, prompt, resolution: '720p', duration: parseInt(process.env.OPENROUTER_VIDEO_SECONDS) || 5 }, 60_000)).json();
+    let job = await (await orFetch('videos', { model, prompt, resolution: vp.quality === '1080p' ? '1080p' : '720p', duration: Math.max(3, vp.seconds),
+        ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: `data:${image.mimetype};base64,${image.buffer.toString('base64')}` }, frame_type: 'first_frame' }] } : {}) }, 60_000)).json();
     const id = encodeURIComponent(job.id), deadline = Date.now() + OMNI_TIMEOUT_MS;
     while (job.status === 'pending' || job.status === 'in_progress') {
         if (Date.now() > deadline) throw new Error('openrouter video: timeout');
@@ -3495,7 +3499,8 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
         // The first video of each device is free (free providers only). After that: license + credits.
         const paidPick = body.model === GEMINI_VIDEO_MODEL || body.model === 'replicate';
         const freeModel = paidPick ? undefined : body.model;
-        if (type === 'video' && useFreeVideo(freeModel) && await claimVideoTrial(req.ip, deviceId)) {
+        const licensed = type === 'video' && useOmni(GEMINI_VIDEO_MODEL) && body.model !== 'replicate' && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
+        if (!licensed && type === 'video' && useFreeVideo(freeModel) && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
             runFreeVideo({ prompt, deviceId, model: freeModel });
@@ -3513,7 +3518,7 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
 
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt);
         res.status(200).json(type === 'video' ? { status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
-        (type === 'video' ? generateVideoPaidChain(prompt, deviceId, jobId, body.model) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
+        (type === 'video' ? orVideoOpts.run(vp, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
             console.error(`Background error (${type}):`, err.message);
             handleFailure(jobId, deviceId, type, `Start failed: ${err.message}`, 'Generation failed to start');
         });
@@ -3569,7 +3574,8 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const vp = videoPricing(body);
     const cost = vp.cost;
     try {
-        if (HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
+        const licensed = GEMINI_API_KEYS.length > 0 && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
+        if (!licensed && HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
             runRefsFree({ image, audio, prompt, deviceId });
@@ -3579,7 +3585,19 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         if (GEMINI_API_KEYS.length === 0) return res.status(503).json({ error: 'Video from image/audio is not configured' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId).catch(err => {
+        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId)).catch(async omniErr => {
+            console.warn('[video] Gemini Omni (refs) failed, trying Hugging Face:', String(omniErr.message || '').slice(0, 200));
+            for (const entry of HF_REF_VIDEOS) {
+                const inp = entry.input || [];
+                if ((inp.includes('{image}') && !image && !inp.includes('{audio}')) || (inp.includes('{audio}') && !audio && !inp.includes('{image}'))) continue;
+                try {
+                    await generateVideoFromRefsWithHf(entry, image, audio, prompt, deviceId, '');
+                    await failJob(jobId, 'omni failed, delivered by a free provider: refunded').catch(e => console.error('[video] refund failed:', e.message));
+                    return;
+                } catch (e) { console.warn(`[video] HF refs ${entry.id} failed:`, String(e.message || '').slice(0, 200)); }
+            }
+            throw omniErr;
+        }).catch(err => {
             console.error('Video-from-refs Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Image/audio video failed: ${err.message}`, 'Generation failed');
         });
@@ -4415,6 +4433,14 @@ async function generateVideoPaidChain(prompt, deviceId, jobId, model) {
     try {
         await generateVideoWithOmni(prompt, deviceId, jobId);
     } catch (omniErr) {
+        console.warn('[video] Gemini Omni failed, trying Hugging Face:', String(omniErr.message || '').slice(0, 200));
+        for (const entry of hfSelect(undefined)) {
+            try {
+                await generateVideoWithHf(prompt, deviceId, '', entry);
+                await failJob(jobId, 'omni failed, delivered by a free provider: refunded').catch(e => console.error('[video] refund failed:', e.message));
+                return;
+            } catch (hfErr) { console.warn(`[video] HF:${entry.id} failed:`, String(hfErr.message || '').slice(0, 200)); }
+        }
         if (!REPLICATE_TOKEN || !BASE_URL || !REPLICATE_VIDEO_VERSION) throw omniErr;
         console.warn('[video] Gemini Omni failed, trying Replicate:', String(omniErr.message || '').slice(0, 200));
         try {
@@ -4465,6 +4491,11 @@ const REF_IMAGE_MAX = 15 * 1024 * 1024;
 const REF_AUDIO_MAX = 30 * 1024 * 1024;
 
 async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId) {
+    if (OR_PAID && image && !audio) {
+        const job = jobId ? (await db.collection('jobs').doc(jobId).get()).data() : null;
+        const paid = !!(job && job.cost > 0 && isValidLicenseKey(job.licenseKey));
+        return omniSaveAndNotify(await orLicense.run(paid, () => orVideo(prompt, image)), deviceId, jobId, prompt);
+    }
     // Uploaded files only exist for the key that uploaded them: one key for the whole job.
     const key = getNextGeminiKey();
     const input = [];
