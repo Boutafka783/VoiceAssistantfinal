@@ -597,6 +597,51 @@ app.get('/api/admin/stats', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
+// OWNER_LICENSE_V1 — POST /api/admin/owner-license  { deviceId }   header "Authorization: Bearer <ADMIN_TOKEN>"
+// Issues the owner's license: a signed ZEV key bound to this device, with OWNER_CREDITS credits (default 100000).
+// Calling it again from the same device returns the SAME key and tops the balance back up.
+// ----------------------------------------------------------------------------
+const OWNER_CREDITS = Math.max(1, Math.floor(Number(process.env.OWNER_CREDITS) || 100000));
+app.post('/api/admin/owner-license', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set on the server' });
+        const now = Date.now();
+        const f = adminFails.get(req.ip);
+        if (f && now - f.t < 60000 && f.n >= 10) return res.status(429).json({ ok: false, error: 'too many attempts' });
+        const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+        const want = Buffer.from(ADMIN_TOKEN);
+        if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+            if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
+            if (adminFails.size > 2000) adminFails.clear();
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        const deviceId = req.body && req.body.deviceId;
+        if (!isValidDeviceId(deviceId)) return res.status(400).json({ ok: false, error: 'invalid deviceId' });
+        if (!firebaseReady) return res.status(503).json({ ok: false, error: 'Firestore not ready' });
+
+        // One document per owner device, so two concurrent requests cannot create two licenses.
+        const ownerRef = db.collection('owner_licenses').doc(deviceId);
+        const key = await db.runTransaction(async (tx) => {
+            const own = await tx.get(ownerRef);
+            // A new key is signed when there is none yet, or the stored one no longer verifies (signing key changed).
+            let k = own.exists && isValidLicenseKey(own.data().licenseKey) ? own.data().licenseKey : null;
+            const lic = k ? await tx.get(db.collection('licenses').doc(k)) : null;
+            const credits = Math.max(OWNER_CREDITS, (lic && lic.exists && lic.data().credits) || 0);
+            if (!k) k = generateLicenseKey();
+            tx.set(db.collection('licenses').doc(k), { deviceId, credits, owner: true }, { merge: true });
+            tx.set(ownerRef, { licenseKey: k, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+            return k;
+        });
+        console.log('[admin] owner license issued');
+        res.json({ ok: true, key });
+    } catch (e) {
+        console.warn('[admin] owner-license failed:', e.message);
+        res.status(500).json({ ok: false });
+    }
+});
+
+// ----------------------------------------------------------------------------
 // APP CONFIG — tells the app whether to show the "Top Up" button.
 //   GET /api/config  ->  { "paymentEnabled": true | false }   (?package=<applicationId>: that app's own Firebase switch)
 //   Same value as the free-mode switch (Remote Config -> is_payment_enabled):
