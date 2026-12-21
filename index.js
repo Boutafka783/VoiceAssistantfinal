@@ -6494,6 +6494,8 @@ function circuitSystemPrompt(mode, lang) {
     if (mode === 'chat') {
         return 'You are an engineering teacher inside a simulator lab (circuits or mechanics). ' +
                'The user message holds the lab state and the conversation: follow its instructions exactly. ' +
+               'About the circuit workshop: parts are placed and wired on a canvas and simulated; it has ready-made templates (including a metal detector), a metal detector lab, ' +
+               'a parts search box, Select, Wire, Place and Pan tools, a switch can be tapped to toggle it, and the Draw box asks the AI to build a circuit. RF and radio waves are not simulated. ' +
                'Reply in plain text only (no JSON, no markdown fences), concise and practical, in ' + language + ' unless the user writes in another language. ' +
                'Never invent parts or values that are not in the state.';
     }
@@ -6514,17 +6516,21 @@ function circuitSystemPrompt(mode, lang) {
     }
 
     if (mode === 'generate') {
-        return 'You design simple DC circuits for a circuit simulator. Reply with ONE JSON object and nothing else ' +
+        return 'You design circuits for a circuit simulator. Reply with ONE JSON object and nothing else ' +
             '(no markdown, no code fences, no explanation). Schema: ' +
             '{"comps":[{"id":"B1","type":"battery","val":9},{"id":"S1","type":"switch","closed":true},' +
             '{"id":"R1","type":"resistor","val":330},{"id":"D1","type":"led","val":"red"}],' +
             '"wires":[["B1.a","S1.a"],["S1.b","R1.a"],["R1.b","D1.a"],["D1.b","B1.b"]]}. ' +
             'Allowed types: battery (1.5,3,4.5,5,9,12), resistor (10,47,100,220,330,470,1000,2200,4700,10000), ' +
             'capacitor (10,47,100,470,1000), diode (silicon,germanium), fuse (0.5,1,2,5), ' +
-            'led (red,green,yellow,blue,white), bulb (25,50,100), switch (closed true or false). ' +
-            'Every part has terminals a and b. Use ids B1,R1,D1,L1,S1,E1,C1,F1. ' +
+            'led (red,green,yellow,blue,white), bulb (25,50,100), switch (closed true or false), ' +
+            'inductor (val 100), signal_gen (val 0.5, freq 225, amp 0.5, wave sine; b is ground), ' +
+            'transistor (val NPN; a=collector, b=emitter, c=base), opamp (val LM358; a=non-inverting input, b=inverting input, c=output), ' +
+            'buzzer (50,100,200), potentiometer (1000,10000; c is the wiper), ldr (1000,10000,100000), relay (5,12; a,b=coil, c=common, out=normally open). ' +
+            'Every part has terminals a and b, plus the extra ones listed above. Use unique ids such as B1,R1,D1,L1,S1,E1,C1,F1,Q1,OP1,SG1,BZ1. ' +
+            'Build the circuit the user actually asked for, with its real functional stages (for a metal detector: oscillator, sensing coil, detector, comparator, alarm). Never answer with a generic LED circuit instead. ' +
             'Always include exactly one battery, close the loop, protect every LED with a series resistor, ' +
-            'at most 12 parts, no positions.';
+            'as many parts as the circuit really needs (hard limit 150 parts and 300 wires, no padding), no positions.';
     }
     if (mode === 'fix') {
         return 'You are an electronics expert. The user sends a broken circuit as JSON. Fix it. ' +
@@ -6563,8 +6569,8 @@ function circuitJsonCandidates(text) {
     return out;
 }
 function isValidCircuitObj(o) {
-    return !!o && typeof o === 'object' && Array.isArray(o.comps) && o.comps.length > 0 && o.comps.length <= 30 &&
-        Array.isArray(o.wires) && o.wires.length <= 70;
+    return !!o && typeof o === 'object' && Array.isArray(o.comps) && o.comps.length > 0 && o.comps.length <= 150 &&
+        Array.isArray(o.wires) && o.wires.length <= 300;
 }
 function extractCircuitJson(text) {
     for (const c of circuitJsonCandidates(text)) {
