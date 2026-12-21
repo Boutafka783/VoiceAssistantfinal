@@ -6546,15 +6546,35 @@ function circuitSystemPrompt(mode, lang) {
         'current path, why each part is there, and any problem or improvement. Plain text only.';
 }
 
+/* ZV-CIRCUIT-JSON V1: extracts the circuit object from a model reply. Tolerates <think> blocks, code fences,
+   text before/after, several JSON objects in one reply (the first valid circuit wins), trailing commas and
+   wrapper keys such as {"circuit":{...}} or {"fixed":{...}}. */
+function circuitJsonCandidates(text) {
+    const s = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, ' ');
+    const out = [];
+    let depth = 0, start = -1, inStr = false, esc = false;
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+        if (ch === '"' && depth > 0) { inStr = true; continue; }
+        if (ch === '{') { if (depth === 0) start = i; depth++; }
+        else if (ch === '}' && depth > 0) { depth--; if (depth === 0 && start >= 0) { out.push(s.slice(start, i + 1)); start = -1; } }
+    }
+    return out;
+}
+function isValidCircuitObj(o) {
+    return !!o && typeof o === 'object' && Array.isArray(o.comps) && o.comps.length > 0 && o.comps.length <= 30 &&
+        Array.isArray(o.wires) && o.wires.length <= 70;
+}
 function extractCircuitJson(text) {
-    const a = text.indexOf('{'), b = text.lastIndexOf('}');
-    if (a < 0 || b <= a) return null;
-    try {
-        const obj = JSON.parse(text.slice(a, b + 1));
-        if (!Array.isArray(obj.comps) || obj.comps.length === 0 || obj.comps.length > 30) return null;
-        if (!Array.isArray(obj.wires) || obj.wires.length > 70) return null;
-        return obj;
-    } catch (_) { return null; }
+    for (const c of circuitJsonCandidates(text)) {
+        let obj = null;
+        try { obj = JSON.parse(c); }
+        catch (_) { try { obj = JSON.parse(c.replace(/,\s*([}\]])/g, '$1')); } catch (_e) { continue; } }
+        if (isValidCircuitObj(obj)) return obj;
+        if (obj && typeof obj === 'object') for (const k of Object.keys(obj)) if (isValidCircuitObj(obj[k])) return obj[k];
+    }
+    return null;
 }
 
 app.post('/api/ai/circuit', async (req, res) => {
@@ -6593,7 +6613,10 @@ app.post('/api/ai/circuit', async (req, res) => {
         // ✅ استخراج JSON يتم فقط للدوائر الكهربائية، وليس الميكانيكية
         if (mode === 'generate' || mode === 'fix') {
             const obj = extractCircuitJson(text);
-            if (!obj) return res.status(422).json({ error: 'model did not return valid circuit JSON' });
+            if (!obj) {
+                console.warn('[ai/circuit] mode=' + mode + ' no valid circuit JSON; reply head: ' + JSON.stringify(text.slice(0, 300)));
+                return res.status(422).json({ error: 'model did not return valid circuit JSON' });
+            }
             text = JSON.stringify(obj);
         }
         return res.json({ text, provider: result.body.provider });
