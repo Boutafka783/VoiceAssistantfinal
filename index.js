@@ -3359,7 +3359,8 @@ const WHISPER_OPENAI_MODEL = (process.env.WHISPER_OPENAI_MODEL || 'whisper-1').t
 const STT_CREDITS = Math.max(0, Math.min(50, parseInt(process.env.STT_CREDITS || '', 10) || 0));
 const STT_MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 const sttLimiter = new RateLimiter(60, 60_000, 'stt');
-console.log('🎙️ Whisper STT: Groq=' + (GROQ_API_KEYS.length ? `✓ (${GROQ_API_KEYS.length})` : '✗') + ' OpenAI=' + (OPENAI_API_KEY ? '✓' : '✗') + ' credits/request=' + STT_CREDITS);
+const OR_PAID_STT = !!(process.env.OPENROUTER_PAID_API_KEY || '').trim();
+console.log('🎙️ Whisper STT: Groq=' + (GROQ_API_KEYS.length ? `✓ (${GROQ_API_KEYS.length})` : '✗') + ' OpenAI=' + (OR_PAID_STT ? 'OpenRouter' : OPENAI_API_KEY ? '✓' : '✗') + ' credits/request=' + STT_CREDITS);
 
 const STT_MIME_EXT = {
     'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
@@ -3416,17 +3417,38 @@ function cleanWhisperResult(j, prompt) {
     return text;
 }
 
-async function whisperTranscribe(audio, mime, ext, language, prompt) {
+// OpenAI speech-to-text. With OPENROUTER_PAID_API_KEY set it goes through OpenRouter (licensed requests only);
+// without it, the direct OPENAI_API_KEY is used as before.
+function openaiSttTarget(licensed) {
+    if (OR_PAID) {
+        if (!licensed) return null;
+        const model = WHISPER_OPENAI_MODEL.includes('/') ? WHISPER_OPENAI_MODEL : 'openai/' + WHISPER_OPENAI_MODEL;
+        return { url: 'https://openrouter.ai/api/v1/audio/transcriptions', key: OR_PAID, model };
+    }
+    return OPENAI_API_KEY ? { url: 'https://api.openai.com/v1/audio/transcriptions', key: OPENAI_API_KEY, model: WHISPER_OPENAI_MODEL } : null;
+}
+// A real license with credits, not bound to another device (same rule as the OpenRouter lock).
+async function hasPaidLicense(key, deviceId) {
+    if (!firebaseReady || !isValidLicenseKey(key)) return false;
+    try {
+        const doc = await db.collection('licenses').doc(key).get();
+        const d = doc.exists ? doc.data() : null;
+        return !!d && (d.credits || 0) > 0 && (!d.deviceId || d.deviceId === deviceId);
+    } catch (e) { console.warn('[stt] license check:', e.message); return false; }
+}
+
+async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
     const attempts = [];
     if (GROQ_API_KEYS.length) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
-    if (OPENAI_API_KEY) attempts.push({ provider: 'openai', model: WHISPER_OPENAI_MODEL });
+    const oa = openaiSttTarget(licensed);
+    if (oa) attempts.push({ provider: 'openai', model: oa.model });
     if (attempts.length === 0) { const e = new Error('STT_NOT_CONFIGURED'); e.code = 'STT_NOT_CONFIGURED'; throw e; }
     let lastErr = null;
     for (const a of attempts) {
-        const key = a.provider === 'groq' ? nextGroqKey() : OPENAI_API_KEY;
+        const key = a.provider === 'groq' ? nextGroqKey() : oa.key;
         const url = a.provider === 'groq'
             ? 'https://api.groq.com/openai/v1/audio/transcriptions'
-            : 'https://api.openai.com/v1/audio/transcriptions';
+            : oa.url;
         try {
             const form = new FormData();
             form.append('file', new Blob([audio], { type: mime }), 'speech.' + ext);
@@ -3463,8 +3485,9 @@ app.post('/api/ai/stt', async (req, res) => {
         return res.status(400).json({ error: 'Invalid audio' });
     }
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
-    if (GROQ_API_KEYS.length === 0 && !OPENAI_API_KEY) {
-        return res.status(503).json({ error: 'STT_NOT_CONFIGURED', message: 'No Whisper provider configured (set GROQ_API_KEY or OPENAI_API_KEY). App will use the phone recognizer.' });
+    const licensed = OR_PAID ? await hasPaidLicense(body._realLicenseKey || licenseKey, deviceId) : false;
+    if (GROQ_API_KEYS.length === 0 && !openaiSttTarget(licensed)) {
+        return res.status(503).json({ error: 'STT_NOT_CONFIGURED', message: 'No Whisper provider available (OpenAI needs a license with credits; or set GROQ_API_KEY). App will use the phone recognizer.' });
     }
     if (STT_CREDITS > 0 && !firebaseReady) return res.status(503).json({ error: 'Service not ready' });
 
@@ -3491,7 +3514,7 @@ app.post('/api/ai/stt', async (req, res) => {
         }
     }
     try {
-        const out = await whisperTranscribe(audio, mime, ext, language, prompt);
+        const out = await whisperTranscribe(audio, mime, ext, language, prompt, licensed);
         if (jobId) {
             if (out.text) db.collection('jobs').doc(jobId).update({ status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp() }).catch(() => {});
             else { try { await failJob(jobId, 'stt: no speech'); } catch (_) {} }   // nothing intelligible: refund
@@ -3788,17 +3811,18 @@ function trMergeSegments(segs) {
     return out;
 }
 
-async function trTranscribe(wavBuf) {
+async function trTranscribe(wavBuf, licensed) {
     const attempts = [];
     if (GROQ_API_KEYS.length) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
-    if (OPENAI_API_KEY) attempts.push({ provider: 'openai', model: WHISPER_OPENAI_MODEL });
+    const oa = openaiSttTarget(licensed);
+    if (oa) attempts.push({ provider: 'openai', model: oa.model });
     if (attempts.length === 0) throw new Error('STT_NOT_CONFIGURED');
     let lastErr = null;
     for (const a of attempts) {
-        const key = a.provider === 'groq' ? nextGroqKey() : OPENAI_API_KEY;
+        const key = a.provider === 'groq' ? nextGroqKey() : oa.key;
         const url = a.provider === 'groq'
             ? 'https://api.groq.com/openai/v1/audio/transcriptions'
-            : 'https://api.openai.com/v1/audio/transcriptions';
+            : oa.url;
         try {
             const form = new FormData();
             form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'speech.wav');
@@ -4035,7 +4059,7 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
     if (file.size > TRANSLATE_MAX_BYTES) return res.status(413).json({ error: 'Video too large' });
     if (!firebaseReady || !storageReady()) return res.status(503).json({ error: 'Service not ready' });
     if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
-    if (GROQ_API_KEYS.length === 0 && !OPENAI_API_KEY) return res.status(503).json({ error: 'STT_NOT_CONFIGURED' });
+    if (GROQ_API_KEYS.length === 0 && !OPENAI_API_KEY && !OR_PAID) return res.status(503).json({ error: 'STT_NOT_CONFIGURED' });
     if (GEMINI_API_KEYS.length === 0) return res.status(503).json({ error: 'TRANSLATE_NOT_CONFIGURED' });
     if (mode !== 'subtitles' && !EdgeTTSLib) return res.status(503).json({ error: 'TTS_NOT_CONFIGURED' });
     if (translateActive >= TRANSLATE_MAX_CONCURRENT) return res.status(429).json({ error: 'Busy, try again in a minute' });
@@ -4071,7 +4095,7 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
         try {
             const wav = trPath.join(dir, 'a.wav');
             await trRun(['-y', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], { timeout: 120_000 });
-            stt = await trTranscribe(await fs.promises.readFile(wav));
+            stt = await trTranscribe(await fs.promises.readFile(wav), isValidLicenseKey(licenseKey));
         } catch (e) {
             console.warn('[translate] STT FAILED: ' + String((e && e.message) || e).slice(0, 300));
             try { await failJob(jobId, `translate stt failed: ${e && e.message}`); } catch (_) {}
