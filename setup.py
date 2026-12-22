@@ -51494,3 +51494,309 @@ _live_fix("app/src/main/java/com/zevorix/assistant/speech/LiveVoiceEngine.kt", [
      "        currentSystemId = id\n"
      "        bargeIn.start()\n"),
 ])
+
+
+# ==============================================================================
+# SEARCH/REPLACE EDITING V1
+# تعديل الملفات بمقاطع بحث واستبدال بدل إعادة الملف كاملاً، ورفض أي تعديل لا يتطابق.
+# ==============================================================================
+_SR_SVC = _PKG + "/data/AiChatService.kt"
+
+write_file(_PKG + "/data/SearchReplace.kt", r'''package com.zevorix.assistant.data
+
+/** Applies SEARCH/REPLACE blocks to a file. All blocks apply, or none of them do. */
+object SearchReplace {
+    private const val OPEN = "<<<<<<< SEARCH"
+    private const val MID = "======="
+    private const val CLOSE = ">>>>>>> REPLACE"
+
+    /** Largest file (in lines) that may still be replaced by a complete copy. */
+    const val MAX_FULL_REPLACE_LINES = 400
+
+    fun isPatch(block: String): Boolean =
+        block.lineSequence().firstOrNull { it.isNotBlank() }?.trimEnd() == OPEN
+
+    private fun parse(patch: String): List<Pair<String, String>>? {
+        val out = ArrayList<Pair<String, String>>()
+        val search = ArrayList<String>()
+        val replace = ArrayList<String>()
+        var state = 0 // 0 = outside, 1 = in SEARCH, 2 = in REPLACE
+        for (line in patch.replace("\r\n", "\n").split("\n")) {
+            val mark = line.trimEnd()
+            when {
+                state == 0 && mark == OPEN -> { search.clear(); replace.clear(); state = 1 }
+                state == 0 && mark.isNotBlank() -> return null
+                state == 1 && mark == MID -> state = 2
+                state == 1 -> search.add(line)
+                state == 2 && mark == CLOSE -> {
+                    if (search.all { it.isBlank() }) return null
+                    out.add(search.joinToString("\n") to replace.joinToString("\n"))
+                    state = 0
+                }
+                state == 2 -> replace.add(line)
+            }
+        }
+        return if (state == 0 && out.isNotEmpty()) out else null
+    }
+
+    /** Start of the only whole-line match of [part], or -1 if there is none or more than one. */
+    private fun uniqueLineMatch(text: String, part: String): Int {
+        var found = -1
+        var i = text.indexOf(part)
+        while (i >= 0) {
+            val end = i + part.length
+            if ((i == 0 || text[i - 1] == '\n') && (end == text.length || text[end] == '\n')) {
+                if (found >= 0) return -1
+                found = i
+            }
+            i = text.indexOf(part, i + 1)
+        }
+        return found
+    }
+
+    /** The patched file, or null when any block is malformed, missing or ambiguous. */
+    fun apply(original: String, patches: List<String>): String? {
+        val crlf = original.contains("\r\n")
+        var text = original.replace("\r\n", "\n")
+        for (patch in patches) {
+            for ((search, replace) in parse(patch) ?: return null) {
+                var at = uniqueLineMatch(text, search)
+                if (at < 0) return null
+                var end = at + search.length
+                if (replace.isEmpty()) { // deleting lines also removes their line break
+                    if (end < text.length) end++ else if (at > 0) at--
+                }
+                text = text.substring(0, at) + replace + text.substring(end)
+            }
+        }
+        return if (crlf) text.replace("\n", "\r\n") else text
+    }
+}
+''')
+
+_replace_once(_SR_SVC,
+    '        1. When asked to change, fix, add or refactor something, return the COMPLETE updated file (never only a snippet, never "rest unchanged") in exactly ONE code block. Write the word edit after the language on the opening fence, for example ```kotlin edit. Keep all unrelated code and formatting exactly as it was.\n',
+    '        1. When asked to change, fix, add or refactor something, return ONLY the changes, never the whole file, in ONE code block. Write the word edit after the language on the opening fence, for example ```kotlin edit. Inside it write one or more blocks in exactly this form:\n'
+    '        <<<<<<< SEARCH\n'
+    '        complete lines copied exactly from the file, including indentation\n'
+    '        =======\n'
+    '        the new lines\n'
+    '        >>>>>>> REPLACE\n'
+    '        Each SEARCH part must occur exactly once in the file: add surrounding lines until it is unique. Keep blocks small and never invent lines you were not shown.\n')
+
+with open(_SR_SVC, "r", encoding="utf-8") as f:
+    _sr_text = f.read()
+_sr_start = _sr_text.index("    private fun applyEdit(blocks: List<CodeBlock>): List<CodeBlock> {")
+_sr_end = _sr_text.index("    /** Links found by the server's web search", _sr_start)
+_replace_once(_SR_SVC, _sr_text[_sr_start:_sr_end], r'''    private fun applyEdit(blocks: List<CodeBlock>): List<CodeBlock> {
+        val file = workingFile ?: return blocks
+        val patches = blocks.filter { SearchReplace.isPatch(it.content) }
+        if (patches.isNotEmpty()) {
+            val updated = SearchReplace.apply(file.content, patches.map { it.content })
+                ?: return blocks.map { if (it in patches) rejected(it) else it }
+            workingFile = file.copy(content = updated)
+            val done = patches.first().copy(content = updated.trimEnd(), isEdit = true, fileName = file.name, sourceUri = file.uri)
+            return listOf(done) + blocks.filter { it !in patches }
+        }
+        // A complete copy is accepted for small files only, and only when it is not a fragment.
+        val originalLines = file.content.lines().size
+        val edited = blocks.firstOrNull { it.isEdit } ?: blocks.singleOrNull() ?: return blocks
+        val complete = originalLines <= SearchReplace.MAX_FULL_REPLACE_LINES &&
+            edited.content.lines().size >= originalLines * 6 / 10
+        if (!complete) return blocks.map { if (it === edited && it.isEdit) rejected(it) else it }
+        val trailing = if (file.content.endsWith("\n")) "\n" else ""
+        workingFile = file.copy(content = edited.content + trailing)
+        return blocks.map {
+            if (it === edited) it.copy(isEdit = true, fileName = file.name, sourceUri = file.uri) else it
+        }
+    }
+
+    /** An edit that could not be applied safely: shown as text, with no way to write it over the file. */
+    private fun rejected(block: CodeBlock): CodeBlock = block.copy(
+        content = "لم يُطبَّق هذا التعديل ولم يتغير ملفك. اطلب من المساعد إعادة المحاولة.\n" +
+            "This edit was NOT applied and your file is unchanged. Ask the assistant to try again.\n\n" + block.content,
+        isEdit = false,
+        fileName = "not-applied.txt",
+        sourceUri = null
+    )
+
+''')
+print(">> SEARCH/REPLACE EDITING V1 applied.")
+
+
+# ==============================================================================
+# LARGE FILES IN APP V1
+# الملف يبقى على الهاتف ويُرسل منه ما يخص السؤال فقط، والنتيجة تُحفظ كاملة. حد المرخّصين 12MB.
+# ==============================================================================
+write_file(_PKG + "/data/FileExcerpts.kt", r'''package com.zevorix.assistant.data
+
+/** For a file too big to send: an outline plus the parts that match the question. Lines are never altered. */
+object FileExcerpts {
+    const val MAX_CHARS = 420_000
+    private const val CHUNK_LINES = 80
+    private val declaration = Regex(
+        "^\\s*((export|public|private|protected|internal|override|static|suspend|async)\\s+)*(def|class|function|fun|func|struct|interface|object)\\b"
+    )
+    private val word = Regex("[\\p{L}\\p{N}_]{3,}")
+    private val lineRequest = Regex("(?:line|سطر|السطر)\\s*:?\\s*(\\d+)", RegexOption.IGNORE_CASE)
+
+    fun forRequest(content: String, query: String): String {
+        if (content.length <= MAX_CHARS) return content
+        val lines = content.split("\n")
+        val outline = StringBuilder()
+        for ((i, line) in lines.withIndex()) {
+            if (!declaration.containsMatchIn(line)) continue
+            outline.append('L').append(i + 1).append(": ").append(line.trim().take(100)).append('\n')
+            if (outline.length > MAX_CHARS / 8) break
+        }
+        val starts = (lines.indices step CHUNK_LINES).toList()
+        val chunks = starts.map { lines.subList(it, minOf(it + CHUNK_LINES, lines.size)).joinToString("\n") }
+        val terms = word.findAll(query.takeLast(4000).lowercase()).map { it.value }.distinct().take(40).toList()
+        val wanted = lineRequest.findAll(query).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+        val hits = chunks.map { chunk -> val low = chunk.lowercase(); terms.map { low.contains(it) } }
+        val weights = terms.indices.map { t -> Math.log(1.0 + chunks.size / (1.0 + hits.count { it[t] })) }
+        val scores = chunks.indices.map { i ->
+            var score = terms.indices.sumOf { t -> if (hits[i][t]) weights[t] else 0.0 }
+            if (wanted.any { it > starts[i] && it <= starts[i] + CHUNK_LINES }) score += 1000.0
+            if (i == 0) score += 500.0
+            score
+        }
+        val picked = java.util.TreeSet<Int>()
+        var used = outline.length + 800
+        for (i in chunks.indices.sortedByDescending { scores[it] }) {
+            if (used + chunks[i].length + 40 > MAX_CHARS) continue
+            picked.add(i)
+            used += chunks[i].length + 40
+        }
+        val out = StringBuilder()
+        out.append("[LARGE FILE: ").append(lines.size).append(" lines. You see an outline and excerpts only. ")
+            .append("Never rewrite the whole file and do not guess hidden code. If you need other code, ask for it by function name or line number. ")
+            .append("Copy SEARCH lines exactly from the excerpts, without the [lines] headers.]\n[OUTLINE]\n").append(outline)
+        for (i in picked) {
+            out.append("[lines ").append(starts[i] + 1).append('-').append(minOf(starts[i] + CHUNK_LINES, lines.size)).append("]\n")
+                .append(chunks[i]).append('\n')
+        }
+        return out.toString()
+    }
+}
+''')
+
+_replace_once(_SR_SVC,
+    '    @Volatile private var codeAllowed = true\n',
+    '    @Volatile private var codeAllowed = true\n    @Volatile private var fileQuery = ""\n')
+with open(_SR_SVC, "r", encoding="utf-8") as f:
+    _lf_text = f.read()
+_lf_line = "codeAllowed = CodeIntent.wants(text, workingFile != null)\n"
+if _lf_text.count(_lf_line) < 1:
+    raise RuntimeError("LARGE FILES: request entry points not found")
+with open(_SR_SVC, "w", encoding="utf-8", newline="\n") as f:
+    f.write(re.sub(r"( +)" + re.escape(_lf_line), lambda m: m.group(0) + m.group(1) + "fileQuery = text\n", _lf_text))
+_replace_once(_SR_SVC,
+    '"\\n\\n=== BEGIN FILE: ${file.name} ===\\n" + file.content + "\\n=== END FILE ==="',
+    '"\\n\\n=== BEGIN FILE: ${file.name} ===\\n" + FileExcerpts.forRequest(file.content, fileQuery) + "\\n=== END FILE ==="')
+
+_LF_VM = _PKG + "/viewmodel/MainViewModel.kt"
+_replace_once(_LF_VM,
+    'private val premiumMaxWorkingFileBytes = 4_000_000 // 4 ميجابايت للمدفوعين',
+    'private val premiumMaxWorkingFileBytes = 12_000_000 // 12 ميجابايت لملف العمل الواحد\n'
+    '    private val premiumMaxMultiFileBytes = 4_000_000 // عدة ملفات تُرسل كاملة، فيبقى حدها 4 ميجابايت')
+_replace_once(_LF_VM,
+    'val currentMax = if (isPremium) premiumMaxWorkingFileBytes else maxWorkingFileBytes\n                if (textFiles',
+    'val currentMax = if (isPremium) premiumMaxMultiFileBytes else maxWorkingFileBytes\n                if (textFiles')
+with open(_LF_VM, "r", encoding="utf-8") as f:
+    _lf_text = f.read()
+for _a, _b in (("تعديل الملفات الضخمة حتى 4 ميجابايت", "تعديل الملفات الضخمة حتى 12 ميجابايت"),
+               ("large files up to 4MB", "large files up to 12MB"),
+               ("للنسخة المدفوعة (الحد الأقصى 4 ميجابايت)", "للنسخة المدفوعة (الحد الأقصى 12 ميجابايت)"),
+               ("premium (4 MB max)", "premium (12 MB max)")):
+    _lf_text = _lf_text.replace(_a, _b)
+with open(_LF_VM, "w", encoding="utf-8", newline="\n") as f:
+    f.write(_lf_text)
+
+write_file(_PKG + "/ui/components/LargeCodeCard.kt", r'''package com.zevorix.assistant.ui.components
+
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.zevorix.assistant.data.models.CodeBlock
+
+/** Big files are not drawn in an editor (it would freeze the screen): show the start, save or apply all of it. */
+@Composable
+internal fun LargeCodeCard(block: CodeBlock, arabic: Boolean, onApplied: (String, String?) -> Unit) {
+    val context = LocalContext.current
+    val name = block.fileName ?: "code.txt"
+    val lineCount = remember(block.content) { block.content.count { it == '\n' } + 1 }
+    val preview = remember(block.content) { block.content.take(3000) }
+    fun write(uri: Uri): Boolean = try {
+        context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+            out.bufferedWriter(Charsets.UTF_8).use { it.write(block.content); it.write("\n") }
+        } != null
+    } catch (e: Exception) {
+        false
+    }
+    fun report(ok: Boolean) {
+        val text = if (ok) (if (arabic) "تم الحفظ" else "Saved") else (if (arabic) "تعذّر الحفظ" else "Couldn't save")
+        Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+    }
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) report(write(uri))
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.inverseSurface,
+        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text("$name — $lineCount " + if (arabic) "سطر" else "lines")
+            Text(preview, maxLines = 12, style = MaterialTheme.typography.bodySmall)
+            Row {
+                TextButton(onClick = { saver.launch(name) }) {
+                    Text(if (arabic) "حفظ الملف كاملاً" else "Save full file")
+                }
+                val source = block.sourceUri
+                if (source != null) {
+                    TextButton(onClick = {
+                        val ok = write(Uri.parse(source))
+                        report(ok)
+                        if (ok) onApplied(name, source)
+                    }) {
+                        Text(if (arabic) "تطبيق على الملف" else "Apply to file")
+                    }
+                }
+            }
+        }
+    }
+}
+''')
+
+_replace_once(_PKG + "/ui/components/ChatBubble.kt",
+    '    var editableCode by remember { mutableStateOf(block.content) }\n',
+    '    if (block.content.length > 200_000) {\n'
+    '        LargeCodeCard(block, language.tr("ar", "en") == "ar", onApplied)\n'
+    '        return\n'
+    '    }\n'
+    '    var editableCode by remember { mutableStateOf(block.content) }\n')
+
+_replace_once(_PKG + "/data/ChatHistoryManager.kt",
+    '                for (c in m.code) {\n',
+    '                for (block in m.code) {\n'
+    '                    // ملف ضخم لا يُخزَّن في السجل، ولا يبقى قابلاً للكتابة فوق الأصل.\n'
+    '                    val c = if (block.content.length <= 500_000) block else block.copy(\n'
+    '                        content = "لم يُحفظ هذا الملف الضخم في سجل المحادثة.\\nThis large file was not kept in chat history.",\n'
+    '                        isEdit = false, sourceUri = null\n'
+    '                    )\n')
+print(">> LARGE FILES IN APP V1 applied: premium working file 12 MB.")

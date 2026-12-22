@@ -1391,7 +1391,7 @@ function condenseFile(body, query, budget) {
         if (used + chunks[i].text.length + 80 > budget) continue;
         picked.add(i); used += chunks[i].text.length + 80;
     }
-    const parts = [`[LARGE FILE: ${n} lines. You see an outline and only the excerpts that match the question. Never rewrite the whole file. ` +
+    const parts = [`[LARGE FILE: ${n} lines. You see an outline and only the excerpts that match the question. Never rewrite the whole file. If your instructions define SEARCH/REPLACE blocks, copy SEARCH lines exactly from the excerpts (without the [lines] headers). Otherwise return no edit block and describe the change in plain text. ` +
         'If the code you need is not shown, tell the user which function or line numbers to ask about. Do not guess hidden code.]',
         '[OUTLINE]', ...outline];
     let prev = -1;
