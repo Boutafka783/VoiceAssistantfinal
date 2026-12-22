@@ -1239,7 +1239,8 @@ async function* guardFirstChunk(stream, ms, abortController) {
 // One non-streaming attempt on one specific model (Gemini rotates keys: one retry on a bad/limited key).
 async function callOne(provider, model, messages, systemPrompt, attachments, webSearch) {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), ATTEMPT_TIMEOUT_MS);
+    // Huge files need longer; the app waits 360s.
+    const timer = setTimeout(() => ac.abort(), isHugeRequest(messages, systemPrompt) ? Math.max(ATTEMPT_TIMEOUT_MS, 350_000) : ATTEMPT_TIMEOUT_MS);
     try {
         if (provider === 'gemini') {
             // No direct Gemini key: go through OpenRouter (orKey() allows licensed requests only). Web search needs the direct key.
@@ -1343,7 +1344,84 @@ function toGeminiParts(messages, attachments) {
 // ---- Paid models through OpenRouter (set OPENROUTER_PAID_API_KEY; unset = direct provider APIs) ----
 const OR_PAID = (process.env.OPENROUTER_PAID_API_KEY || '').trim();
 const OR_VENDOR = { claude: 'anthropic', openai: 'openai', deepseek: 'deepseek', gemini: 'google' };
-let orIds = null, orIdsAt = 0;
+// ---- LARGE_FILES_V1: huge code files ------------------------------------------------
+// A file goes to the model whole when it fits. Otherwise the model gets an outline of the file plus the parts
+// that match the question. LARGE_FILE_MAX_CHARS caps what one request may send (it is what you pay OpenRouter for).
+const LARGE_FILE_MAX_CHARS = Math.max(50_000, parseInt(process.env.LARGE_FILE_MAX_CHARS || '', 10) || 900_000);
+const FILE_BLOCK_RE = /(=== BEGIN FILE: [^\n]* ===\n|^----- (?!end of )([^\n]+?) -----\n)([\s\S]*?)(\n=== END FILE ===|\n----- end of \2 -----)/gm;
+
+function condenseFile(body, query, budget) {
+    if (body.length <= budget) return body;
+    const chunks = [];
+    let buf = [], size = 0, first = 1, n = 0;
+    const flush = () => { if (buf.length) chunks.push({ from: first, to: n, text: buf.join('\n') }); buf = []; size = 0; };
+    const maxChunk = Math.max(500, Math.min(8000, Math.floor(budget / 8)));
+    for (const line of body.split('\n')) {
+        n++;
+        for (let i = 0; i === 0 || i < line.length; i += maxChunk) {
+            const piece = line.slice(i, i + maxChunk);
+            if (buf.length >= 200 || size + piece.length > maxChunk) flush();
+            if (!buf.length) first = n;
+            buf.push(piece); size += piece.length + 1;
+        }
+    }
+    flush();
+    const outline = [];
+    let outlineSize = 0;
+    body.split('\n').some((l, i) => {
+        if (!/^\s*(export\s+|public\s+|private\s+|protected\s+|internal\s+|override\s+|static\s+|suspend\s+|async\s+)*(def|class|function|fun|func|struct|interface|object|app\.(get|post))\b/.test(l)) return false;
+        const e = 'L' + (i + 1) + ': ' + l.trim().slice(0, 100);
+        outlineSize += e.length + 1;
+        if (outlineSize > budget * 0.15) return true;
+        outline.push(e);
+        return false;
+    });
+    const terms = [...new Set((String(query).toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) || []))].slice(0, 60);
+    const low = chunks.map(c => c.text.toLowerCase());
+    const weight = terms.map(t => Math.log(1 + chunks.length / (1 + low.filter(x => x.includes(t)).length)));
+    const wanted = (String(query).match(/(?:line|سطر|السطر)\s*:?\s*(\d+)/gi) || []).map(m => Number(m.replace(/\D/g, '')));
+    const score = chunks.map((c, i) => terms.reduce((s, t, k) => s + weight[k] * Math.min(5, low[i].split(t).length - 1), 0)
+        + (wanted.some(w => w >= c.from && w <= c.to) ? 1000 : 0) + (i === 0 ? 500 : 0));
+    // Ties (e.g. a general question) are broken by spreading the picks over the whole file.
+    const spread = i => (i * 0.6180339887) % 1;
+    const order = chunks.map((_, i) => i).sort((a, b) => score[b] - score[a] || spread(a) - spread(b));
+    const picked = new Set();
+    let used = outlineSize + 800;
+    for (const i of order) {
+        if (used + chunks[i].text.length + 80 > budget) continue;
+        picked.add(i); used += chunks[i].text.length + 80;
+    }
+    const parts = [`[LARGE FILE: ${n} lines. You see an outline and only the excerpts that match the question. Never rewrite the whole file. ` +
+        'If the code you need is not shown, tell the user which function or line numbers to ask about. Do not guess hidden code.]',
+        '[OUTLINE]', ...outline];
+    let prev = -1;
+    for (let i = 0; i < chunks.length; i++) {
+        if (!picked.has(i)) continue;
+        if (i !== prev + 1) parts.push('[... omitted ...]');
+        parts.push(`[lines ${chunks[i].from}-${chunks[i].to}]`, chunks[i].text);
+        prev = i;
+    }
+    if (prev !== chunks.length - 1) parts.push('[... omitted ...]');
+    return parts.join('\n');
+}
+
+// Shrinks only the file blocks (working file in the system prompt, attached text files in the last message).
+function fitLargeFiles(messages, systemPrompt, budget) {
+    const last = messages[messages.length - 1] || { content: '' };
+    const lastText = String(last.content || ''), sys = String(systemPrompt || '');
+    const total = sys.length + messages.reduce((s, m) => s + String(m.content || '').length, 0);
+    if (total <= budget) return { messages, systemPrompt };
+    const query = lastText.replace(FILE_BLOCK_RE, ' ').slice(-4000);
+    const fileChars = [sys, lastText].reduce((s, t) => s + [...t.matchAll(FILE_BLOCK_RE)].reduce((a, m) => a + m[3].length, 0), 0);
+    if (!fileChars) return { messages, systemPrompt };
+    const room = Math.max(20_000, budget - (total - fileChars));
+    const shrink = t => t.replace(FILE_BLOCK_RE, (_, open, _name, body, close) => open + condenseFile(body, query, Math.floor(room * body.length / fileChars)) + close);
+    return { messages: [...messages.slice(0, -1), { ...last, content: shrink(lastText) }], systemPrompt: shrink(sys) };
+}
+const isHugeRequest = (messages, systemPrompt) =>
+    String(systemPrompt || '').length + (messages || []).reduce((s, m) => s + String(m.content || '').length, 0) > 300_000;
+
+let orIds = null, orIdsAt = 0, orContext = new Map();
 async function orModelId(provider, model) {
     let map = {};
     try { map = JSON.parse(process.env.OPENROUTER_MODEL_MAP || '{}'); } catch (_) {}
@@ -1351,15 +1429,35 @@ async function orModelId(provider, model) {
     if (!orIds || Date.now() - orIdsAt > 3600000) {
         const r = await fetchWithTimeout('https://openrouter.ai/api/v1/models?output_modalities=all', {});
         if (!r.ok) throw new Error(`${provider} ${r.status}: openrouter model list`);
-        orIds = (await r.json()).data.map(m => m.id); orIdsAt = Date.now();
+        const list = (await r.json()).data;
+        orIds = list.map(m => m.id); orIdsAt = Date.now();
+        orContext = new Map(list.map(m => [m.id, m.context_length]));
     }
     const norm = x => x.toLowerCase().replace(/\./g, '-').replace(/-20\d{6}$/, '');
     const id = orIds.find(i => i.startsWith(OR_VENDOR[provider] + '/') && norm(i.split('/')[1]) === norm(model));
     if (!id) throw new Error(`${provider} 404: "${model}" not on OpenRouter (set OPENROUTER_MODEL_MAP)`);
     return id;
 }
+// ---- APP_GUIDE_V1: what Claude knows about the app (from the in-app user guide) ------
+const APP_GUIDE = [
+    'ABOUT THE APP YOU RUN INSIDE: you are the assistant of Zevorix AI, an Android app. Use these facts when the user asks about the app or how to do something in it. Answer only what was asked; do not list features unprompted.',
+    'Chat: questions and web search; attach pictures, PDFs and code files; open a code file to edit it; HTML/CSS/JS answers have a Preview button; chat search, pinning and PDF export from the side menu and Settings.',
+    'Voice: microphone button, wake word "hey assistant" (enable in Settings), hands-free mode with interruption, Live Vision (camera) which needs a license.',
+    'Creation: images (say "draw ..."), picture editing (attach a picture and describe one change), video and music generation, document generator (Settings > Create Document/File).',
+    'Phone: open apps, flashlight, volume, Wi-Fi, Bluetooth, reminders, screenshot and screen recording; "write ..." and "send" type into other apps and need the Accessibility service.',
+    'Workshops: flight (drone/plane design), robot, circuit, mech (2D mechanics), arch (floor plans), security checks, video studio, code studio, app builder, in-app browser, ESP32 flashing. "Open Gradiometer" launches the magnetic survey app.',
+    'Settings: AI models and auto-switch, Agent mode (uses the app tools), assistant mode (General, Programmer, Translator, Teacher, Writer), long-term memory ("remember that ..."), appearance. Offline replies use a local Gemma model file.',
+    'In plain chat you cannot press buttons or see the screen: explain the steps and never claim you performed them. If a feature is not listed here, say you are not sure instead of inventing it.'
+].join('\n');
+
 async function orRequest(provider, model, messages, systemPrompt, attachments, signal, stream) {
-    const msgs = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
+    const modelId = await orModelId(provider, model);
+    const maxTokens = provider === 'claude' ? 32000 : 8192;
+    // ~3 characters per token for code; keep room for the answer. Unknown context size: assume 128k.
+    const budget = Math.min(LARGE_FILE_MAX_CHARS, Math.max(30_000, ((orContext.get(modelId) || 128_000) - maxTokens - 8000) * 3));
+    const fitted = fitLargeFiles(messages, systemPrompt, budget);
+    systemPrompt = provider === 'claude' ? APP_GUIDE + '\n\n' + fitted.systemPrompt : fitted.systemPrompt;
+    const msgs = fitted.messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const parts = [];
     for (const a of attachments || []) {
         if (!a.mime || !a.data) continue;
@@ -1371,7 +1469,7 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
         const last = msgs[msgs.length - 1];
         last.content = [{ type: 'text', text: last.content }, ...parts];
     }
-    const body = { model: await orModelId(provider, model), messages: [{ role: 'system', content: systemPrompt }, ...msgs], max_tokens: provider === 'claude' ? 32000 : 8192 };
+    const body = { model: modelId, messages: [{ role: 'system', content: systemPrompt }, ...msgs], max_tokens: maxTokens };
     if (stream) { body.stream = true; body.stream_options = { include_usage: true }; }
     const res = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', headers: { 'Authorization': `Bearer ${orKey()}`, 'Content-Type': 'application/json', 'X-Title': 'Zevorix' }, body: JSON.stringify(body), signal });
     if (!res.ok) throw new Error(`${provider} ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -1996,7 +2094,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
             } else continue;
 
             let thisModelSent = false;
-            for await (const chunk of guardFirstChunk(stream, FIRST_CHUNK_TIMEOUT_MS, ac)) {
+            for await (const chunk of guardFirstChunk(stream, isHugeRequest(messages, systemPrompt) ? Math.max(FIRST_CHUNK_TIMEOUT_MS, 230_000) : FIRST_CHUNK_TIMEOUT_MS, ac)) {
                 if (clientDisconnected) break;
                 if (!thisModelSent) sendMeta(p, model);
                 sendChunk(chunk);

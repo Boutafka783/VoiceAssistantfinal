@@ -116,3 +116,21 @@ else:
     replace_once(AGENT, 'if (json.optString("type") == "tool") {',
                  'ModelNotice.show(json)\n                if (json.optString("type") == "tool") {')
     print(">> Agent mode now remembers the conversation.")
+
+
+# ---- LARGE_FILES_V1: bigger code files, and agent mode steps aside while a file is open ----
+with open(VIEWMODEL, "r", encoding="utf-8") as f:
+    done = "premiumMaxWorkingFileBytes = 15_000_000" in f.read()
+if done:
+    print("   = already applied: large files")
+else:
+    replace_once(VIEWMODEL, "premiumMaxWorkingFileBytes = 4_000_000", "premiumMaxWorkingFileBytes = 15_000_000")
+    replace_once(VIEWMODEL, "if (parsed is ParsedCommand.Unknown && _uiState.value.agentMode) {",
+                 "if (parsed is ParsedCommand.Unknown && _uiState.value.agentMode && ai.workingFile == null) {")
+    with open(VIEWMODEL, "r", encoding="utf-8") as f:
+        t = f.read()
+    for old, new in (("4MB", "15MB"), ("4 MB", "15 MB"), ("4 ميجابايت", "15 ميجابايت")):
+        t = t.replace(old, new)
+    with open(VIEWMODEL, "w", encoding="utf-8", newline="\n") as f:
+        f.write(t)
+    print(">> Large files enabled (15 MB).")

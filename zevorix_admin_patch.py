@@ -62,10 +62,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -78,6 +81,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -93,6 +97,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -328,6 +333,13 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
             Text(if (licBusy) "جارٍ التفعيل…" else "تفعيل ترخيص المالك على هذا الجهاز")
         }
         licMsg?.let { Text(it) }
+        Button(
+            onClick = {
+                prefs.edit().putString("base", base.trim()).apply()
+                runCatching { ctx.startActivity(Intent(ctx, RepoAgentActivity::class.java)) }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("وكيل المستودع (Claude يقرأ الكود)") }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("رصيد OpenRouter", style = MaterialTheme.typography.titleMedium)
@@ -374,6 +386,218 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
         }
     }
 }
+
+/**
+ * REPO_AGENT_UI_V1 — owner screen for the server's repository agent.
+ * Calls GET /api/repo-agent/status and POST /api/repo-agent/stream with "Authorization: Bearer <REPO_AGENT_TOKEN>".
+ */
+class RepoAgentActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) {
+                    RepoAgentScreen(onClose = { finish() })
+                }
+            }
+        }
+    }
+}
+
+private class RepoCall {
+    @Volatile var cancelled = false
+    @Volatile var conn: HttpURLConnection? = null
+    fun cancel() {
+        cancelled = true
+        Thread { runCatching { conn?.disconnect() } }.start()
+    }
+}
+
+private fun openRepoAgent(base: String, path: String, token: String): HttpURLConnection {
+    val root = base.trim().trimEnd('/')
+    if (!root.startsWith("https://")) error("عنوان الخادم يجب أن يبدأ بـ https://")
+    val conn = URL(root + path).openConnection() as HttpURLConnection
+    conn.connectTimeout = 20000
+    conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+    return conn
+}
+
+private fun repoHttpError(code: Int, body: String): String {
+    val j = runCatching { JSONObject(body) }.getOrNull()
+    val e = j?.optString("error").orEmpty()
+    return when {
+        code == 401 -> "رمز الوكيل غير صحيح (REPO_AGENT_TOKEN)"
+        e == "daily token cap reached" -> "بلغت الحد اليومي للوكيل"
+        code == 429 -> "طلبات كثيرة، انتظر دقيقة ثم أعد المحاولة"
+        code == 404 -> "الوكيل غير مفعّل على الخادم: تحقق من REPO_AGENT_TOKEN و REPO_AGENT_GH_REPO و OPENROUTER_PAID_API_KEY ثم أعد النشر"
+        else -> "خطأ من الخادم ($code) " + (j?.optString("message").orEmpty().ifBlank { e })
+    }
+}
+
+private fun fetchRepoStatus(base: String, token: String, onDone: (Result<String>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = openRepoAgent(base, "/api/repo-agent/status", token)
+            conn.readTimeout = 90000
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+            conn.disconnect()
+            if (code !in 200..299) error(repoHttpError(code, body))
+            val j = JSONObject(body)
+            "متصل ✅\nالمستودع: ${j.optString("name")}\nالملفات: ${j.optInt("files")}\nالنموذج: ${j.optString("model")}\nاستهلاك اليوم: ${j.optLong("dailyTokensUsed")} / ${j.optLong("dailyCap")}"
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
+    }.start()
+}
+
+private fun streamRepoAgent(
+    base: String, token: String, history: List<Pair<String, String>>, call: RepoCall,
+    onProgress: (String) -> Unit, onDone: (Result<String>) -> Unit
+) {
+    val main = Handler(Looper.getMainLooper())
+    Thread {
+        val r = runCatching {
+            val msgs = JSONArray()
+            history.takeLast(19).forEach { (role, content) -> msgs.put(JSONObject().put("role", role).put("content", content)) }
+            val conn = openRepoAgent(base, "/api/repo-agent/stream", token)
+            call.conn = conn
+            conn.readTimeout = 320000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Accept", "text/event-stream")
+            conn.outputStream.use { it.write(JSONObject().put("messages", msgs).toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) error(repoHttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty()))
+            var event = ""
+            var answer: String? = null
+            conn.inputStream.bufferedReader().use { reader ->
+                while (answer == null && !call.cancelled) {
+                    val line = reader.readLine() ?: break
+                    if (line.startsWith("event: ")) event = line.substring(7).trim()
+                    if (!line.startsWith("data: ")) continue
+                    val j = JSONObject(line.substring(6))
+                    when (event) {
+                        "round" -> main.post { onProgress("يفكّر… (الجولة ${j.optInt("round")})") }
+                        "tool" -> {
+                            val input = j.optJSONObject("input")
+                            val what = listOf("path", "query", "pattern").map { input?.optString(it).orEmpty() }.firstOrNull { it.isNotBlank() }.orEmpty()
+                            main.post { onProgress("يقرأ المستودع: ${j.optString("name")} $what") }
+                        }
+                        "error" -> error(j.optString("message").ifBlank { j.optString("error") })
+                        "done" -> answer = j.optString("text").ifBlank { "(لم يُرجع الوكيل نصاً)" }
+                    }
+                }
+            }
+            conn.disconnect()
+            answer ?: error("انقطع الاتصال قبل وصول الجواب")
+        }
+        main.post { onDone(r) }
+    }.start()
+}
+
+@Composable
+private fun RepoAgentScreen(onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("admin_stats", android.content.Context.MODE_PRIVATE) }
+    val base = remember { prefs.getString("base", null) ?: (BuildConfig.VIDEO_SERVER_URL.ifBlank { "https://voiceassistantfinal-1.onrender.com/api/generate-video" }.replace("/api/generate-video", "").trimEnd('/')) }
+    var token by remember { mutableStateOf(prefs.getString("repo_token", "") ?: "") }
+    var keepToken by remember { mutableStateOf(prefs.contains("repo_token")) }
+    var question by remember { mutableStateOf("") }
+    var history by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var call by remember { mutableStateOf<RepoCall?>(null) }
+    var progress by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf<String?>(null) }
+    var errMsg by remember { mutableStateOf<String?>(null) }
+    val scroll = rememberScrollState()
+    DisposableEffect(Unit) { onDispose { call?.cancel() } }
+    LaunchedEffect(history.size, progress, errMsg) { scroll.animateScrollTo(scroll.maxValue) }
+
+    fun saveToken() {
+        if (keepToken) prefs.edit().putString("repo_token", token.trim()).apply() else prefs.edit().remove("repo_token").apply()
+    }
+
+    fun send() {
+        val q = question.trim()
+        if (q.isEmpty() || token.isBlank() || call != null) return
+        saveToken()
+        val current = RepoCall()
+        call = current
+        question = ""
+        errMsg = null
+        progress = "جارٍ الإرسال…"
+        history = history + ("user" to q)
+        streamRepoAgent(base, token, history, current, { if (call === current) progress = it }) { res ->
+            if (call === current) {
+                call = null
+                res.onSuccess { history = history + ("assistant" to it) }.onFailure { e ->
+                    history = history.dropLast(1)
+                    question = q
+                    errMsg = e.message ?: "تعذّر الاتصال بالخادم"
+                }
+            }
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("وكيل المستودع", style = MaterialTheme.typography.headlineSmall)
+        Text(base, style = MaterialTheme.typography.labelSmall)
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = token, onValueChange = { token = it }, singleLine = true,
+                label = { Text("رمز الوكيل (REPO_AGENT_TOKEN)") }, visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = keepToken, onCheckedChange = { keepToken = it; saveToken() })
+                Text("تذكّر الرمز على هذا الجهاز")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        saveToken()
+                        status = "جارٍ الفحص…"
+                        fetchRepoStatus(base, token) { res -> status = res.getOrElse { it.message ?: "تعذّر الاتصال بالخادم" } }
+                    },
+                    enabled = token.isNotBlank()
+                ) { Text("فحص الاتصال") }
+                OutlinedButton(onClick = { history = emptyList(); errMsg = null }, enabled = call == null && history.isNotEmpty()) { Text("محادثة جديدة") }
+                OutlinedButton(onClick = onClose) { Text("إغلاق") }
+            }
+            status?.let { Text(it) }
+            history.forEach { (role, content) ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(if (role == "user") "أنت" else "Claude", style = MaterialTheme.typography.labelMedium)
+                        SelectionContainer { Text(content) }
+                    }
+                }
+            }
+            if (call != null) Text(progress, color = MaterialTheme.colorScheme.primary)
+            errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+        OutlinedTextField(
+            value = question, onValueChange = { question = it }, maxLines = 5,
+            label = { Text("اسأل عن الكود") }, modifier = Modifier.fillMaxWidth()
+        )
+        if (call == null) {
+            Button(onClick = { send() }, enabled = token.isNotBlank() && question.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("إرسال") }
+        } else {
+            OutlinedButton(
+                onClick = {
+                    call?.cancel()
+                    call = null
+                    question = history.lastOrNull()?.second.orEmpty()
+                    history = history.dropLast(1)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("إيقاف") }
+        }
+    }
+}
 '''
 
 act = os.path.join(PKG_DIR, "AdminStatsActivity.kt")
@@ -401,4 +625,12 @@ replace_once(
     '                            style = MaterialTheme.typography.titleLarge\n',
     "adminSecretTapModifier",
 )
+replace_once(
+    MANIFEST,
+    "    </application>",
+    '        <activity android:name=".RepoAgentActivity" android:exported="false" android:windowSoftInputMode="adjustResize"\n'
+    '            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />\n    </application>',
+    "RepoAgentActivity",
+)
+
 print(">> Zevorix admin stats screen added. افتحها بـ 7 ضغطات على عنوان Zevorix AI.")
