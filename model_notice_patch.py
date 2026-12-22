@@ -75,3 +75,44 @@ patch(SERVICE, [
 ])
 patch(APP, [("AiSettings.init(this)", "init(this)", False, 1)])
 print(">> Model notice added.")
+
+
+# ---- AGENT_MEMORY_V1: agent mode gets the previous messages of the chat, and the model notice ----
+def replace_once(path, old, new):
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    if text.count(old) != 1:
+        raise SystemExit("AGENT_MEMORY: expected one match of {!r} in {}, found {}".format(old, path, text.count(old)))
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.replace(old, new))
+
+
+RUNNER = os.path.join(PKG, "data", "AgentRunner.kt")
+AGENT = os.path.join(PKG, "data", "AgentService.kt")
+VIEWMODEL = os.path.join(PKG, "viewmodel", "MainViewModel.kt")
+
+with open(SERVICE, "r", encoding="utf-8") as f:
+    done = "fun agentHistory()" in f.read()
+if done:
+    print("   = already applied: agent memory")
+else:
+    replace_once(SERVICE, "    private fun remember(userText: String, answer: String) {",
+                 """    /** Last messages of this chat for agent mode, oldest first. */
+    fun agentHistory(): List<Pair<String, String>> = synchronized(lock) {
+        history.takeLast(10).map { (if (it.first == "model") "assistant" else "user") to it.second.take(2000) }
+    }
+
+    fun rememberAgentTurn(userText: String, answer: String) = remember(userText, answer)
+
+    private fun remember(userText: String, answer: String) {""")
+    replace_once(RUNNER, "lang: String, host: AgentHost): String {",
+                 "lang: String, host: AgentHost, history: List<Pair<String, String>> = emptyList()): String {")
+    replace_once(RUNNER, 'val msgs = mutableListOf("user" to goal)',
+                 'val msgs = (history + ("user" to goal)).toMutableList()')
+    replace_once(VIEWMODEL, 'if (lang == AppLanguage.ENGLISH) "en" else "ar", host\n',
+                 'if (lang == AppLanguage.ENGLISH) "en" else "ar", host, ai.agentHistory()\n')
+    replace_once(VIEWMODEL, "            reply(answer, lang, speak = speak)\n        } catch (e: kotlinx.coroutines.CancellationException) {",
+                 "            ai.rememberAgentTurn(text, answer)\n            reply(answer, lang, speak = speak)\n        } catch (e: kotlinx.coroutines.CancellationException) {")
+    replace_once(AGENT, 'if (json.optString("type") == "tool") {',
+                 'ModelNotice.show(json)\n                if (json.optString("type") == "tool") {')
+    print(">> Agent mode now remembers the conversation.")

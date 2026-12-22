@@ -8706,7 +8706,7 @@ app.post('/api/agent/step', async (req, res) => {
         }
         let trial = null;
         if (onTrial) trial = await agentTrialConsume(deviceId).catch(() => null);
-        const out = { ok: true, ...parsed, step, maxSteps, provider: result.body.provider, model: result.body.model, trial };
+        const out = { ok: true, ...parsed, step, maxSteps, provider: result.body.provider, model: result.body.model, actualModel: result.body.actualModel, trial };
         delete out.invalid;
         return res.json(out);
     } catch (e) {
