@@ -17,7 +17,7 @@ def swap(text, old, new, label):
 JS = r'''<script>
 /* AGENT V1 */
 (function () {
-  var MAX = 5, running = false, stop = false;
+  var MAX = 8, LIMIT = 18000, running = false, stop = false;
   var ref = document.getElementById("btnCode");
   if (!ref) return;
   var btn = document.createElement("button");
@@ -47,6 +47,82 @@ JS = r'''<script>
     Object.keys(m).forEach(function (k) { var r = m[k]; delete r.on; r.Imin = +r.Imin.toFixed(5); r.Imax = +r.Imax.toFixed(5); });
     return { seconds: 3, parts: m, warnings: warn };
   }
+  /* AGENT V2: كتالوج مختار حسب الهدف + تعديلات جزئية */
+  var BASE = "battery,ac_source,signal_gen,resistor,potentiometer,ldr,thermistor,capacitor,inductor,diode,zener,led,rgb_led,bulb,buzzer,speaker,motor,switch,relay,fuse,transistor,transistor_pnp,mosfet_n,opamp,timer555,lm386,reg7805,lm317,gate_and,gate_or,gate_not,gate_nand,gate_xor,arduino".split(",");
+  var SYN = { "حساس":"sensor","مستشعر":"sensor","حرار":"temp therm lm35 ds18 dht ntc","رطوب":"humid moist dht soil","ترب":"soil","مسافة":"distance ultrasonic hc_sr04","حركة":"pir motion","ضوء":"light ldr photo","إضاءة":"light led ldr","غاز":"gas mq","دخان":"smoke mq","ماء":"water pump","مطر":"rain","شاشة":"lcd oled display","محرك":"motor driver l298 l293","سيرفو":"servo","خطوي":"stepper","بلوتوث":"bluetooth hc05","واي فاي":"wifi esp","إنذار":"buzzer siren","صوت":"audio mic speaker sound","مؤقت":"555 timer","عداد":"counter 4017","منظم":"regulator 78 lm317","شحن":"charger tp4056","شمس":"solar","لمس":"touch ttp223","مغناط":"hall reed a3144","ريموت":"ir tsop remote","ساعة":"rtc ds3231","وزن":"load hx711","تيار":"current acs712","اردوينو":"arduino","أردوينو":"arduino","كاشف":"detector sensor","مروحة":"fan motor" };
+  var searches = [];
+  function words(text) {
+    var out = [], low = String(text).toLowerCase();
+    low.split(/[^a-z0-9_]+/).forEach(function (w) { if (w.length >= 3 && !/^(the|and|with|make|build|circuit|when|that|for)$/.test(w)) out.push(w); });
+    low.split(/[^\u0621-\u064a]+/).forEach(function (w) { w = w.replace(/^(وال|بال|لل|ال)/, ""); if (w.length >= 3 && !/^(دارة|دائرة|دوائر|عند|على)$/.test(w)) out.push(w); });
+    Object.keys(SYN).forEach(function (k) { if (low.indexOf(k) >= 0) out = out.concat(SYN[k].split(" ")); });
+    return out;
+  }
+  function describe(k) {
+    var d = TYPES[k], pins = termList({ type: k, id: "_" });
+    return k + (d.vals.length ? "(" + d.vals.slice(0, 12).join("/") + ")" : "") + "[" + pins.join(",") + "]";
+  }
+  /* الأولوية: قطع الدارة الحالية ثم ما طلبه النموذج ثم مطابقات الهدف ثم الأساسيات */
+  function catalog(goal, room) {
+    var all = Object.keys(TYPES), picked = [], seen = {}, out = [], used = 0;
+    function add(k) { if (TYPES.hasOwnProperty(k) && !seen[k]) { seen[k] = 1; picked.push(k); } }
+    function match(list, per) {
+      list.forEach(function (w) {
+        w = String(w).toLowerCase(); if (w.length < 2) return;
+        add(w);
+        all.filter(function (k) { var d = TYPES[k]; return (k + " " + d.en + " " + d.ar).toLowerCase().indexOf(w) >= 0; })
+          .sort(function (a, b) { return a.length - b.length; }).slice(0, per).forEach(add);
+      });
+    }
+    comps.forEach(function (c) { add(c.type); });
+    match(searches, 12); match(words(goal), 8); BASE.forEach(add);
+    for (var i = 0; i < picked.length; i++) { var s = describe(picked[i]); if (used + s.length > room) break; out.push(s); used += s.length + 3; }
+    return out;
+  }
+  function copy(o) { return JSON.parse(JSON.stringify(o)); }
+  function hasOps(o) { return ["add", "set", "remove", "wire", "unwire"].some(function (k) { return Array.isArray(o[k]) && o[k].length; }); }
+  /* يطبّق التعديلات كلها أو لا شيء، ويعيد قائمة الأخطاء ليصححها النموذج */
+  function applyOps(o) {
+    var cs = copy(comps), ws = wires.map(function (w) { return [w.a, w.b]; }), err = [], by = {};
+    function list(k) { return Array.isArray(o[k]) ? o[k] : []; }
+    cs.forEach(function (c) { by[c.id] = c; });
+    list("remove").forEach(function (id) {
+      if (!by[id]) { err.push("remove: unknown id " + id); return; }
+      delete by[id]; cs = cs.filter(function (c) { return c.id !== id; });
+      ws = ws.filter(function (w) { return w[0].indexOf(id + ".") !== 0 && w[1].indexOf(id + ".") !== 0; });
+    });
+    var low = cs.reduce(function (m, c) { return Math.max(m, c.y || 0); }, 0), n = 0;
+    list("add").forEach(function (a) {
+      if (!a || !TYPES.hasOwnProperty(a.type)) { err.push("add: unknown type " + (a && a.type)); return; }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(a.id || "") || by[a.id]) { err.push("add: bad or duplicate id " + a.id); return; }
+      var c = copy(a); c.x = n % 2 ? 260 : 100; c.y = (low || -30) + 90 + Math.floor(n / 2) * 90; n++;
+      if (c.val === undefined) c.val = TYPES[c.type].def;
+      cs.push(c); by[c.id] = c;
+    });
+    list("set").forEach(function (a) {
+      var c = a && by[a.id];
+      if (!c) { err.push("set: unknown id " + (a && a.id)); return; }
+      ["val", "closed", "freq", "amp", "wave", "pos"].forEach(function (k) { if (a[k] !== undefined) c[k] = a[k]; });
+    });
+    function key(w) { return w.slice().sort().join("|"); }
+    list("unwire").forEach(function (w) {
+      var before = ws.length;
+      ws = ws.filter(function (x) { return !Array.isArray(w) || key(x) !== key(w); });
+      if (ws.length === before) err.push("unwire: no such wire " + JSON.stringify(w));
+    });
+    function pinOk(p) {
+      if (typeof p !== "string") return false;
+      var i = p.lastIndexOf("."), c = by[p.slice(0, i)];
+      return !!c && termList(c).indexOf(p.slice(i + 1)) >= 0;
+    }
+    list("wire").forEach(function (w) {
+      if (!Array.isArray(w) || !pinOk(w[0]) || !pinOk(w[1]) || w[0] === w[1]) err.push("wire: bad pins " + JSON.stringify(w));
+      else ws.push([w[0], w[1]]);
+    });
+    if (cs.length > MAX_COMPS || ws.length > MAX_WIRES) err.push("too many parts or wires");
+    if (!err.length && !loadState({ comps: cs, wires: ws }, false)) err.push("invalid circuit");
+    return err.slice(0, 10);
+  }
   function show(lines, before) {
     var box = document.getElementById("answerText");
     box.textContent = lines.join("\n");
@@ -63,21 +139,27 @@ JS = r'''<script>
     var goal = document.getElementById("aiText").value.trim();
     if (!goal) { setStatus("warn", t("اكتب الهدف أولاً.", "Write the goal first.")); return; }
     running = true; stop = false; label(); setBusy(true); btn.disabled = false;
-    var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false;
+    var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [];
+    searches = [];
     try {
       for (var round = 1; round <= MAX && !stop && !done; round++) {
         setStatus("warn", t("الوكيل: الجولة ", "Agent: round ") + round + "/" + MAX);
-        var payload = JSON.stringify({ goal: goal, round: round, maxRounds: MAX,
+        var req = { goal: goal, round: round, maxRounds: MAX,
           comps: comps.map(function (c) { var o = { id: c.id, type: c.type, val: c.val }; if (c.type === "switch" || c.type === "ldr") o.closed = c.closed; return o; }),
-          wires: wires.map(function (w) { return [w.a, w.b]; }), measurements: readings });
-        var obj = extractJson(await askAi("agent", payload));
+          wires: wires.map(function (w) { return [w.a, w.b]; }), measurements: readings, errors: errors };
+        req.catalog = catalog(goal, LIMIT - JSON.stringify(req).length);
+        var payload = JSON.stringify(req);
+        if (payload.length > 20000) throw new Error(t("الدارة أكبر من حد الطلب.", "The circuit is larger than the request limit."));
+        var obj = extractJson(await askAi("agent_ops", payload));
         if (stop) break;
         if (!obj) throw new Error(t("رد غير مفهوم.", "Unreadable reply."));
         log.push(round + ") " + String(obj.report || "").slice(0, 300));
-        /* لا يُقبل "تم" قبل أن يرى النموذج قياسات فعلية */
-        if (obj.done === true && readings && !(readings.warnings || []).length) { done = true; break; } /* لا قبول مع تحذيرات المحاكي (احتراق LED، قصر...) */
-        if (!Array.isArray(obj.comps)) { readings = await measure(); continue; } /* "تم" قبل أي قياس: قس أولاً ثم أعد السؤال */
-        if (!loadState(obj, true)) throw new Error(t("الدائرة المقترحة غير صالحة.", "Invalid proposed circuit."));
+        errors = [];
+        if (Array.isArray(obj.find) && obj.find.length) searches = obj.find.slice(0, 8).concat(searches).slice(0, 24);
+        /* لا يُقبل "تم" قبل قياسات فعلية ولا مع تحذيرات المحاكي */
+        if (obj.done === true && !hasOps(obj) && readings && !(readings.warnings || []).length) { done = true; break; }
+        if (hasOps(obj)) { errors = applyOps(obj); if (errors.length) { log.push("   ⚠ " + errors[0]); continue; } }
+        else if (obj.find) continue;
         readings = await measure();
       }
       log.push(done ? t("✅ الوكيل يرى أن الهدف تحقق. تأكد من النتيجة بنفسك.", "✅ The agent reports the goal is met. Please verify.")
@@ -97,8 +179,8 @@ if "/* AGENT V1 */" not in h:
     i = h.rfind("</body>")
     if i < 0: sys.exit("circuit_agent_patch: لا يوجد </body>")
     h = h[:i] + JS + h[i + 7:]
-if 'mode != "agent"' not in k:
-    k = swap(k, 'mode != "arduino_code") {', 'mode != "arduino_code" && mode != "agent") {', "Kotlin askAi")
+if 'mode != "agent_ops"' not in k:
+    k = swap(k, 'mode != "arduino_code") {', 'mode != "agent_ops" && mode != "arduino_code" && mode != "agent") {', "Kotlin askAi")
 for p, v in ((html, h), (kt, k)):
     with open(p, "w", encoding="utf-8", newline="\n") as f: f.write(v)
 print(">> AGENT V1 applied")

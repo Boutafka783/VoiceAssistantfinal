@@ -6916,7 +6916,24 @@ app.post('/api/delete-data', async (req, res) => {
 // ✅ تم إضافة الأنواع الميكانيكية هنا
 const CIRCUIT_MODES = new Set(['generate', 'explain', 'fix', 'arduino_code', 'generate_mechanical', 'explain_mechanical', 'agent', 'agent_mechanical', 'chat']);
 
+/* ZV-AGENT-OPS V2: وكيل الدوائر بتعديلات جزئية (الإصدارات القديمة من التطبيق تبقى على 'agent') */
+CIRCUIT_MODES.add('agent_ops');
+
 function circuitSystemPrompt(mode, lang) {
+    if (mode === 'agent_ops') {
+        return 'You are an autonomous electronics agent in a circuit simulator. You get JSON with: goal, round, comps, wires, ' +
+            'measurements (null before the first change), errors (your rejected operations) and catalog. ' +
+            'Each catalog entry is type(allowed values)[pin names]. Use only catalog types and exact pin names; a pin is written as ID.pin. ' +
+            'Reply with ONE JSON object and nothing else: {"done":boolean,"report":"one short sentence in ' + (lang === 'en' ? 'English' : 'Arabic') + '",' +
+            '"add":[{"id":"R1","type":"resistor","val":330}],"remove":["R2"],"set":[{"id":"S1","closed":true}],' +
+            '"wire":[["B1.a","R1.a"]],"unwire":[["B1.a","D1.a"]],"find":["keyword"]}. ' +
+            'Pin roles: transistor a=collector, b=emitter, c=base; opamp a=non-inverting, b=inverting, c=output; potentiometer c=wiper; ' +
+            'relay a,b=coil, c=common, out=normally open; diode and led a=anode. Include one power source and protect every LED with a resistor. ' +
+            'Send ONLY changes, never the whole circuit; omit empty lists. Build large designs stage by stage, a few parts per round. ' +
+            'If a part you need is not in the catalog, put English keywords in "find". ' +
+            'Some catalog parts may not be electrically simulated: never claim they work unless the measurements show it. ' +
+            'Set done=true, with no changes, only when the measurements prove the goal is met.';
+    }
     if (mode === 'agent') {
         return circuitSystemPrompt('generate', lang) +
             ' AGENT MODE (overrides the output format above): you get JSON with a goal, the current comps and wires, and measurements from the simulator (null on round 1). ' +
