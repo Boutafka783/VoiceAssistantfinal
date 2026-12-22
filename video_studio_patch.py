@@ -455,10 +455,11 @@ fun VideoStudioScreen(
     }
 
     // AI price quote (debounced)
-    LaunchedEffect(showAiDialog, aiQuality, aiSeconds) {
+    LaunchedEffect(showAiDialog, aiQuality, aiSeconds, aiMode) {
         if (showAiDialog) {
             delay(350)
-            aiQuote = fetchVideoQuote(aiQuality, aiSeconds.toInt())
+            aiQuote = null
+            aiQuote = fetchVideoQuote(aiQuality, aiSeconds.toInt(), aiMode)
         }
     }
 
@@ -515,8 +516,9 @@ fun VideoStudioScreen(
                             )
                         }
                     }
-                    Text("المدة: " + aiSeconds.toInt() + " ثانية", style = MaterialTheme.typography.bodySmall)
-                    Slider(
+                    if (aiMode == "edit") Text("التعديل يُحسب بسعر ثابت (15 ثانية) مهما كان طول المقطع", style = MaterialTheme.typography.bodySmall)
+                    else Text("المدة: " + aiSeconds.toInt() + " ثانية", style = MaterialTheme.typography.bodySmall)
+                    if (aiMode != "edit") Slider(
                         value = aiSeconds,
                         onValueChange = { aiSeconds = it },
                         valueRange = 2f..20f,
@@ -1401,10 +1403,10 @@ private fun httpErrorMessage(code: Int): String = when (code) {
     else -> "خطأ من الخادم ($code)"
 }
 
-private suspend fun fetchVideoQuote(quality: String, seconds: Int): Int? = withContext(Dispatchers.IO) {
+private suspend fun fetchVideoQuote(quality: String, seconds: Int, mode: String): Int? = withContext(Dispatchers.IO) {
     try {
         val request = Request.Builder()
-            .url(videoApiUrl("video-pricing") + "?quality=" + quality + "&duration=" + seconds)
+            .url(videoApiUrl("video-pricing") + "?quality=" + quality + "&duration=" + seconds + "&mode=" + mode)
             .get()
             .build()
         // newBuilder() keeps the failover interceptor; shorter timeouts for this small request.
