@@ -124,12 +124,12 @@ with open(VIEWMODEL, "r", encoding="utf-8") as f:
 if done:
     print("   = already applied: large files")
 else:
-    replace_once(VIEWMODEL, "premiumMaxWorkingFileBytes = 4_000_000", "premiumMaxWorkingFileBytes = 15_000_000")
+    replace_once(VIEWMODEL, "premiumMaxWorkingFileBytes = 12_000_000", "premiumMaxWorkingFileBytes = 15_000_000")
     replace_once(VIEWMODEL, "if (parsed is ParsedCommand.Unknown && _uiState.value.agentMode) {",
                  "if (parsed is ParsedCommand.Unknown && _uiState.value.agentMode && ai.workingFile == null) {")
     with open(VIEWMODEL, "r", encoding="utf-8") as f:
         t = f.read()
-    for old, new in (("4MB", "15MB"), ("4 MB", "15 MB"), ("4 ميجابايت", "15 ميجابايت")):
+    for old, new in (("12MB", "15MB"), ("12 MB", "15 MB"), ("12 ميجابايت", "15 ميجابايت")):
         t = t.replace(old, new)
     with open(VIEWMODEL, "w", encoding="utf-8", newline="\n") as f:
         f.write(t)
