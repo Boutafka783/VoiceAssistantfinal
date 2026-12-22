@@ -1529,48 +1529,8 @@ async function orVideo(prompt, image) {
     const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
     const model = await orModelId('gemini', GEMINI_VIDEO_MODEL);
-    return orVideoJob({ model, prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
-        ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: orDataUrl(image) }, frame_type: 'first_frame' }] } : {}) });
-}
-const orResolution = vp => vp.quality === '1080p' ? '1080p' : '720p';
-const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.buffer.toString('base64')}`;
-
-// Video editing: the source video goes to Gemini Omni as a reference. No duration: the edit keeps the clip's own length.
-async function orEditVideo(file, prompt) {
-    const vp = orVideoOpts.getStore() || { quality: VIDEO_DEFAULT_QUALITY };
-    const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
-    return orVideoJob({ model: await orModelId('gemini', GEMINI_VIDEO_MODEL), prompt, resolution: orResolution(vp),
-        input_references: [{ type: 'video_url', video_url: { url: orDataUrl(file, mime) } }] }, 180_000);
-}
-
-// Video from audio (+ optional image). Gemini Omni takes no audio, so another OpenRouter video model is used.
-// OpenRouter accepts audio only as a public https link for it: the file is held in memory under a random link.
-const OR_AUDIO_VIDEO_MODEL = (process.env.OR_AUDIO_VIDEO_MODEL || 'alibaba/wan-3.0').trim();
-const tempMedia = new Map();   // id -> { buffer, mime }
-app.get('/tmp-media/:id', (req, res) => {
-    const m = tempMedia.get(req.params.id);
-    if (!m) return res.status(404).end();
-    res.set('Content-Type', m.mime);
-    res.set('Cache-Control', 'no-store');
-    res.send(m.buffer);
-});
-async function orAudioVideo(prompt, image, audio, publicBase) {
-    const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
-    const id = crypto.randomBytes(24).toString('hex');
-    tempMedia.set(id, { buffer: audio.buffer, mime: audio.mimetype });
-    const expire = setTimeout(() => tempMedia.delete(id), OMNI_TIMEOUT_MS + 60_000);
-    if (expire.unref) expire.unref();
-    try {
-        return await orVideoJob({ model: OR_AUDIO_VIDEO_MODEL, prompt, resolution: orResolution(vp), duration: Math.max(2, vp.seconds),
-            input_references: [
-                ...(image ? [{ type: 'image_url', image_url: { url: orDataUrl(image) } }] : []),
-                { type: 'audio_url', audio_url: { url: `${publicBase}/tmp-media/${id}` } }
-            ] });
-    } finally { clearTimeout(expire); tempMedia.delete(id); }
-}
-
-async function orVideoJob(body, submitTimeoutMs = 60_000) {
-    let job = await (await orFetch('videos', body, submitTimeoutMs)).json();
+    let job = await (await orFetch('videos', { model, prompt, resolution: vp.quality === '1080p' ? '1080p' : '720p', duration: Math.max(3, vp.seconds),
+        ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: `data:${image.mimetype};base64,${image.buffer.toString('base64')}` }, frame_type: 'first_frame' }] } : {}) }, 60_000)).json();
     const id = encodeURIComponent(job.id), deadline = Date.now() + OMNI_TIMEOUT_MS;
     while (job.status === 'pending' || job.status === 'in_progress') {
         if (Date.now() > deadline) throw new Error('openrouter video: timeout');
@@ -3338,6 +3298,24 @@ setInterval(() => {
     for (const [k, v] of ttsPaidReplies) if (v.exp <= now) ttsPaidReplies.delete(k);
 }, 60_000).unref();
 
+// The app plays raw PCM (16-bit, 24 kHz, mono) through AudioTrack, so Edge's MP3 must be decoded here.
+function mp3ToPcm24k(mp3) {
+    const { execFile } = require('child_process');
+    let bin = process.env.FFMPEG_PATH;
+    if (!bin) { try { bin = require('ffmpeg-static'); } catch (_) {} }
+    return new Promise((resolve, reject) => {
+        const child = execFile(bin || 'ffmpeg',
+            ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '24000', '-ac', '1', 'pipe:1'],
+            { encoding: 'buffer', timeout: 20_000, maxBuffer: 32 * 1024 * 1024 },
+            (err, stdout) => {
+                if (err || !stdout || stdout.length < 200) return reject(new Error('mp3 decode failed: ' + ((err && err.message) || 'empty output')));
+                resolve(stdout);
+            });
+        child.stdin.on('error', () => {}); // the callback above reports the real failure
+        child.stdin.end(mp3);
+    });
+}
+
 async function geminiTtsPcm(text, voice) {
     let lastErr = null;
     const keyTries = Math.min(Math.max(GEMINI_API_KEYS.length, 1), 3);
@@ -3440,7 +3418,7 @@ app.post('/api/ai/tts', async (req, res) => {
         try {
             // 1) Edge TTS (free, no API key)
             const edge = await edgeTtsBuffer(cleanText, voiceId);
-            payload = edge.audio; contentType = 'audio/mpeg'; ttsVoice = edge.voice; ttsEngine = 'edge-tts';
+            payload = await mp3ToPcm24k(edge.audio); contentType = 'application/octet-stream'; ttsVoice = edge.voice; ttsEngine = 'edge-tts'; sampleRate = '24000';
         } catch (edgeErr) {
             // 2) Fallback: Gemini TTS (needs a Gemini key; may need billing)
             console.warn('[tts] edge failed, falling back to Gemini:', edgeErr && edgeErr.message);
@@ -3789,7 +3767,7 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, () => useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
+        (useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
             console.error('Edit Video Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Edit failed: ${err.message}`, 'Edit failed');
         });
@@ -3813,12 +3791,12 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     if (prompt.length < 3 || prompt.length > 500) return res.status(400).json({ error: 'Invalid prompt' });
     if (image && (!REF_IMAGE_MIMES.includes(image.mimetype) || image.size > REF_IMAGE_MAX)) return res.status(400).json({ error: 'Invalid image' });
     if (audio && (!REF_AUDIO_MIMES.includes(audio.mimetype) || audio.size > REF_AUDIO_MAX)) return res.status(400).json({ error: 'Invalid audio' });
-    if (!omniReady() && HF_REF_VIDEOS.length === 0) return res.status(503).json({ error: 'Video from image/audio is not configured' });
+    if (GEMINI_API_KEYS.length === 0 && HF_REF_VIDEOS.length === 0) return res.status(503).json({ error: 'Video from image/audio is not configured' });
 
     const vp = videoPricing(body);
     const cost = vp.cost;
     try {
-        const licensed = omniReady() && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
+        const licensed = GEMINI_API_KEYS.length > 0 && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
         if (!licensed && HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
@@ -3826,11 +3804,10 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
             return;
         }
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
-        if (!omniReady()) return res.status(503).json({ error: 'Video from image/audio is not configured' });
-        const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
+        if (GEMINI_API_KEYS.length === 0) return res.status(503).json({ error: 'Video from image/audio is not configured' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(async omniErr => {
+        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId)).catch(async omniErr => {
             console.warn('[video] Gemini Omni (refs) failed, trying Hugging Face:', String(omniErr.message || '').slice(0, 200));
             for (const entry of HF_REF_VIDEOS) {
                 const inp = entry.input || [];
@@ -4323,9 +4300,8 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const OMNI_TIMEOUT_MS = parseInt(process.env.OMNI_TIMEOUT_MS) || 600_000;
 const OMNI_VIDEO_MIMES = ['video/mp4', 'video/mpeg', 'video/quicktime', 'video/webm', 'video/3gpp'];
 
-const omniReady = () => !!OR_PAID || GEMINI_API_KEYS.length > 0;
 function useOmni(requestedModel) {
-    if (!omniReady()) return false;
+    if (GEMINI_API_KEYS.length === 0) return false;
     return !requestedModel || requestedModel === GEMINI_VIDEO_MODEL;
 }
 
@@ -4720,17 +4696,7 @@ async function generateVideoWithOmni(prompt, deviceId, jobId) {
     console.log(`🚀 ${GEMINI_VIDEO_MODEL} video ready for ${deviceId}`);
 }
 
-// The job was paid for with a license: required before the server spends OpenRouter credit on it.
-async function paidJob(jobId) {
-    const job = jobId ? (await db.collection('jobs').doc(jobId).get()).data() : null;
-    return !!(job && job.cost > 0 && isValidLicenseKey(job.licenseKey));
-}
-
 async function editVideoWithOmni(file, prompt, deviceId, jobId) {
-    if (OR_PAID) {
-        const paid = await paidJob(jobId);
-        return omniSaveAndNotify(await orLicense.run(paid, () => orEditVideo(file, prompt)), deviceId, jobId, prompt);
-    }
     // The uploaded file only exists for the key that uploaded it: one key for the whole job.
     const key = getNextGeminiKey();
     const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
@@ -4749,11 +4715,11 @@ const REF_AUDIO_MIMES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 
 const REF_IMAGE_MAX = 15 * 1024 * 1024;
 const REF_AUDIO_MAX = 30 * 1024 * 1024;
 
-async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase) {
-    if (OR_PAID) {
-        const paid = await paidJob(jobId);
-        const make = () => audio ? orAudioVideo(prompt, image, audio, publicBase) : orVideo(prompt, image);
-        return omniSaveAndNotify(await orLicense.run(paid, make), deviceId, jobId, prompt);
+async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId) {
+    if (OR_PAID && image && !audio) {
+        const job = jobId ? (await db.collection('jobs').doc(jobId).get()).data() : null;
+        const paid = !!(job && job.cost > 0 && isValidLicenseKey(job.licenseKey));
+        return omniSaveAndNotify(await orLicense.run(paid, () => orVideo(prompt, image)), deviceId, jobId, prompt);
     }
     // Uploaded files only exist for the key that uploaded them: one key for the whole job.
     const key = getNextGeminiKey();

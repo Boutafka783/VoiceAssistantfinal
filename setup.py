@@ -51448,3 +51448,49 @@ def _first_video_free():
     print(">> first video free: removed %d client gate(s)" % n)
 
 _first_video_free()
+
+
+# ============================================================================
+# LIVE voice fix (licensed / human voice). Must stay at the END of setup.py.
+#  1) barge-in starts when audio is actually audible, not while it is still downloading
+#  2) one replyId per live turn, so the server charges one TTS credit per reply
+# ============================================================================
+def _live_fix(path, pairs):
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    for old, new in pairs:
+        if src.count(old) != 1:
+            print("!! LIVE VOICE FIX skipped for", path, "- anchor not found:", old.strip()[:60])
+            return
+        src = src.replace(old, new)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(">> LIVE VOICE FIX applied:", path)
+
+_live_fix("app/src/main/java/com/zevorix/assistant/speech/HumanVoicePlayer.kt", [
+    ("    fun speak(text: String, voiceId: String,",
+     "    /** Set by the caller to bill several speak() calls as one reply. */\n"
+     "    var sharedReplyId: String? = null\n\n"
+     "    fun speak(text: String, voiceId: String,"),
+    ("val replyId = java.util.UUID.randomUUID().toString()",
+     "val replyId = sharedReplyId ?: java.util.UUID.randomUUID().toString()"),
+])
+
+_live_fix("app/src/main/java/com/zevorix/assistant/speech/LiveVoiceEngine.kt", [
+    ("    private var systemCounter = 0\n",
+     "    private var systemCounter = 0\n"
+     "    private var replyIdTurn = -1\n"),
+    ("        bargeIn.start()\n        val myTurn = turn\n",
+     "        val myTurn = turn\n"),
+    ("            human.speak(text, _state.value.voiceId, false, {}, { remaining -> onHumanDone(myTurn, remaining) })\n",
+     "            if (replyIdTurn != myTurn) {\n"
+     "                replyIdTurn = myTurn\n"
+     "                human.sharedReplyId = java.util.UUID.randomUUID().toString()\n"
+     "            }\n"
+     "            human.speak(text, _state.value.voiceId, false,\n"
+     "                { if (myTurn == turn && active && speaking) bargeIn.start() },\n"
+     "                { remaining -> onHumanDone(myTurn, remaining) })\n"),
+    ("        currentSystemId = id\n",
+     "        currentSystemId = id\n"
+     "        bargeIn.start()\n"),
+])
