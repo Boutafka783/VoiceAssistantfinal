@@ -422,3 +422,51 @@ test('route /stream: client disconnect aborts the upstream request (no wasted to
         assert.equal(closed, true, 'upstream connection should be closed after the client left');
     } finally { srv.server.close(); m.server.closeAllConnections?.(); m.server.close(); }
 });
+
+// ── التعديل ──
+const { Workspace } = require('./repo_agent');
+
+test('edit: staged only, visible to reads, protected and ambiguous edits rejected', async () => {
+    const files = { 'a.js': 'x = 1;\r\ny = 1;\r\n', '.github/workflows/b.yml': 'on: push' };
+    const src = { listAll: async () => Object.keys(files).map(path => ({ path, size: 1, sha: path })), read: async p => files[p] };
+    const tools = new RepoTools(new Workspace(src));
+    assert.equal((await tools.run('edit_file', { path: 'a.js', old_text: 'x = 1;', new_text: 'x = 2;' })).isError, false);
+    assert.match((await tools.run('read_file', { path: 'a.js' })).text, /x = 2;/);
+    assert.equal(files['a.js'], 'x = 1;\r\ny = 1;\r\n');
+    assert.equal((await tools.run('edit_file', { path: 'a.js', old_text: ' = ', new_text: ':' })).isError, true);
+    assert.equal((await tools.run('edit_file', { path: '.github/workflows/b.yml', old_text: 'push', new_text: 'x' })).isError, true);
+    assert.equal((await tools.run('create_file', { path: 'a.js', content: '' })).isError, true);
+    assert.equal((await new RepoTools(src).run('edit_file', { path: 'a.js', old_text: 'x', new_text: 'y' })).isError, true);
+});
+
+test('edit route: commits to a claude/ branch only, merge needs the reviewed sha', async () => {
+    const SHA = 'a'.repeat(40), writes = [], routes = {};
+    let turn = 0;
+    const reply = o => ({ ok: true, status: 200, json: async () => o, text: async () => (typeof o === 'string' ? o : JSON.stringify(o)) });
+    const fetchFn = async (url, opt = {}) => {
+        if (url.includes('anthropic')) return reply(turn++ === 0
+            ? { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: '1', name: 'edit_file', input: { path: 'a.js', old_text: 'one', new_text: 'two' } }] }
+            : { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] });
+        if (opt.method && opt.method !== 'GET') { writes.push([opt.method, url.split('/repos/o/r')[1], JSON.parse(opt.body)]); return reply({ sha: SHA }); }
+        if (url.includes('/git/blobs/')) return reply('one');
+        if (url.includes('/git/ref/heads/')) return reply({ object: { sha: SHA } });
+        if (url.includes('/git/commits/')) return reply({ tree: { sha: 't' } });
+        if (url.includes('/git/trees/')) return reply({ tree: [{ type: 'blob', path: 'a.js', sha: 's1', mode: '100755', size: 3 }] });
+        return reply({ files: [{ filename: 'a.js', patch: '-one\n+two' }] });
+    };
+    const app = { get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; } };
+    registerRepoAgent(app, { apiKey: 'k', fetchFn, logger: { log() {}, warn() {} }, env: { REPO_AGENT_TOKEN: 't', REPO_AGENT_GH_REPO: 'o/r', REPO_AGENT_GH_WRITE_TOKEN: 'w' } });
+    const call = async (path, body) => {
+        const res = { code: 200, set() {}, status(c) { this.code = c; return this; }, json(o) { this.body = o; } };
+        await routes[path]({ ip: '1', body, get: () => 'Bearer t' }, res);
+        return res;
+    };
+    const res = await call('/api/repo-agent/ask', { prompt: 'fix', allow_edits: true });
+    assert.match(res.body.change.branch, /^claude\//);
+    assert.deepEqual(writes.map(w => w[1]), ['/git/trees', '/git/commits', '/git/refs']);
+    assert.equal(writes[0][2].tree[0].mode, '100755');
+    assert.equal((await call('/api/repo-agent/merge', { branch: 'main', sha: SHA })).code, 400);
+    assert.equal((await call('/api/repo-agent/merge', { branch: res.body.change.branch, sha: 'b'.repeat(40) })).code, 409);
+    assert.equal((await call('/api/repo-agent/merge', { branch: res.body.change.branch, sha: SHA })).code, 200);
+    assert.equal(writes.at(-1)[1], '/merges');
+});

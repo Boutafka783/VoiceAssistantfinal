@@ -137,13 +137,14 @@ class GitHubSource {
         this._tree = null; this._treeAt = 0; this._map = new Map(); this.truncated = false;
         this._blobs = new Map(); this._blobBytes = 0;   // sha -> text (غير قابلة للتغيير، فالتخزين آمن)
     }
-    async _gh(apiPath, accept) {
+    async _gh(apiPath, accept, method = 'GET', body) {
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), 20000);
         try {
             const headers = { 'User-Agent': 'zevorix-repo-agent', 'X-GitHub-Api-Version': '2022-11-28', Accept: accept || 'application/vnd.github+json' };
             if (this.token) headers.Authorization = `Bearer ${this.token}`;
-            const res = await this.fetchFn(`https://api.github.com${apiPath}`, { headers, signal: ac.signal });
+            if (body) headers['Content-Type'] = 'application/json';
+            const res = await this.fetchFn(`https://api.github.com${apiPath}`, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: ac.signal });
             if (!res.ok) throw new Error(`github ${res.status}`);
             return res;
         } finally { clearTimeout(timer); }
@@ -179,6 +180,102 @@ class GitHubSource {
         return text;
     }
 }
+
+// ----------------------------------------------------------------------------
+// Editing: التعديلات تُجمَّع في الذاكرة ثم تُحفظ في فرع claude/... فقط.
+// لا شيء يصل إلى الفرع الرئيسي إلا بموافقة المالك (مسار merge).
+// ----------------------------------------------------------------------------
+const BRANCH_RE = /^claude\/[a-z0-9-]{6,60}$/;
+const PROTECTED = /^\.github\//i;          // ملفات Actions تصل إلى أسرار المستودع
+const MAX_CHANGED_FILES = 20;
+
+// طبقة فوق المصدر: القراءة ترى التعديلات غير المحفوظة.
+class Workspace {
+    constructor(source) { this.src = source; this.staged = new Map(); this.origin = new Map(); }
+    get truncated() { return this.src.truncated; }
+    async listAll() {
+        const map = new Map((await this.src.listAll()).map(f => [f.path, f]));
+        for (const [p, t] of this.staged) map.set(p, { ...map.get(p), path: p, size: Buffer.byteLength(t) });
+        return [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
+    }
+    async read(p) { return this.staged.has(p) ? this.staged.get(p) : this.src.read(p); }
+    _target(p) {
+        const np = normalizePath(p);
+        if (!np || isHidden(np) || PROTECTED.test(np)) throw new Error('editing this path is not allowed');
+        if (!this.staged.has(np) && this.staged.size >= MAX_CHANGED_FILES) throw new Error(`too many changed files (max ${MAX_CHANGED_FILES})`);
+        return np;
+    }
+    async _stage(np, text) {
+        if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error('file too large');
+        if (!this.origin.has(np)) this.origin.set(np, (await this.src.listAll()).find(f => f.path === np) || null);
+        this.staged.set(np, text);
+    }
+    async edit({ path: p, old_text, new_text } = {}) {
+        const np = this._target(p);
+        if (typeof old_text !== 'string' || !old_text || typeof new_text !== 'string') throw new Error('old_text and new_text are required');
+        if (new_text.includes('[REDACTED')) throw new Error('new_text contains a redaction placeholder; edit around the secret');
+        const text = await this.read(np);
+        const crlf = s => (text.includes('\r\n') ? s.replace(/\r?\n/g, '\r\n') : s);
+        const from = crlf(old_text);
+        const parts = text.split(from);
+        if (parts.length !== 2) throw new Error(`old_text must appear exactly once (found ${parts.length - 1}); copy it exactly, without line numbers`);
+        await this._stage(np, parts[0] + crlf(new_text) + parts[1]);
+        return `edited ${np}`;
+    }
+    async create({ path: p, content } = {}) {
+        const np = this._target(p);
+        if (typeof content !== 'string') throw new Error('content is required');
+        if (content.includes('[REDACTED')) throw new Error('content contains a redaction placeholder');
+        await this.src.listAll();
+        if (this.staged.has(np) || (await this.src.listAll()).some(f => f.path === np)) throw new Error('file already exists: use edit_file');
+        await this._stage(np, content);
+        return `created ${np}`;
+    }
+}
+
+// يحفظ كل التعديلات في commit واحد على فرع claude/... (جديد، أو نفس فرع المحادثة).
+async function commitChanges({ writer, baseRef, branch, ws, message }) {
+    const R = `/repos/${writer.repo}`;
+    const json = async (p, method, body) => (await writer._gh(p, undefined, method, body)).json();
+    const from = branch || baseRef;
+    const head = (await json(`${R}/git/ref/heads/${from}`)).object.sha;
+    const commit = await json(`${R}/git/commits/${head}`);
+    const current = new Map(((await json(`${R}/git/trees/${commit.tree.sha}?recursive=1`)).tree || []).map(t => [t.path, t]));
+    const tree = [];
+    for (const [p, content] of ws.staged) {
+        const now = current.get(p), was = ws.origin.get(p);
+        if ((now && now.sha) !== (was && was.sha)) throw new Error(`${p} changed on GitHub while editing; ask again`);
+        tree.push({ path: p, mode: (now && now.mode) || '100644', type: 'blob', content });
+    }
+    const newTree = await json(`${R}/git/trees`, 'POST', { base_tree: commit.tree.sha, tree });
+    const made = await json(`${R}/git/commits`, 'POST', { message, tree: newTree.sha, parents: [head] });
+    const name = branch || `claude/${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(3).toString('hex')}`;
+    if (branch) await json(`${R}/git/refs/heads/${name}`, 'PATCH', { sha: made.sha });
+    else await json(`${R}/git/refs`, 'POST', { ref: `refs/heads/${name}`, sha: made.sha });
+
+    // الفرق الكامل للفرع مقارنةً بالأساس، ليراجعه المالك قبل الدمج.
+    const out = { branch: name, sha: made.sha, base: baseRef, files: [...ws.staged.keys()], url: `https://github.com/${writer.repo}/compare/${baseRef}...${name}`, diff: '' };
+    try {
+        const cmp = await json(`${R}/compare/${baseRef}...${made.sha}`);
+        out.files = (cmp.files || []).map(f => f.filename);
+        out.diff = cut(redact((cmp.files || []).map(f => `=== ${f.filename}\n${f.patch || '(الفرق كبير: افتحه على GitHub)'}`).join('\n\n')), 20000);
+    } catch (_) { /* الرابط يكفي */ }
+    return out;
+}
+
+const EDIT_TOOLS = [
+    {
+        name: 'edit_file',
+        description: 'Replace one exact, unique piece of text in an existing file. old_text must match the file exactly (no line numbers); read the range first.',
+        input_schema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] }
+    },
+    {
+        name: 'create_file',
+        description: 'Create a new file. Fails if it already exists.',
+        input_schema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] }
+    }
+];
+const EDIT_PROMPT = 'Editing is enabled for this request. This overrides the read-only rule above: use edit_file and create_file to make the changes the user asked for, and nothing more. Your changes go to a separate branch that the owner reviews before merging. You cannot run code or edit .github/. Files whose name ends in _patch.py generate app code at build time: edit the generator, not its output. Finish by listing what you changed and what is untested.';
 
 // ----------------------------------------------------------------------------
 // Tools
@@ -278,6 +375,8 @@ class RepoTools {
             else if (name === 'file_outline') text = await this.fileOutline(input);
             else if (name === 'search_code') text = await this.searchCode(input);
             else if (name === 'read_file') text = await this.readFile(input);
+            else if (name === 'edit_file' && this.src instanceof Workspace) text = await this.src.edit(input);
+            else if (name === 'create_file' && this.src instanceof Workspace) text = await this.src.create(input);
             else return { text: `unknown tool: ${name}`, isError: true };
             return { text: cut(redact(text), MAX_TOOL_RESULT_CHARS), isError: false };
         } catch (e) {
@@ -484,7 +583,7 @@ async function streamAnthropic({ apiUrl, apiKey, body, signal, fetchFn, onText }
  *   {type:'tool', id, name, input}             النموذج طلب أداة وبدأ التنفيذ
  *   {type:'tool_result', id, name, ok, chars, ms}
  */
-async function runAgent({ tools, apiKey, model, messages, maxRounds = 10, maxTotalToolChars = 150000, signal, fetchFn = fetch, apiUrl = 'https://api.anthropic.com/v1/messages', system = SYSTEM_PROMPT, stream = false, onEvent = null }) {
+async function runAgent({ tools, apiKey, model, messages, maxRounds = 10, maxTotalToolChars = 150000, signal, fetchFn = fetch, apiUrl = 'https://api.anthropic.com/v1/messages', system = SYSTEM_PROMPT, stream = false, onEvent = null, toolDefs = TOOLS, maxTokens = 4096 }) {
     const emit = ev => { if (onEvent) { try { onEvent(ev); } catch (_) { /* العميل انقطع */ } } };
     const convo = messages.map(m => ({ role: m.role, content: m.content }));
     const steps = []; const usage = { input: 0, output: 0 };
@@ -494,9 +593,9 @@ async function runAgent({ tools, apiKey, model, messages, maxRounds = 10, maxTot
         const n = round + 1;
         const finalRound = round === maxRounds - 1 || toolChars > maxTotalToolChars;
         const body = {
-            model, max_tokens: 4096,
+            model, max_tokens: maxTokens,
             system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-            tools: TOOLS, messages: convo
+            tools: toolDefs, messages: convo
         };
         if (finalRound) body.tool_choice = { type: 'none' };
         emit({ type: 'round', round: n });
@@ -578,6 +677,11 @@ function registerRepoAgent(app, deps = {}) {
     } catch (e) { log.warn('[repo-agent] disabled: ' + e.message); return null; }
     if (!sources.length) { log.warn('[repo-agent] disabled: set REPO_AGENT_GH_REPO or REPO_AGENT_LOCAL_DIR'); return null; }
 
+    // التعديل معطّل ما لم يوجد توكن كتابة منفصل.
+    const writeToken = String(env.REPO_AGENT_GH_WRITE_TOKEN || '').trim();
+    const ghSource = (s, ref, tok) => new GitHubSource({ repo: s.repo, ref, token: tok, fetchFn: deps.fetchFn || fetch });
+    const canEdit = s => !!writeToken && s.kind === 'github';
+
     // Only repositories listed by the server can be chosen by a request.
     const repos = new Map(sources.map(s => [s.name, { source: s, tools: new RepoTools(s) }]));
     const names = [...repos.keys()];
@@ -622,7 +726,36 @@ function registerRepoAgent(app, deps = {}) {
         if (!pick(req.body && req.body.repo)) { res.status(400).json({ ok: false, error: 'unknown repo', repos: names }); return null; }
         if (daily.day !== today()) daily = { day: today(), tokens: 0 };
         if (daily.tokens >= dailyCap) { res.status(429).json({ ok: false, error: 'daily token cap reached' }); return null; }
+        const { allow_edits: edits, branch } = req.body || {};
+        if (edits && !canEdit(pick(req.body.repo).source)) { res.status(400).json({ ok: false, error: 'editing disabled', message: 'أضف REPO_AGENT_GH_WRITE_TOKEN على الخادم' }); return null; }
+        if (branch && !BRANCH_RE.test(String(branch))) { res.status(400).json({ ok: false, error: 'bad branch' }); return null; }
         return messages;
+    };
+    // يشغّل الوكيل، ثم يحفظ التعديلات فقط إذا أنهى النموذج عمله بشكل طبيعي.
+    const execute = async (body, messages, extra) => {
+        const chosen = pick(body.repo);
+        const base = chosen.source;
+        const branch = body.branch && canEdit(base) ? String(body.branch) : '';
+        const src = branch ? ghSource(base, branch, base.token) : base;
+        const ws = body.allow_edits ? new Workspace(src) : null;
+        const out = await runAgent({
+            ...extra, apiKey, model: await resolveModel(model), messages, fetchFn, apiUrl,
+            tools: new RepoTools(ws || src),
+            system: systemFor(base.name) + (ws ? '\n' + EDIT_PROMPT : ''),
+            toolDefs: ws ? [...TOOLS, ...EDIT_TOOLS] : TOOLS,
+            maxTokens: ws ? 8192 : 4096,
+            maxRounds: ws ? Math.max(maxRounds, 16) : maxRounds
+        });
+        account(out);
+        if (ws && ws.staged.size) {
+            if (out.stopReason !== 'end_turn') out.text += '\n\n⚠️ لم يكتمل العمل، لذلك لم تُحفظ أي تعديلات. قسّم الطلب إلى أجزاء أصغر.';
+            else try {
+                const writer = ghSource(base, base.ref, writeToken);
+                const title = messages[messages.length - 1].content.replace(/\s+/g, ' ').slice(0, 60);
+                out.change = await commitChanges({ writer, baseRef: base.ref, branch, ws, message: `Claude: ${title}` });
+            } catch (e) { out.text += '\n\n⚠️ تعذّر حفظ التعديلات: ' + String(e.message).slice(0, 200); }
+        }
+        return out;
     };
     const account = out => { daily.tokens += out.usage.input + out.usage.output; log.log(`[repo-agent] ok rounds=${out.rounds} tools=${out.steps.length} tokens=${out.usage.input}+${out.usage.output}`); };
 
@@ -633,7 +766,7 @@ function registerRepoAgent(app, deps = {}) {
         const { source } = chosen;
         try {
             const files = await source.listAll();
-            res.json({ ok: true, repos: names, source: source.kind, name: source.name, files: files.length, model, maxRounds, dailyTokensUsed: daily.day === today() ? daily.tokens : 0, dailyCap });
+            res.json({ ok: true, repos: names, source: source.kind, name: source.name, files: files.length, model, maxRounds, canEdit: canEdit(source), dailyTokensUsed: daily.day === today() ? daily.tokens : 0, dailyCap });
         } catch (e) { res.status(502).json({ ok: false, error: 'source failed', message: String(e.message).slice(0, 200) }); }
     });
 
@@ -646,11 +779,9 @@ function registerRepoAgent(app, deps = {}) {
             const timer = setTimeout(() => ac.abort(), 180000);
             if (res.on) res.on('close', () => { if (!res.writableEnded) ac.abort(); });
             let out;
-            const chosen = pick(req.body && req.body.repo);
-            try { out = await runAgent({ tools: chosen.tools, system: systemFor(chosen.source.name), apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl }); }
+            try { out = await execute(req.body || {}, messages, { signal: ac.signal }); }
             finally { clearTimeout(timer); }
-            account(out);
-            res.json({ ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
+            res.json({ ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model, change: out.change });
         } catch (e) {
             log.warn('[repo-agent] failed: ' + String(e.message || e).slice(0, 200));
             res.status(502).json({ ok: false, error: 'agent failed', message: String(e.message || e).slice(0, 200) });
@@ -674,10 +805,8 @@ function registerRepoAgent(app, deps = {}) {
         const ping = setInterval(() => { if (!closed) res.write(': ping\n\n'); }, 15000);
         const timer = setTimeout(() => ac.abort(), 300000);
         try {
-            const chosen = pick(req.body && req.body.repo);
-            const out = await runAgent({ tools: chosen.tools, system: systemFor(chosen.source.name), apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl, stream: true, onEvent: ev => send(ev.type, ev) });
-            account(out);
-            send('done', { ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
+            const out = await execute(req.body || {}, messages, { signal: ac.signal, stream: true, onEvent: ev => send(ev.type, ev) });
+            send('done', { ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model, change: out.change });
         } catch (e) {
             log.warn('[repo-agent] stream failed: ' + String(e.message || e).slice(0, 200));
             send('error', { ok: false, error: 'agent failed', message: String(e.message || e).slice(0, 200) });
@@ -687,8 +816,25 @@ function registerRepoAgent(app, deps = {}) {
         }
     });
 
+    // الدمج: بطلب صريح من المالك، ولنفس الـ commit الذي راجعه.
+    app.post('/api/repo-agent/merge', async (req, res) => {
+        if (!gate(req, res)) return;
+        const { repo, branch, sha } = req.body || {};
+        const chosen = pick(repo);
+        if (!chosen || !canEdit(chosen.source) || !BRANCH_RE.test(String(branch)) || !/^[0-9a-f]{40}$/.test(String(sha))) return res.status(400).json({ ok: false, error: 'bad merge request' });
+        const base = chosen.source;
+        try {
+            const writer = ghSource(base, base.ref, writeToken);
+            const tip = (await (await writer._gh(`/repos/${base.repo}/git/ref/heads/${branch}`)).json()).object.sha;
+            if (tip !== sha) return res.status(409).json({ ok: false, error: 'branch changed', message: 'تغيّر الفرع بعد المراجعة' });
+            await writer._gh(`/repos/${base.repo}/merges`, undefined, 'POST', { base: base.ref, head: sha, commit_message: `Merge ${branch}` });
+            base._treeAt = 0;
+            res.json({ ok: true, base: base.ref });
+        } catch (e) { res.status(502).json({ ok: false, error: 'merge failed', message: String(e.message).slice(0, 200) }); }
+    });
+
     log.log(`[repo-agent] ready: ${source.kind}:${names.join(', ')} model=${model}`);
     return { source, tools };
 }
 
-module.exports = { registerRepoAgent, LocalSource, GitHubSource, RepoTools, runAgent, readAnthropicStream, normalizePath, normalizeMessages, isHidden, redact, TOOLS };
+module.exports = { Workspace, registerRepoAgent, LocalSource, GitHubSource, RepoTools, runAgent, readAnthropicStream, normalizePath, normalizeMessages, isHidden, redact, TOOLS };

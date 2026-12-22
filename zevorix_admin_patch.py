@@ -456,6 +456,7 @@ private fun fetchRepoStatus(base: String, token: String, repo: String, onDone: (
 
 private fun streamRepoAgent(
     base: String, token: String, repo: String, history: List<Pair<String, String>>, call: RepoCall,
+    allowEdits: Boolean, branch: String, onChange: (JSONObject) -> Unit,
     onProgress: (String) -> Unit, onDone: (Result<String>) -> Unit
 ) {
     val main = Handler(Looper.getMainLooper())
@@ -470,7 +471,7 @@ private fun streamRepoAgent(
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("Accept", "text/event-stream")
-            conn.outputStream.use { it.write(JSONObject().put("messages", msgs).put("repo", repo).toString().toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(JSONObject().put("messages", msgs).put("repo", repo).put("allow_edits", allowEdits).put("branch", branch).toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) error(repoHttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty()))
             var event = ""
@@ -489,7 +490,10 @@ private fun streamRepoAgent(
                             main.post { onProgress("يقرأ المستودع: ${j.optString("name")} $what") }
                         }
                         "error" -> error(j.optString("message").ifBlank { j.optString("error") })
-                        "done" -> answer = j.optString("text").ifBlank { "(لم يُرجع الوكيل نصاً)" }
+                        "done" -> {
+                            j.optJSONObject("change")?.let { c -> main.post { onChange(c) } }
+                            answer = j.optString("text").ifBlank { "(لم يُرجع الوكيل نصاً)" }
+                        }
                     }
                 }
             }
@@ -497,6 +501,24 @@ private fun streamRepoAgent(
             answer ?: error("انقطع الاتصال قبل وصول الجواب")
         }
         main.post { onDone(r) }
+    }.start()
+}
+
+private fun mergeRepoChange(base: String, token: String, repo: String, change: JSONObject, onDone: (Result<Unit>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = openRepoAgent(base, "/api/repo-agent/merge", token)
+            conn.readTimeout = 90000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val req = JSONObject().put("repo", repo).put("branch", change.optString("branch")).put("sha", change.optString("sha"))
+            conn.outputStream.use { it.write(req.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) error(repoHttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty()))
+            conn.disconnect()
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
     }.start()
 }
 
@@ -515,6 +537,10 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
     var errMsg by remember { mutableStateOf<String?>(null) }
     var repos by remember { mutableStateOf<List<String>>(emptyList()) }
     var repo by remember { mutableStateOf(prefs.getString("repo_name", "") ?: "") }   // blank = the server's first
+    var allowEdits by remember { mutableStateOf(false) }
+    var change by remember { mutableStateOf<JSONObject?>(null) }
+    var confirmMerge by remember { mutableStateOf(false) }
+    var merging by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     DisposableEffect(Unit) { onDispose { call?.cancel() } }
     LaunchedEffect(history.size, progress, errMsg) { scroll.animateScrollTo(scroll.maxValue) }
@@ -549,7 +575,10 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
         errMsg = null
         progress = "جارٍ الإرسال…"
         history = history + ("user" to q)
-        streamRepoAgent(base, token, repo, history, current, { if (call === current) progress = it }) { res ->
+        streamRepoAgent(base, token, repo, history, current,
+            allowEdits, change?.optString("branch").orEmpty(),
+            { if (call === current) { change = it; confirmMerge = false } },
+            { if (call === current) progress = it }) { res ->
             if (call === current) {
                 call = null
                 res.onSuccess { history = history + ("assistant" to it) }.onFailure { e ->
@@ -579,7 +608,7 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { checkStatus() }, enabled = token.isNotBlank()) { Text("فحص الاتصال") }
-                OutlinedButton(onClick = { history = emptyList(); errMsg = null }, enabled = call == null && history.isNotEmpty()) { Text("محادثة جديدة") }
+                OutlinedButton(onClick = { history = emptyList(); errMsg = null; change = null }, enabled = call == null && history.isNotEmpty()) { Text("محادثة جديدة") }
                 OutlinedButton(onClick = onClose) { Text("إغلاق") }
             }
             status?.let { Text(it) }
@@ -589,7 +618,7 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
                     onClick = {
                         repo = name
                         prefs.edit().putString("repo_name", name).apply()
-                        history = emptyList(); errMsg = null   // a conversation belongs to one repository
+                        history = emptyList(); errMsg = null; change = null   // a conversation belongs to one repository
                         checkStatus()
                     },
                     enabled = call == null && !selected,
@@ -604,8 +633,38 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
                     }
                 }
             }
+            change?.let { c ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("تعديلات بانتظار موافقتك: " + c.optString("branch"), style = MaterialTheme.typography.labelMedium)
+                        SelectionContainer { Text(c.optString("diff").ifBlank { c.optString("url") }, style = MaterialTheme.typography.bodySmall) }
+                        OutlinedButton(onClick = {
+                            runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(c.optString("url")))) }
+                        }) { Text("فتح على GitHub") }
+                        Button(
+                            enabled = call == null && !merging,
+                            onClick = {
+                                if (!confirmMerge) confirmMerge = true
+                                else {
+                                    merging = true
+                                    mergeRepoChange(base, token, repo, c) { res ->
+                                        merging = false
+                                        confirmMerge = false
+                                        res.onSuccess { change = null; errMsg = null; status = "تم الدمج ✅" }
+                                            .onFailure { errMsg = it.message ?: "تعذّر الدمج" }
+                                    }
+                                }
+                            }
+                        ) { Text(if (confirmMerge) "تأكيد الدمج في " + c.optString("base") else "دمج") }
+                    }
+                }
+            }
             if (call != null) Text(progress, color = MaterialTheme.colorScheme.primary)
             errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = allowEdits, onCheckedChange = { allowEdits = it }, enabled = call == null)
+            Text("السماح لـ Claude بتعديل الملفات")
         }
         OutlinedTextField(
             value = question, onValueChange = { question = it }, maxLines = 5,
