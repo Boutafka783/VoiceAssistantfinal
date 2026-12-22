@@ -1134,7 +1134,7 @@ const ATTEMPT_TIMEOUT_MS = parseInt(process.env.AI_ATTEMPT_TIMEOUT_MS) || 180_00
 const modelCooldown = new Map(); // "provider:model" -> time until which it goes to the back of the chain
 
 function providerHasKey(p) {
-    if (p === 'gemini') return GEMINI_API_KEYS.length > 0;
+    if (p === 'gemini') return !!(GEMINI_API_KEYS.length > 0 || OR_PAID);
     if (p === 'openai') return !!(OPENAI_API_KEY || OR_PAID);
     if (p === 'claude') return !!(CLAUDE_API_KEY || OR_PAID);
     if (p === 'deepseek') return !!(DEEPSEEK_API_KEY || OR_PAID);
@@ -1242,6 +1242,8 @@ async function callOne(provider, model, messages, systemPrompt, attachments, web
     const timer = setTimeout(() => ac.abort(), ATTEMPT_TIMEOUT_MS);
     try {
         if (provider === 'gemini') {
+            // No direct Gemini key: go through OpenRouter (orKey() allows licensed requests only). Web search needs the direct key.
+            if (!GEMINI_API_KEYS.length && OR_PAID && !webSearch) return await callPaidOR('gemini', model, messages, systemPrompt, attachments, ac.signal);
             let lastErr;
             const tries = Math.min(Math.max(GEMINI_API_KEYS.length, 1), 2);
             for (let i = 0; i < tries; i++) {
@@ -1682,7 +1684,7 @@ async function callClaude(apiKey, model, messages, systemPrompt, attachments, si
 
 // --- Streaming generators ---
 async function* streamGemini(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (OR_PAID && !FREE_MODELS.has(model)) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (OR_PAID && (!apiKey || !FREE_MODELS.has(model))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -1847,7 +1849,7 @@ app.get('/', (req, res) => {
             firebase: firebaseReady,
             gradiometer: !!gradDb,
             replicate: !!REPLICATE_TOKEN,
-            ai: { gemini: GEMINI_API_KEYS.length > 0, openai: !!(OPENAI_API_KEY || OR_PAID), claude: !!(CLAUDE_API_KEY || OR_PAID), deepseek: !!(DEEPSEEK_API_KEY || OR_PAID), openrouter: OPENROUTER_API_KEYS.length > 0, mistral: MISTRAL_API_KEYS.length > 0, cloudflare: providerHasKey('cloudflare'), groq: GROQ_API_KEYS.length > 0 },
+            ai: { gemini: !!(GEMINI_API_KEYS.length > 0 || OR_PAID), openai: !!(OPENAI_API_KEY || OR_PAID), claude: !!(CLAUDE_API_KEY || OR_PAID), deepseek: !!(DEEPSEEK_API_KEY || OR_PAID), openrouter: OPENROUTER_API_KEYS.length > 0, mistral: MISTRAL_API_KEYS.length > 0, cloudflare: providerHasKey('cloudflare'), groq: GROQ_API_KEYS.length > 0 },
             license: 'ed25519',
             streaming: true,
             unbuffered_sse: true,
@@ -1977,7 +1979,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
             let stream;
             if (p === 'gemini') {
                 const apiKey = getNextGeminiKey();
-                if (!apiKey) continue;
+                if (!apiKey && !OR_PAID) continue;
                 stream = streamGemini(apiKey, model, messages, systemPrompt || '', attachments || [], ac.signal, usageMeter);
             } else if (p === 'openai' && (OPENAI_API_KEY || OR_PAID)) {
                 stream = streamOpenAI(OPENAI_API_KEY, model, messages, systemPrompt || '', ac.signal, usageMeter);
@@ -4098,7 +4100,9 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
 
 // ── Repo agent (للمالك فقط: Claude + أدوات قراءة للمستودع؛ يتعطل تلقائياً بدون REPO_AGENT_TOKEN) ──
 const { registerRepoAgent } = require('./repo_agent');
-registerRepoAgent(app, { apiKey: CLAUDE_API_KEY });
+registerRepoAgent(app, OR_PAID
+    ? { apiKey: OR_PAID, apiUrl: 'https://openrouter.ai/api/v1/messages', resolveModel: (m) => orModelId('claude', m) }
+    : { apiKey: CLAUDE_API_KEY });
 
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {

@@ -387,14 +387,18 @@ function linkAbort(outer, ac, ms) {
     if (outer) { if (outer.aborted) ac.abort(); else outer.addEventListener('abort', onAbort, { once: true }); }
     return () => { clearTimeout(timer); if (outer) outer.removeEventListener('abort', onAbort); };
 }
-const anthropicHeaders = apiKey => ({ 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' });
+// OpenRouter serves the same Messages API but authenticates with a Bearer token.
+const anthropicHeaders = (apiKey, apiUrl) => ({
+    ...(String(apiUrl).startsWith('https://openrouter.ai/') ? { Authorization: `Bearer ${apiKey}` } : { 'x-api-key': apiKey }),
+    'anthropic-version': '2023-06-01', 'Content-Type': 'application/json'
+});
 
 async function callAnthropic({ apiUrl, apiKey, body, signal, fetchFn }) {
     for (let attempt = 0; attempt < 2; attempt++) {
         const ac = new AbortController();
         const cleanup = linkAbort(signal, ac, 90000);
         try {
-            const res = await fetchFn(apiUrl, { method: 'POST', headers: anthropicHeaders(apiKey), body: JSON.stringify(body), signal: ac.signal });
+            const res = await fetchFn(apiUrl, { method: 'POST', headers: anthropicHeaders(apiKey, apiUrl), body: JSON.stringify(body), signal: ac.signal });
             const raw = await res.text();
             if (res.ok) return JSON.parse(raw);
             if (attempt === 0 && retryable(res.status)) { await sleep(1500); continue; }
@@ -461,7 +465,7 @@ async function streamAnthropic({ apiUrl, apiKey, body, signal, fetchFn, onText }
         const ac = new AbortController();
         const cleanup = linkAbort(signal, ac, 120000);
         try {
-            const res = await fetchFn(apiUrl, { method: 'POST', headers: anthropicHeaders(apiKey), body: JSON.stringify({ ...body, stream: true }), signal: ac.signal });
+            const res = await fetchFn(apiUrl, { method: 'POST', headers: anthropicHeaders(apiKey, apiUrl), body: JSON.stringify({ ...body, stream: true }), signal: ac.signal });
             if (!res.ok) {
                 const raw = await res.text();
                 if (attempt === 0 && retryable(res.status)) { await sleep(1500); continue; }
@@ -573,7 +577,8 @@ function registerRepoAgent(app, deps = {}) {
     const model = String(env.REPO_AGENT_MODEL || 'claude-sonnet-5-5').trim();
     const maxRounds = clampInt(env.REPO_AGENT_MAX_ROUNDS, 2, 20, 10);
     const dailyCap = clampInt(env.REPO_AGENT_DAILY_TOKENS, 1, 1e9, 2000000);
-    const apiUrl = env.REPO_AGENT_API_URL || 'https://api.anthropic.com/v1/messages';
+    const apiUrl = deps.apiUrl || env.REPO_AGENT_API_URL || 'https://api.anthropic.com/v1/messages';
+    const resolveModel = deps.resolveModel || (async m => m);   // OpenRouter uses its own model ids
     const fetchFn = deps.fetchFn || fetch;
     const wantHash = crypto.createHash('sha256').update(token).digest();
 
@@ -627,7 +632,7 @@ function registerRepoAgent(app, deps = {}) {
             const timer = setTimeout(() => ac.abort(), 180000);
             if (res.on) res.on('close', () => { if (!res.writableEnded) ac.abort(); });
             let out;
-            try { out = await runAgent({ tools, apiKey, model, messages, maxRounds, signal: ac.signal, fetchFn, apiUrl }); }
+            try { out = await runAgent({ tools, apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl }); }
             finally { clearTimeout(timer); }
             account(out);
             res.json({ ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
@@ -654,7 +659,7 @@ function registerRepoAgent(app, deps = {}) {
         const ping = setInterval(() => { if (!closed) res.write(': ping\n\n'); }, 15000);
         const timer = setTimeout(() => ac.abort(), 300000);
         try {
-            const out = await runAgent({ tools, apiKey, model, messages, maxRounds, signal: ac.signal, fetchFn, apiUrl, stream: true, onEvent: ev => send(ev.type, ev) });
+            const out = await runAgent({ tools, apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl, stream: true, onEvent: ev => send(ev.type, ev) });
             account(out);
             send('done', { ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
         } catch (e) {
