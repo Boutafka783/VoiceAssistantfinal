@@ -1381,7 +1381,7 @@ async function callPaidOR(provider, model, messages, systemPrompt, attachments, 
     const json = await (await orRequest(provider, model, messages, systemPrompt, attachments, signal, false)).json();
     const text = json.choices?.[0]?.message?.content?.trim();
     if (!text) throw new Error(provider + ': empty');
-    return { text, provider, model };
+    return { text, provider, model, actualModel: json.model };   // the model OpenRouter really ran
 }
 async function* streamPaidOR(provider, model, messages, systemPrompt, attachments, signal, meter) {
     const res = await orRequest(provider, model, messages, systemPrompt, attachments, signal, true);
@@ -1398,6 +1398,7 @@ async function* streamPaidOR(provider, model, messages, systemPrompt, attachment
             let json;
             try { json = JSON.parse(line.slice(6)); } catch (_) { continue; }
             if (json.error) throw new Error(`${provider}: ${json.error.message}`);
+            if (meter && json.model) meter.actual = json.model;
             if (meter && json.usage) { meter.input = json.usage.prompt_tokens || meter.input; meter.output = json.usage.completion_tokens || meter.output; }
             const text = json.choices?.[0]?.delta?.content;
             if (text) yield text;
@@ -1894,7 +1895,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
     const body = req.body || {};
     let { licenseKey, deviceId, messages, systemPrompt, provider, providers, attachments, models, fallback } = body;
     // Web search must be resilient: try the selected model first, then the allowed fallback chain.
-    if (wantsWebSearch(body)) fallback = true;
+    if (wantsWebSearch(body) && fallback !== false) fallback = true;   // the app's auto-switch OFF always wins
     const requestedModel = typeof body.model === 'string' ? body.model : null;
     const cost = typeof body.cost === 'number' ? Math.max(1, Math.min(10, Math.floor(body.cost))) : 1;
 
@@ -1958,7 +1959,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
     const sendMeta = (p, model) => {
         if (clientDisconnected) return;
         const switched = !!requested && (p !== requested.provider || model !== requested.model);
-        res.write(`data: ${JSON.stringify({ meta: { provider: p, model, switched, requested: requested ? { provider: requested.provider, model: requested.model } : null, sources: streamWebSources || undefined } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ meta: { provider: p, model, actualModel: usageMeter.actual, switched, requested: requested ? { provider: requested.provider, model: requested.model } : null, sources: streamWebSources || undefined } })}\n\n`);
     };
 
     const usageMeter = { input: 0, output: 0 };
@@ -1975,6 +1976,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         if (clientDisconnected || sentAnyChunk) break;
         if (Date.now() - startedAt > STREAM_START_DEADLINE_MS) break;
         const ac = new AbortController();
+        usageMeter.actual = undefined;
         try {
             let stream;
             if (p === 'gemini') {
@@ -2086,7 +2088,7 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
                 status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp(),
                 provider: result.provider, model: result.model, latencyMs
             }).catch(() => {});
-            return { ok: true, status: 200, body: { text: result.text, provider: result.provider, model: result.model, latencyMs, sources: result.sources } };
+            return { ok: true, status: 200, body: { text: result.text, provider: result.provider, model: result.model, actualModel: result.actualModel, latencyMs, sources: result.sources } };
         } catch (e) {
             lastError = e;
             markModelFailed(p, model, e);
@@ -2126,7 +2128,7 @@ app.post('/api/ai/chat', async (req, res) => {
         cost,
         models: body.models,
         // Web-search requests automatically try the selected model, then fallback models.
-        fallback: webSearchRequested ? true : body.fallback,
+        fallback: body.fallback === false ? false : (webSearchRequested ? true : body.fallback),
         ip: req.ip,
         // This route already performed server-side web search and appended its context.
         // Do not enable Gemini native grounding here as well (that would duplicate search
