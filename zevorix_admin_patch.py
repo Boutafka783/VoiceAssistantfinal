@@ -434,24 +434,28 @@ private fun repoHttpError(code: Int, body: String): String {
     }
 }
 
-private fun fetchRepoStatus(base: String, token: String, onDone: (Result<String>) -> Unit) {
+private fun fetchRepoStatus(base: String, token: String, repo: String, onDone: (Result<Pair<String, List<String>>>) -> Unit) {
     Thread {
         val r = runCatching {
-            val conn = openRepoAgent(base, "/api/repo-agent/status", token)
+            val query = if (repo.isBlank()) "" else "?repo=" + java.net.URLEncoder.encode(repo, "UTF-8")
+            val conn = openRepoAgent(base, "/api/repo-agent/status" + query, token)
             conn.readTimeout = 90000
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
             conn.disconnect()
             if (code !in 200..299) error(repoHttpError(code, body))
             val j = JSONObject(body)
-            "متصل ✅\nالمستودع: ${j.optString("name")}\nالملفات: ${j.optInt("files")}\nالنموذج: ${j.optString("model")}\nاستهلاك اليوم: ${j.optLong("dailyTokensUsed")} / ${j.optLong("dailyCap")}"
+            val arr = j.optJSONArray("repos")
+            val repos = if (arr == null) emptyList<String>() else List(arr.length()) { arr.getString(it) }
+            val text = "متصل ✅\nالمستودع: ${j.optString("name")}\nالملفات: ${j.optInt("files")}\nالنموذج: ${j.optString("model")}\nاستهلاك اليوم: ${j.optLong("dailyTokensUsed")} / ${j.optLong("dailyCap")}"
+            text to repos
         }
         Handler(Looper.getMainLooper()).post { onDone(r) }
     }.start()
 }
 
 private fun streamRepoAgent(
-    base: String, token: String, history: List<Pair<String, String>>, call: RepoCall,
+    base: String, token: String, repo: String, history: List<Pair<String, String>>, call: RepoCall,
     onProgress: (String) -> Unit, onDone: (Result<String>) -> Unit
 ) {
     val main = Handler(Looper.getMainLooper())
@@ -466,7 +470,7 @@ private fun streamRepoAgent(
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("Accept", "text/event-stream")
-            conn.outputStream.use { it.write(JSONObject().put("messages", msgs).toString().toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(JSONObject().put("messages", msgs).put("repo", repo).toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) error(repoHttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty()))
             var event = ""
@@ -509,6 +513,8 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
     var progress by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var errMsg by remember { mutableStateOf<String?>(null) }
+    var repos by remember { mutableStateOf<List<String>>(emptyList()) }
+    var repo by remember { mutableStateOf(prefs.getString("repo_name", "") ?: "") }   // blank = the server's first
     val scroll = rememberScrollState()
     DisposableEffect(Unit) { onDispose { call?.cancel() } }
     LaunchedEffect(history.size, progress, errMsg) { scroll.animateScrollTo(scroll.maxValue) }
@@ -516,6 +522,22 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
     fun saveToken() {
         if (keepToken) prefs.edit().putString("repo_token", token.trim()).apply() else prefs.edit().remove("repo_token").apply()
     }
+
+    fun checkStatus() {
+        if (token.isBlank()) return
+        saveToken()
+        status = "جارٍ الفحص…"
+        val wanted = repo
+        fetchRepoStatus(base, token, wanted) { res ->
+            if (wanted != repo) return@fetchRepoStatus
+            res.onSuccess { (text, list) -> status = text; repos = list }.onFailure { e ->
+                status = e.message ?: "تعذّر الاتصال بالخادم"
+                // A saved repository that the server no longer lists: go back to the default.
+                if (wanted.isNotBlank() && status?.contains("unknown repo") == true) { repo = ""; prefs.edit().remove("repo_name").apply() }
+            }
+        }
+    }
+    LaunchedEffect(Unit) { checkStatus() }
 
     fun send() {
         val q = question.trim()
@@ -527,7 +549,7 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
         errMsg = null
         progress = "جارٍ الإرسال…"
         history = history + ("user" to q)
-        streamRepoAgent(base, token, history, current, { if (call === current) progress = it }) { res ->
+        streamRepoAgent(base, token, repo, history, current, { if (call === current) progress = it }) { res ->
             if (call === current) {
                 call = null
                 res.onSuccess { history = history + ("assistant" to it) }.onFailure { e ->
@@ -556,18 +578,24 @@ private fun RepoAgentScreen(onClose: () -> Unit) {
                 Text("تذكّر الرمز على هذا الجهاز")
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        saveToken()
-                        status = "جارٍ الفحص…"
-                        fetchRepoStatus(base, token) { res -> status = res.getOrElse { it.message ?: "تعذّر الاتصال بالخادم" } }
-                    },
-                    enabled = token.isNotBlank()
-                ) { Text("فحص الاتصال") }
+                OutlinedButton(onClick = { checkStatus() }, enabled = token.isNotBlank()) { Text("فحص الاتصال") }
                 OutlinedButton(onClick = { history = emptyList(); errMsg = null }, enabled = call == null && history.isNotEmpty()) { Text("محادثة جديدة") }
                 OutlinedButton(onClick = onClose) { Text("إغلاق") }
             }
             status?.let { Text(it) }
+            if (repos.size > 1) repos.forEachIndexed { index, name ->
+                val selected = if (repo.isBlank()) index == 0 else name == repo
+                OutlinedButton(
+                    onClick = {
+                        repo = name
+                        prefs.edit().putString("repo_name", name).apply()
+                        history = emptyList(); errMsg = null   // a conversation belongs to one repository
+                        checkStatus()
+                    },
+                    enabled = call == null && !selected,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (selected) "✓ " + name else name) }
+            }
             history.forEach { (role, content) ->
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp)) {

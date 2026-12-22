@@ -566,14 +566,24 @@ function registerRepoAgent(app, deps = {}) {
     if (!token) { log.warn('[repo-agent] disabled: REPO_AGENT_TOKEN is not set'); return null; }
     if (!apiKey) { log.warn('[repo-agent] disabled: Claude API key is missing'); return null; }
 
-    let source;
+    // REPO_AGENT_GH_REPO: one repository or several, comma separated: "owner/a,owner/b@branch". The first is the default.
+    const sources = [];
     try {
-        if (env.REPO_AGENT_LOCAL_DIR) source = new LocalSource(env.REPO_AGENT_LOCAL_DIR);
-        else if (env.REPO_AGENT_GH_REPO) source = new GitHubSource({ repo: env.REPO_AGENT_GH_REPO, ref: env.REPO_AGENT_GH_REF || 'main', token: env.REPO_AGENT_GH_TOKEN || '', fetchFn: deps.fetchFn || fetch });
-        else { log.warn('[repo-agent] disabled: set REPO_AGENT_GH_REPO or REPO_AGENT_LOCAL_DIR'); return null; }
+        if (env.REPO_AGENT_LOCAL_DIR) sources.push(new LocalSource(env.REPO_AGENT_LOCAL_DIR));
+        else for (const spec of String(env.REPO_AGENT_GH_REPO || '').split(',').map(x => x.trim()).filter(Boolean)) {
+            const [repo, ref] = spec.split('@');
+            try { sources.push(new GitHubSource({ repo, ref: ref || env.REPO_AGENT_GH_REF || 'main', token: env.REPO_AGENT_GH_TOKEN || '', fetchFn: deps.fetchFn || fetch })); }
+            catch (e) { log.warn(`[repo-agent] skipped "${spec}": ${e.message}`); }
+        }
     } catch (e) { log.warn('[repo-agent] disabled: ' + e.message); return null; }
+    if (!sources.length) { log.warn('[repo-agent] disabled: set REPO_AGENT_GH_REPO or REPO_AGENT_LOCAL_DIR'); return null; }
 
-    const tools = new RepoTools(source);
+    // Only repositories listed by the server can be chosen by a request.
+    const repos = new Map(sources.map(s => [s.name, { source: s, tools: new RepoTools(s) }]));
+    const names = [...repos.keys()];
+    const { source, tools } = repos.get(names[0]);
+    const pick = name => (name ? repos.get(String(name)) : repos.get(names[0]));
+    const systemFor = name => `${SYSTEM_PROMPT}\nThe repository you are reading now is "${name}"; it may be a different project from the one described above.`;
     const model = String(env.REPO_AGENT_MODEL || 'claude-sonnet-5-5').trim();
     const maxRounds = clampInt(env.REPO_AGENT_MAX_ROUNDS, 2, 20, 10);
     const dailyCap = clampInt(env.REPO_AGENT_DAILY_TOKENS, 1, 1e9, 2000000);
@@ -609,6 +619,7 @@ function registerRepoAgent(app, deps = {}) {
         if (!bump('ok|' + String(req.ip || 'x'), 10)) { res.status(429).json({ ok: false, error: 'rate limit' }); return null; }
         const messages = normalizeMessages(req.body && typeof req.body === 'object' ? req.body : {});
         if (!messages) { res.status(400).json({ ok: false, error: 'send {"prompt": "..."} or {"messages": [...]} ending with a user message' }); return null; }
+        if (!pick(req.body && req.body.repo)) { res.status(400).json({ ok: false, error: 'unknown repo', repos: names }); return null; }
         if (daily.day !== today()) daily = { day: today(), tokens: 0 };
         if (daily.tokens >= dailyCap) { res.status(429).json({ ok: false, error: 'daily token cap reached' }); return null; }
         return messages;
@@ -617,9 +628,12 @@ function registerRepoAgent(app, deps = {}) {
 
     app.get('/api/repo-agent/status', async (req, res) => {
         if (!gate(req, res)) return;
+        const chosen = pick(req.query && req.query.repo);
+        if (!chosen) return res.status(400).json({ ok: false, error: 'unknown repo', repos: names });
+        const { source } = chosen;
         try {
             const files = await source.listAll();
-            res.json({ ok: true, source: source.kind, name: source.name, files: files.length, model, maxRounds, dailyTokensUsed: daily.day === today() ? daily.tokens : 0, dailyCap });
+            res.json({ ok: true, repos: names, source: source.kind, name: source.name, files: files.length, model, maxRounds, dailyTokensUsed: daily.day === today() ? daily.tokens : 0, dailyCap });
         } catch (e) { res.status(502).json({ ok: false, error: 'source failed', message: String(e.message).slice(0, 200) }); }
     });
 
@@ -632,7 +646,8 @@ function registerRepoAgent(app, deps = {}) {
             const timer = setTimeout(() => ac.abort(), 180000);
             if (res.on) res.on('close', () => { if (!res.writableEnded) ac.abort(); });
             let out;
-            try { out = await runAgent({ tools, apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl }); }
+            const chosen = pick(req.body && req.body.repo);
+            try { out = await runAgent({ tools: chosen.tools, system: systemFor(chosen.source.name), apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl }); }
             finally { clearTimeout(timer); }
             account(out);
             res.json({ ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
@@ -659,7 +674,8 @@ function registerRepoAgent(app, deps = {}) {
         const ping = setInterval(() => { if (!closed) res.write(': ping\n\n'); }, 15000);
         const timer = setTimeout(() => ac.abort(), 300000);
         try {
-            const out = await runAgent({ tools, apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl, stream: true, onEvent: ev => send(ev.type, ev) });
+            const chosen = pick(req.body && req.body.repo);
+            const out = await runAgent({ tools: chosen.tools, system: systemFor(chosen.source.name), apiKey, model: await resolveModel(model), messages, maxRounds, signal: ac.signal, fetchFn, apiUrl, stream: true, onEvent: ev => send(ev.type, ev) });
             account(out);
             send('done', { ok: true, text: out.text, steps: out.steps, usage: out.usage, rounds: out.rounds, stopReason: out.stopReason, model });
         } catch (e) {
@@ -671,7 +687,7 @@ function registerRepoAgent(app, deps = {}) {
         }
     });
 
-    log.log(`[repo-agent] ready: ${source.kind}:${source.name} model=${model}`);
+    log.log(`[repo-agent] ready: ${source.kind}:${names.join(', ')} model=${model}`);
     return { source, tools };
 }
 
