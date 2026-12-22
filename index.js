@@ -3338,6 +3338,23 @@ setInterval(() => {
     for (const [k, v] of ttsPaidReplies) if (v.exp <= now) ttsPaidReplies.delete(k);
 }, 60_000).unref();
 
+// The app plays raw PCM (24 kHz, mono, 16-bit) with AudioTrack, but edge-tts returns MP3: decode it here.
+function mp3ToPcm24k(mp3) {
+    return new Promise((resolve, reject) => {
+        const { execFile } = require('child_process');
+        const child = execFile(FFMPEG_BIN,
+            ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 's16le', '-ac', '1', '-ar', '24000', 'pipe:1'],
+            { encoding: 'buffer', timeout: 20_000, maxBuffer: 20 * 1024 * 1024 },
+            (err, out, se) => {
+                if (err) return reject(new Error('mp3 decode: ' + String(se || err.message).slice(-200)));
+                if (!out || out.length < 200) return reject(new Error('mp3 decode: empty audio'));
+                resolve(out);
+            });
+        child.stdin.on('error', () => {});
+        child.stdin.end(mp3);
+    });
+}
+
 async function geminiTtsPcm(text, voice) {
     let lastErr = null;
     const keyTries = Math.min(Math.max(GEMINI_API_KEYS.length, 1), 3);
@@ -3440,7 +3457,8 @@ app.post('/api/ai/tts', async (req, res) => {
         try {
             // 1) Edge TTS (free, no API key)
             const edge = await edgeTtsBuffer(cleanText, voiceId);
-            payload = edge.audio; contentType = 'audio/mpeg'; ttsVoice = edge.voice; ttsEngine = 'edge-tts';
+            payload = await mp3ToPcm24k(edge.audio); contentType = 'application/octet-stream';
+            ttsVoice = edge.voice; ttsEngine = 'edge-tts'; sampleRate = '24000';
         } catch (edgeErr) {
             // 2) Fallback: Gemini TTS (needs a Gemini key; may need billing)
             console.warn('[tts] edge failed, falling back to Gemini:', edgeErr && edgeErr.message);

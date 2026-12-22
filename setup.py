@@ -50764,7 +50764,7 @@ class WhisperRecognizer(context: Context) {
         const val FRAME = 320                 // 20 ms
         const val PRE_ROLL_FRAMES = 15        // 300 ms kept from before the first loud frame
         const val START_FRAMES = 4            // 80 ms of voice starts a sentence
-        const val END_SILENCE_FRAMES = 70     // 1.4 s of quiet ends it
+        const val END_SILENCE_FRAMES = 45     // 0.9 s of quiet ends it
         const val MIN_SPEECH_FRAMES = 12      // shorter bursts (clicks, coughs) are ignored
         const val NO_SPEECH_FRAMES = 400      // 8 s without anyone talking
         const val MAX_UTTERANCE_FRAMES = 1500 // 30 s hard cap
