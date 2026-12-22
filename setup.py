@@ -50769,7 +50769,7 @@ class WhisperRecognizer(context: Context) {
         const val NO_SPEECH_FRAMES = 400      // 8 s without anyone talking
         const val MAX_UTTERANCE_FRAMES = 1500 // 30 s hard cap
         const val TAIL_KEEP_FRAMES = 12       // quiet kept after the last word
-        const val MIN_SPEECH_RMS = 450.0
+        const val MIN_SPEECH_RMS = 250.0
         const val MAX_NOISE = 1500.0
     }
 
@@ -50894,7 +50894,7 @@ class WhisperRecognizer(context: Context) {
         val frame = ShortArray(FRAME)
         val preRoll = java.util.ArrayDeque<ShortArray>()
         val out = ByteArrayOutputStream()
-        var noise = 250.0
+        var noise = 100.0
         var speaking = false
         var voiced = 0
         var speechFrames = 0
@@ -51097,7 +51097,9 @@ if not _wh_has_marker(_WH_SR):
         "     * Returns false when the phone recognizer must be used instead. If Whisper fails later (no server, no credits ...),\n"
         "     * the phone recognizer is started right away for the same session.\n"
         "     */\n"
+        "    private var whisperMisses = 0\n\n"
         "    private fun tryWhisper(languageTag: String, extraLanguageTag: String?): Boolean {\n"
+        "        if (whisperMisses >= 2) return false\n"
         "        if (forceNative || !WhisperPrefs.isEnabled(appContext) || !WhisperPrefs.isUsableNow()) return false\n"
         "        if (!OfflineSpeech.isOnline(appContext)) return false\n"
         "        releaseRecognizer()\n"
@@ -51116,6 +51118,7 @@ if not _wh_has_marker(_WH_SR):
         "\n"
         "            override fun onText(text: String, language: String?) {\n"
         "                if (id != sessionId) return\n"
+        "                whisperMisses = 0\n"
         "                lastDetectedLanguage = language\n"
         "                abandonFocus()\n"
         "                listener?.onResult(text)\n"
@@ -51123,6 +51126,7 @@ if not _wh_has_marker(_WH_SR):
         "\n"
         "            override fun onError(code: Int) {\n"
         "                if (id != sessionId) return\n"
+        "                if (code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || code == SpeechRecognizer.ERROR_NO_MATCH) whisperMisses++\n"
         "                abandonFocus()\n"
         "                listener?.onError(code)\n"
         "            }\n"
