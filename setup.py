@@ -46732,6 +46732,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -46777,7 +46778,11 @@ private class LfvLoadedFile(
     val lines: List<String>,
     val truncated: Boolean,
     val failed: Boolean
-)
+) {
+    var crlf = false
+    var endsNl = false
+    var lossy = false   // saving would lose data: cut lines, too many lines, or not UTF-8
+}
 
 /** Reads a text file line by line (a huge single line is cut, so memory stays bounded). Runs on a background thread. */
 private fun lfvLoad(context: Context, uri: Uri): LfvLoadedFile {
@@ -46815,11 +46820,17 @@ private fun lfvLoad(context: Context, uri: Uri): LfvLoadedFile {
                     val sb = StringBuilder()
                     var cut = false
                     var truncated = false
+                    var anyCut = false
+                    var crlf = false
+                    var last = ' '
                     loop@ while (true) {
                         val count = reader.read(buf)
                         if (count < 0) break
                         for (i in 0 until count) {
                             val ch = buf[i]
+                            last = ch
+                            if (ch == '\r') crlf = true
+                            if (cut) anyCut = true
                             if (ch == '\n') {
                                 if (out.size >= LFV_MAX_LINES) {
                                     truncated = true
@@ -46829,7 +46840,7 @@ private fun lfvLoad(context: Context, uri: Uri): LfvLoadedFile {
                                 sb.setLength(0)
                                 cut = false
                             } else if (ch == '\t') {
-                                if (sb.length < LFV_MAX_LINE_CHARS) sb.append("    ") else cut = true
+                                if (sb.length < LFV_MAX_LINE_CHARS) sb.append('\t') else cut = true
                             } else if (ch != '\r') {
                                 if (sb.length < LFV_MAX_LINE_CHARS) sb.append(ch) else cut = true
                             }
@@ -46842,7 +46853,11 @@ private fun lfvLoad(context: Context, uri: Uri): LfvLoadedFile {
                             out.add(if (cut) sb.toString() + " …" else sb.toString())
                         }
                     }
-                    LfvLoadedFile(name, out, truncated, false)
+                    LfvLoadedFile(name, out, truncated, false).also { f ->
+                        f.crlf = crlf
+                        f.endsNl = last == '\n'
+                        f.lossy = truncated || anyCut || cut || out.any { it.indexOf('\uFFFD') >= 0 }
+                    }
                 }
             }
         }
@@ -46870,8 +46885,16 @@ fun LargeFileViewerDialog(uri: Uri, language: AppLanguage, onDismiss: () -> Unit
     LaunchedEffect(uri) {
         loaded = withContext(Dispatchers.IO) { lfvLoad(context, uri) }
     }
+    val dirty = remember(uri) { mutableStateOf(false) }
+    var armed by remember(uri) { mutableStateOf(false) }
+    val requestClose: () -> Unit = {
+        if (dirty.value && !armed) {
+            armed = true
+            android.widget.Toast.makeText(context, language.tr("تعديلات غير محفوظة، اضغط مرة أخرى للإغلاق", "Unsaved changes, press again to close"), android.widget.Toast.LENGTH_LONG).show()
+        } else onDismiss()
+    }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = requestClose,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -46900,7 +46923,7 @@ fun LargeFileViewerDialog(uri: Uri, language: AppLanguage, onDismiss: () -> Unit
                         TextButton(onClick = onDismiss) { Text(language.tr("إغلاق", "Close")) }
                     }
                 } else {
-                    LfvContent(file, language, onDismiss)
+                    LfvContent(file, language, dirty, requestClose)
                 }
             }
         }
@@ -46908,8 +46931,47 @@ fun LargeFileViewerDialog(uri: Uri, language: AppLanguage, onDismiss: () -> Unit
 }
 
 @Composable
-private fun LfvContent(file: LfvLoadedFile, language: AppLanguage, onDismiss: () -> Unit) {
-    val lines = file.lines
+private fun LfvContent(
+    file: LfvLoadedFile,
+    language: AppLanguage,
+    dirty: androidx.compose.runtime.MutableState<Boolean>,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val lines = remember(file) { androidx.compose.runtime.snapshots.SnapshotStateList<String>().apply { addAll(file.lines) } }
+    var editing by remember { mutableStateOf(-1) }
+    var draft by remember { mutableStateOf("") }
+    fun toast(ar: String, en: String) =
+        android.widget.Toast.makeText(context, language.tr(ar, en), android.widget.Toast.LENGTH_SHORT).show()
+    fun fullText(): String {
+        val nl = if (file.crlf) "\r\n" else "\n"
+        return lines.joinToString(nl) + if (file.endsNl) nl else ""
+    }
+    fun applyEdit() {
+        if (editing in lines.indices) {
+            val parts = draft.split('\n')
+            if (parts.size != 1 || parts[0] != lines[editing]) {
+                lines.removeAt(editing)
+                lines.addAll(editing, parts)
+                dirty.value = true
+            }
+        }
+        editing = -1
+    }
+    val saver = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { target ->
+        if (target != null) {
+            try {
+                context.contentResolver.openOutputStream(target, "wt")!!.use { it.write(fullText().toByteArray(Charsets.UTF_8)) }
+                dirty.value = false
+                toast("تم الحفظ", "Saved")
+            } catch (e: Exception) {
+                toast("تعذّر الحفظ", "Couldn't save")
+            }
+        }
+    }
     val total = lines.size
     val background = MaterialTheme.colorScheme.inverseSurface
     val foreground = MaterialTheme.colorScheme.inverseOnSurface
@@ -46975,7 +47037,35 @@ private fun LfvContent(file: LfvLoadedFile, language: AppLanguage, onDismiss: ()
                     style = MaterialTheme.typography.labelSmall
                 )
             }
+            TextButton(onClick = {
+                applyEdit()
+                val all = fullText()
+                if (all.length > 300_000) toast("الملف أكبر من الحافظة، استخدم «حفظ»", "Too big for the clipboard, use Save")
+                else { clipboard.setText(AnnotatedString(all)); toast("تم نسخ الملف", "File copied") }
+            }) { Text(language.tr("نسخ الكل", "Copy all")) }
+            TextButton(enabled = !file.lossy, onClick = { applyEdit(); saver.launch(file.name.ifBlank { "file.txt" }) }) {
+                Text(language.tr("حفظ", "Save"))
+            }
             TextButton(onClick = onDismiss) { Text(language.tr("إغلاق", "Close")) }
+        }
+        if (editing >= 0) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 6,
+                    textStyle = codeStyle,
+                    label = { Text(language.tr("تعديل السطر ${editing + 1}", "Edit line ${editing + 1}")) }
+                )
+                Row {
+                    TextButton(onClick = { applyEdit() }) { Text(language.tr("تطبيق", "Apply")) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(draft)); toast("تم النسخ", "Copied") }) {
+                        Text(language.tr("نسخ السطر", "Copy line"))
+                    }
+                    TextButton(onClick = { editing = -1 }) { Text(language.tr("إلغاء", "Cancel")) }
+                }
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
@@ -47009,14 +47099,19 @@ private fun LfvContent(file: LfvLoadedFile, language: AppLanguage, onDismiss: ()
                 items(count = total) { index ->
                     val text = lines[index]
                     val styled = remember(text, lang, palette) {
-                        if (text.isEmpty()) AnnotatedString("") else SyntaxHighlighter.highlight(text, lang, palette)
+                        if (text.isEmpty()) AnnotatedString("") else SyntaxHighlighter.highlight(text.replace("\t", "    "), lang, palette)
                     }
                     val rowModifier = if (index == hit) {
                         Modifier.background(foreground.copy(alpha = 0.18f))
                     } else {
                         Modifier
                     }
-                    Row(modifier = rowModifier.heightIn(min = 18.dp)) {
+                    Row(modifier = rowModifier.heightIn(min = 18.dp).clickable {
+                        applyEdit()
+                        editing = index
+                        draft = lines.getOrElse(index) { "" }
+                        hit = index
+                    }) {
                         Text(
                             text = (index + 1).toString(),
                             style = gutterStyle,
@@ -49150,7 +49245,8 @@ class LiveVoiceEngine(context: Context, private val language: AppLanguage) {
         stopSpeaking()
         muteEarcons()
         _state.update { it.copy(status = LiveStatus.LISTENING, partial = "", notice = "") }
-        recognizer.start(language.tag)
+        // Listen for both languages, whatever the app language is (no forced transliteration).
+        recognizer.start(language.tag, if (language == AppLanguage.ARABIC) "en-US" else "ar-SA")
     }
 
     private fun onListenError(code: Int) {
