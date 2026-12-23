@@ -5986,7 +5986,7 @@ async function runFreeVideo({ prompt, deviceId, model }) {
     return handleFailure('', deviceId, 'video', 'All free providers failed', 'Generation failed');
 }
 
-// One free video per device, stored in Firestore (survives restarts). The IP limit slows down fake device ids.
+// One free video per device per UTC day, stored in Firestore (survives restarts). The IP limit slows down fake device ids.
 const freeVideoIpLimiter = new RateLimiter(parseInt(process.env.FREE_VIDEO_IP_PER_DAY || '', 10) || 15, 86_400_000, 'free-video-ip');
 const videoTrialRef = (deviceId) => db.collection('video_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
@@ -5999,8 +5999,10 @@ async function claimVideoTrial(ip, deviceId) {
     if (!firebaseReady || !freeVideoIpLimiter.check(ip || 'unknown').allowed) return false;
     const ref = videoTrialRef(deviceId);
     return db.runTransaction(async (t) => {
-        if ((await t.get(ref)).exists) return false;
-        t.set(ref, { usedAt: new Date().toISOString() });
+        const snap = await t.get(ref);
+        const now = new Date().toISOString();
+        if (snap.exists && String((snap.data() || {}).usedAt || '').slice(0, 10) === now.slice(0, 10)) return false;
+        t.set(ref, { usedAt: now });
         return true;
     });
 }
@@ -7491,7 +7493,7 @@ app.post('/api/ai/circuit', async (req, res) => {
         const mode = typeof b.mode === 'string' ? b.mode : '';
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!CIRCUIT_MODES.has(mode)) return res.status(400).json({ error: 'bad mode' });
-        if (!prompt || prompt.length > (isValidLicenseKey(req.body._realLicenseKey || req.body.licenseKey) ? 200000 : 20000)) return res.status(400).json({ error: 'bad prompt' });
+        if (!prompt || prompt.length > 200000) return res.status(400).json({ error: 'bad prompt' });
         if (typeof b.licenseKey !== 'string' || typeof b.deviceId !== 'string') {
             return res.status(400).json({ error: 'missing license or device' });
         }
@@ -7626,7 +7628,7 @@ app.post('/api/ai/lab', async (req, res) => {
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!LAB_NAMES.has(lab)) return res.status(400).json({ error: 'bad lab' });
         if (!LAB_MODES.has(mode)) return res.status(400).json({ error: 'bad mode' });
-        if (!prompt || prompt.length > (isValidLicenseKey(req.body._realLicenseKey || req.body.licenseKey) ? 200000 : 20000)) return res.status(400).json({ error: 'bad prompt' });
+        if (!prompt || prompt.length > 200000) return res.status(400).json({ error: 'bad prompt' });
         if (typeof b.licenseKey !== 'string' || typeof b.deviceId !== 'string') {
             return res.status(400).json({ error: 'missing license or device' });
         }
@@ -9138,7 +9140,7 @@ const AGENT_TOOLS = {
     },
     generate_video: {
         free: true, confirm: true,
-        en: 'Generates a short video from a description (costs credits; free users get one trial video).',
+        en: 'Generates a short video from a description (costs credits; free users get one video per day).',
         args: { prompt: { type: 'text', required: true, max: 500 }, model: { type: 'text', required: false, max: 60 } }
     },
     generate_music: {
@@ -9235,12 +9237,12 @@ function agentCleanMessages(messages) {
 }
 /* ZV-AGENT-PURE-END */
 
-const AGENT_FREE_SECONDS = parseInt(process.env.AGENT_FREE_SECONDS || '', 10) || 600;          // free window per device per day
-const AGENT_FREE_STEPS_PER_DAY = parseInt(process.env.AGENT_FREE_STEPS_PER_DAY || '', 10) || 20;
-const AGENT_MAX_STEPS_FREE = parseInt(process.env.AGENT_MAX_STEPS_FREE || '', 10) || 4;
+const AGENT_FREE_SECONDS = parseInt(process.env.AGENT_FREE_SECONDS || '', 10) || 3600;          // free window per device per day
+const AGENT_FREE_STEPS_PER_DAY = parseInt(process.env.AGENT_FREE_STEPS_PER_DAY || '', 10) || 300;
+const AGENT_MAX_STEPS_FREE = parseInt(process.env.AGENT_MAX_STEPS_FREE || '', 10) || 8;
 const AGENT_MAX_STEPS_PAID = parseInt(process.env.AGENT_MAX_STEPS_PAID || '', 10) || 8;
 const AGENT_UNLIMITED_DEVICES = new Set((process.env.AGENT_UNLIMITED_DEVICES || '').split(',').map(x => x.trim()).filter(Boolean));
-const agentIpLimiter = new RateLimiter(parseInt(process.env.AGENT_IP_STEPS_PER_DAY || '', 10) || 200, 86_400_000, 'agent-ip');
+const agentIpLimiter = new RateLimiter(parseInt(process.env.AGENT_IP_STEPS_PER_DAY || '', 10) || 900, 86_400_000, 'agent-ip');
 const agentTrialRef = (deviceId) => db.collection('agent_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
 
