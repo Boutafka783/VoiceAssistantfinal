@@ -2918,7 +2918,7 @@ app.post('/api/ai/image', async (req, res) => {
         }
         if (!b64) for (const model of chain) {
             try {
-                if (!GEMINI_API_KEYS.length && OR_PAID) {   // no direct Gemini key: go through OpenRouter
+                if (OR_PAID) {   // paid key first (like image editing): direct Gemini keys have no image quota unless billed
                     const out = await orGenerateImage(model, prompt, 90_000);
                     b64 = out.image; mime = out.mime;
                     break;
