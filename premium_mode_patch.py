@@ -54,7 +54,12 @@ object PremiumMode {
     var auto by mutableStateOf(true); private set
     var showDashboard by mutableStateOf(false)
 
-    val paid = listOf(AiProvider.OPENAI, AiProvider.CLAUDE, AiProvider.DEEPSEEK)
+    val paid = listOf(AiProvider.OPENAI, AiProvider.CLAUDE, AiProvider.DEEPSEEK, AiProvider.GEMINI)
+    private val paidGemini = listOf("gemini-3.8-flash", "gemini-4-neon")
+    fun modelsFor(p: AiProvider): List<String> =
+        if (active && p == AiProvider.GEMINI) paidGemini else AiSettings.modelsFor(p)
+    private fun isPaid(p: AiProvider) =
+        p in paid && (p != AiProvider.GEMINI || AiSettings.model(p) in paidGemini)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient()
     private var prefs: SharedPreferences? = null
@@ -109,12 +114,14 @@ object PremiumMode {
         points = balance
         val now = balance > 0
         if (now && !active) {
-            p.edit().putString("free_choice", AiSettings.selectedProvider().name).apply()
-            if (AiSettings.selectedProvider() !in paid) AiSettings.setSelectedProvider(AiProvider.OPENAI)
+            p.edit().putString("free_choice", AiSettings.selectedProvider().name)
+                .putString("free_gemini", AiSettings.model(AiProvider.GEMINI)).apply()
+            if (!isPaid(AiSettings.selectedProvider())) AiSettings.setSelectedProvider(AiProvider.OPENAI)
             showDashboard = true
         } else if (!now && active) {
             val old = runCatching { AiProvider.valueOf(p.getString("free_choice", "")!!) }.getOrDefault(AiProvider.GEMINI)
             AiSettings.setSelectedProvider(old)
+            p.getString("free_gemini", null)?.let { AiSettings.setModel(AiProvider.GEMINI, it) }
             showDashboard = false
         }
         active = now
@@ -150,7 +157,7 @@ object PremiumMode {
     /** Workshop agent: paid models only. Auto = Claude Sonnet, manual = the model the user picked. */
     fun workshop(body: JSONObject): JSONObject {
         if (!active) return body
-        val selected = AiSettings.selectedProvider().takeIf { it in paid } ?: AiProvider.OPENAI
+        val selected = AiSettings.selectedProvider().takeIf { isPaid(it) } ?: AiProvider.OPENAI
         val provider = if (auto) AiProvider.CLAUDE else selected
         val model = if (auto) "claude-sonnet-5-5" else AiSettings.model(selected)
         val name = provider.name.lowercase()
@@ -316,7 +323,7 @@ PM = "com.zevorix.assistant.data.PremiumMode.active"
 sub(ROOT / "data/AiSettings.kt", r"fun imageModel\(\): String = ", "fun imageModel(): String = if (" + PM + r') "gemini" else ', "image engine")
 ai = ROOT / "data/AiChatService.kt"
 sub(ai, r'\.apply \{ if \((imageModel|AiSettings\.imageModel\(\)) == "recraft"\) put\("model", "recraft-v4\.1-flash-v2"\) \}',
-    r'\g<0>\n            .apply { if (' + PM + r') put("model", "gemini-3.1-flash-image") }', "image model")
+    r'\g<0>\n            .apply { if (' + PM + r') put("model", IMAGE_MODEL) }', "image model")
 sub(ai, r"val isFreeMode = !PaymentConfigManager\.isPaymentEnabled\.value", r"\g<0> && !" + PM, "image license key")
 
 (ROOT / "CodeAgentActivity.kt").write_text(r'''package com.zevorix.assistant
@@ -496,6 +503,7 @@ for p in ROOT.rglob("*.kt"):
     if "/ui/" in p.as_posix():   # other model lists hide the free engines too
         new = new.replace("AiProvider.values().forEach { provider ->",
                           "com.zevorix.assistant.data.PremiumMode.visibleProviders().forEach { provider ->")
+        new = new.replace("AiSettings.modelsFor(provider)", "com.zevorix.assistant.data.PremiumMode.modelsFor(provider)")
     total += n
     if new != s: p.write_text(new, encoding="utf-8")
 if not total: sys.exit("premium_mode_patch: anchor not found: chat requests")

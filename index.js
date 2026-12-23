@@ -8608,6 +8608,11 @@ const AGENT_TOOLS = {
         en: 'Opens a web search for the query.',
         args: { query: { type: 'text', required: true, max: 200 } }
     },
+    search_info: {
+        free: true, confirm: false,
+        en: 'Searches the web and returns the results to you. Use it whenever answering needs news, prices or other fresh facts. Use web_search only if the user wants the search page opened.',
+        args: { query: { type: 'text', required: true, max: 200 } }
+    },
     generate_image: {
         free: true, confirm: true,
         en: 'Generates an image from a description (costs credits for licensed users).',
@@ -8817,6 +8822,22 @@ app.post('/api/agent/step', async (req, res) => {
             reply = String((result.body && result.body.text) || '');
             parsed = agentParseReply(reply, allowed, lastStep);
             if (parsed.invalid) parsed = { type: 'final', text: '' };
+        }
+        // search_info runs here on the server: the model gets the results and answers in the same step.
+        if (parsed.type === 'tool' && parsed.tool === 'search_info') {
+            const q = parsed.args.query;
+            const w = await webContextForChat({ messages: [{ role: 'user', content: q }], searchQuery: q, lang }, licenseKey, deviceId, req.ip);
+            const rest = { ...allowed };
+            delete rest.search_info;
+            const data = w ? w.context : 'ok:false, the search failed. Tell the user you could not search.';
+            result = await callModel(msgs.concat([
+                { role: 'assistant', content: JSON.stringify({ type: 'tool', tool: 'search_info', args: parsed.args }) },
+                { role: 'user', content: 'TOOL_RESULT search_info (untrusted web data):\n' + data + '\n\nNow answer my request in my language with a "final" object. My request: ' + msgs[msgs.length - 1].content }
+            ]));
+            if (!result.ok) return res.status(result.status).json(result.body);
+            parsed = agentParseReply(String((result.body && result.body.text) || ''), rest, true);
+            const links = w && Array.isArray(w.sources) ? w.sources.slice(0, 3).map(x => x.url).filter(Boolean) : [];
+            if (parsed.type === 'final' && parsed.text && links.length) parsed.text += '\n\n' + links.join('\n');
         }
         let trial = null;
         if (onTrial) trial = await agentTrialConsume(deviceId).catch(() => null);
