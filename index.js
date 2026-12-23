@@ -8594,6 +8594,11 @@ const AGENT_TOOLS = {
         en: 'Opens one of the in-app labs (flight, robot, circuit, mech, arch, security, video, code, appbuilder, browser, esp32).',
         args: { lab: { type: 'enum', required: true, values: ['flight', 'robot', 'circuit', 'mech', 'arch', 'security', 'video', 'code', 'appbuilder', 'browser', 'esp32'] } }
     },
+    lab_task: {
+        free: true, confirm: true,
+        en: 'Opens a design lab and starts its own agent, which builds and tests the design to reach the goal. Labs: circuit, mech, arch, flight, robot. Use it when the user asks to design, build or change something in one of them. The goal must be complete and self-contained. It only starts the work: never claim it is finished.',
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'arch', 'flight', 'robot'] }, goal: { type: 'text', required: true, max: 600 } }
+    },
     /* ZV-LABSTATE V1 */
     read_lab: {
         free: true, confirm: false,
