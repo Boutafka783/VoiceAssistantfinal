@@ -121,6 +121,14 @@ object PremiumMode {
         p.edit().putInt("points", points).putInt("plan", plan).putBoolean("active", active).apply()
     }
 
+    private const val CODE_STYLE = "How to work on code files: " +
+        "Read the code you were given before answering, and follow its existing style. " +
+        "Find the real cause of a problem, and make the smallest complete change that fixes it, following the file editing rules above. " +
+        "Check your change against the places that call or depend on it. " +
+        "If you need a part of the project that you were not given, ask for it instead of guessing. " +
+        "You cannot run or build code here, so never say that you tested it. " +
+        "Reply in the user's language: say briefly what you changed, why, and what still needs checking."
+
     /** Cheapest model that is still good enough for the task. */
     private fun pick(text: String): Pair<AiProvider, String> {
         val t = text.lowercase()
@@ -156,12 +164,18 @@ object PremiumMode {
     /** Last step before a chat request leaves the app. Free mode: the body is returned untouched. */
     fun routed(body: JSONObject): String {
         if (!active) return body.toString()
+        val history = body.optJSONArray("messages")
+        val sent = body.optString("systemPrompt") +
+            history?.optJSONObject(history.length() - 1)?.optString("content").orEmpty()
+        val codeFile = "=== BEGIN FILE:" in sent || "----- end of " in sent
+        if (codeFile) body.put("systemPrompt", body.optString("systemPrompt") + "\n\n" + CODE_STYLE)
         if (auto) {
             val messages = body.optJSONArray("messages")
             val last = messages?.optJSONObject(messages.length() - 1)?.optString("content").orEmpty()
             // Pictures and PDFs need a model that can read them (DeepSeek cannot).
             val hasFiles = (body.optJSONArray("attachments")?.length() ?: 0) > 0
-            val (provider, model) = if (hasFiles) AiProvider.OPENAI to "gpt-6-luna" else pick(last)
+            val (provider, model) = if (codeFile) AiProvider.CLAUDE to "claude-sonnet-5-5"
+                else if (hasFiles) AiProvider.OPENAI to "gpt-6-luna" else pick(last)
             val name = provider.name.lowercase()
             val models = body.optJSONObject("models") ?: JSONObject()
             body.put("provider", name).put("providers", JSONArray(listOf(name)))
