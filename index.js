@@ -6918,7 +6918,9 @@ function circuitSystemPrompt(mode, lang) {
             'inductor (val 100), signal_gen (val 0.5, freq 225, amp 0.5, wave sine; b is ground), ' +
             'transistor (val NPN; a=collector, b=emitter, c=base), opamp (val LM358; a=non-inverting input, b=inverting input, c=output), ' +
             'buzzer (50,100,200), potentiometer (1000,10000; c is the wiper), ldr (1000,10000,100000), relay (5,12; a,b=coil, c=common, out=normally open). ' +
-            'Every part has terminals a and b, plus the extra ones listed above. Use unique ids such as B1,R1,D1,L1,S1,E1,C1,F1,Q1,OP1,SG1,BZ1. ' +
+            'mosfet_n (val IRF540; a=drain, b=source, c=gate), ne5534 (val NE5534; b=inverting input, c=non-inverting input, d=V-, f=output, g=V+), ' +
+            'arduino (val 5), esp32 (val 3.3), oled_ssd1306 (val Ready; terminals a,b,c). arduino, esp32 and oled_ssd1306 are simplified blocks without real GPIO pins. ' +
+            'Every part has terminals a and b, plus the extra ones listed above (ne5534 has a to h). Use unique ids such as B1,R1,D1,L1,S1,E1,C1,F1,Q1,OP1,SG1,BZ1,MN1,OP55,AR1,OLED1. ' +
             'Build the circuit the user actually asked for, with its real functional stages (for a metal detector: oscillator, sensing coil, detector, comparator, alarm). Never answer with a generic LED circuit instead. ' +
             'Always include exactly one battery, close the loop, protect every LED with a series resistor, ' +
             'as many parts as the circuit really needs (hard limit 150 parts and 300 wires, no padding), no positions.';
