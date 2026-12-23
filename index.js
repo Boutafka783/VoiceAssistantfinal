@@ -2415,6 +2415,9 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         return res.status(429).json({ error: 'RATE_LIMIT', retryAfter: Math.ceil((rl.resetAt - Date.now()) / 1000) });
     }
 
+    const chatTrial = await dailyTrialGate(req, res, 'chat');
+    if (!chatTrial) return;
+
     const chargedCost = chatCreditCost(cost, provider, requestedModel);
     let jobId = null;
     try {
@@ -2451,7 +2454,8 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         if (typeof res.flush === 'function') res.flush();
     };
     const endStream = () => { if (!clientDisconnected) { res.write('data: [DONE]\n\n'); res.end(); } };
-    const sendError = (msg, detail) => { if (!clientDisconnected) { res.write(`data: ${JSON.stringify(detail ? { error: DIAG_ERRORS ? `${msg}: ${detail}` : msg, message: detail } : { error: msg })}\n\n`); res.end(); } };
+    const sendError = (msg, detail) => { chatTrial();   // a failed reply is not counted
+        if (!clientDisconnected) { res.write(`data: ${JSON.stringify(detail ? { error: DIAG_ERRORS ? `${msg}: ${detail}` : msg, message: detail } : { error: msg })}\n\n`); res.end(); } };
 
     // The provider/model the user selected in the app comes first (see resolveSelection).
     const sel = resolveSelection({ provider, providers, model: requestedModel, models });
@@ -2649,6 +2653,8 @@ app.post('/api/ai/chat', async (req, res) => {
     // Long generations (App Builder writes a whole HTML page): send keep-alive bytes so proxies/mobile NAT do not drop the silent connection.
     if (body.keepAlive === true) esp32KeepAlive(req, res);
     const cost = 1; // Server-controlled reservation; the final bill is computed from trusted provider usage.
+    // Free daily message limit (a failed reply is given back by the gate).
+    if (!(await dailyTrialGate(req, res, 'chat'))) return;
 
     // webSearch: true -> search the web first and give the results to whatever model the user selected.
     let chatSystemPrompt = body.systemPrompt;
@@ -8328,7 +8334,24 @@ const FREE_LIMITS = {
     esp32_ai:      { user: trialEnv('FREE_ESP32_AI_PER_DAY', 5),     days: 1, total: trialEnv('FREE_ESP32_AI_TOTAL_PER_DAY', 300),
         ar: 'برمجة المتحكمات بالذكاء الاصطناعي', en: 'AI microcontroller requests' },
     image:         { user: trialEnv('FREE_IMAGE_PER_DAY', 5),         days: 1, total: trialEnv('FREE_IMAGE_TOTAL_PER_DAY', Number.MAX_SAFE_INTEGER),
-        ar: 'توليد الصور', en: 'images', quiet: true }   // quiet: no push after each picture
+        ar: 'توليد الصور', en: 'images', quiet: true },  // quiet: no push after each picture
+    chat:          { user: trialEnv('FREE_CHAT_PER_DAY', 50),         days: 1, total: trialEnv('FREE_CHAT_TOTAL_PER_DAY', 5000),
+        ar: 'الدردشة', en: 'chat messages', quiet: true, memory: true }   // memory: no Firestore reads or writes
+};
+
+// Same interface as the Firestore calls the gate uses, kept in RAM. Emptied when the UTC day changes;
+// also resets on a server restart, and each server node counts on its own.
+const trialMemory = {
+    day: '', docs: new Map(),
+    collection() { return { doc: (id) => ({ id }) }; },
+    async runTransaction(fn) {
+        const today = new Date().toISOString().slice(0, 10);
+        if (this.day !== today) { this.day = today; this.docs.clear(); }
+        return fn({
+            get: async (r) => ({ exists: this.docs.has(r.id), data: () => this.docs.get(r.id) }),
+            set: (r, v) => this.docs.set(r.id, v)
+        });
+    }
 };
 
 // Push shown by the app after a successful free use (it reads data.title / data.body).
@@ -8354,13 +8377,14 @@ async function dailyTrialGate(req, res, feature) {
     const f = FREE_LIMITS[feature];
     const now = Date.now();
     const day = new Date(now).toISOString().slice(0, 10);
-    const col = db.collection('daily_trials');
+    const store = f.memory ? trialMemory : db;
+    const col = store.collection('daily_trials');
     const userRef = col.doc(require('crypto').createHash('sha256').update(feature + '|' + b.deviceId).digest('hex'));
     const totalRef = col.doc(`total_${feature}_${day}`);
     const recent = (t) => f.days === 1 ? new Date(t).toISOString().slice(0, 10) === day : now - t < f.days * 86_400_000;
     let refused;
     try {
-        refused = await db.runTransaction(async (t) => {
+        refused = await store.runTransaction(async (t) => {
             const u = await t.get(userRef);
             const g = await t.get(totalRef);
             const times = ((u.exists && (u.data() || {}).times) || []).filter(recent);
@@ -8391,7 +8415,7 @@ async function dailyTrialGate(req, res, feature) {
         if (released) return;
         released = true;
         try {
-            await db.runTransaction(async (t) => {
+            await store.runTransaction(async (t) => {
                 const u = await t.get(userRef);
                 const g = await t.get(totalRef);
                 if (u.exists) t.set(userRef, { times: ((u.data() || {}).times || []).filter(x => x !== now), feature });
