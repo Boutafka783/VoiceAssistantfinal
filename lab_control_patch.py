@@ -48,7 +48,10 @@ run = swap(run, '            "read_lab" -> LabStateRegistry.read(args.optString(
     '            "read_lab" -> LabStateRegistry.read(args.optString("lab"), labs)\n'
     '            "lab_task" -> {\n'
     '                val lab = args.optString("lab")\n'
-    '                if (lab == "code") openCode(ctx, args.optString("goal"), args.optString("board")) else {\n'
+    '                if (lab == "code") openCode(ctx, args.optString("goal"), args.optString("board"))\n'
+    '                else if (lab == "appbuilder") openBuilder(ctx, args.optString("goal"), args.optString("name"))\n'
+    '                else if (lab == "video") openVideo(ctx, args.optString("goal"))\n'
+    '                else {\n'
     '                    val opened = openLab(ctx, lab)\n'
     '                    if (JSONObject(opened).optBoolean("ok")) LabStateRegistry.runAgent(lab, args.optString("goal"), labs) else opened\n'
     '                }\n'
@@ -67,6 +70,27 @@ run = swap(run, "    private fun openApp(ctx: Context, name: String): String {",
             return json(true, "Code Studio is writing and compiling the code on screen; not finished yet, nothing flashed")
         }
         return json(false, "Code Studio is not available in this build")
+    }
+
+    /** App Builder is a native screen: it receives the description and writes the app files. */
+    private fun openBuilder(ctx: Context, goal: String, name: String): String {
+        for (pkg in packages) {
+            val c = try { Class.forName("$pkg.AppBuilderActivity") } catch (e: ClassNotFoundException) { null } ?: continue
+            ctx.startActivity(Intent(ctx, c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("zv_goal", goal).putExtra("zv_name", name))
+            return json(true, "App Builder is writing the app files on screen; not finished yet, no APK built")
+        }
+        return json(false, "App Builder is not available in this build")
+    }
+
+    /** Video Studio opens its AI dialog with the description filled in; the user starts the generation. */
+    private fun openVideo(ctx: Context, goal: String): String {
+        for (pkg in packages) {
+            val c = try { Class.forName("$pkg.VideoStudioActivity") } catch (e: ClassNotFoundException) { null } ?: continue
+            ctx.startActivity(Intent(ctx, c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("zv_goal", goal))
+            return json(true, "Video Studio is open with the description filled in; the user must press generate")
+        }
+        return json(false, "Video Studio is not available in this build")
     }
 
     private fun openApp(ctx: Context, name: String): String {''')

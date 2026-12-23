@@ -1367,7 +1367,11 @@ class AppBuilderActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
-                    AppBuilderScreen(onClose = { finish() })
+                    AppBuilderScreen(
+                        onClose = { finish() },
+                        initialGoal = if (savedInstanceState == null) intent.getStringExtra("zv_goal") else null,
+                        initialName = intent.getStringExtra("zv_name")
+                    )
                 }
             }
         }
@@ -1585,7 +1589,7 @@ private fun abSaveBuiltFile(context: Context, fileName: String, bytes: ByteArray
  * Hosted by com.zevorix.assistant.AppBuilderActivity.
  */
 @Composable
-fun AppBuilderScreen(onClose: () -> Unit = {}) {
+fun AppBuilderScreen(onClose: () -> Unit = {}, initialGoal: String? = null, initialName: String? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val ar = remember { Locale.getDefault().language == "ar" }
@@ -1755,6 +1759,15 @@ fun AppBuilderScreen(onClose: () -> Unit = {}) {
             } finally {
                 busy = false
             }
+        }
+    }
+
+    // ZV-LAB CONTROL: the app agent sent an app description (writes the files only, never builds the APK).
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!initialGoal.isNullOrBlank()) {
+            appName = initialName?.takeIf { it.isNotBlank() } ?: initialGoal.take(24)
+            prompt = initialGoal
+            generate()
         }
     }
 

@@ -78,7 +78,10 @@ class VideoStudioActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface {
-                    VideoStudioScreen(onBack = { finish() })
+                    VideoStudioScreen(
+                        onBack = { finish() },
+                        initialPrompt = if (savedInstanceState == null) intent.getStringExtra("zv_goal") else null
+                    )
                 }
             }
         }
@@ -287,7 +290,8 @@ private fun mediaDurationMs(context: Context, uri: Uri): Long {
 @Composable
 fun VideoStudioScreen(
     initialVideoUri: Uri? = null,
-    onBack: () -> Unit = {}
+    onBack: () -> Unit = {},
+    initialPrompt: String? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -455,6 +459,13 @@ fun VideoStudioScreen(
     }
 
     // AI price quote (debounced)
+    // ZV-LAB CONTROL: the app agent sent a video description. The user still picks quality and presses generate.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!initialPrompt.isNullOrBlank()) {
+            aiPrompt = initialPrompt.take(500)
+            showAiDialog = true
+        }
+    }
     LaunchedEffect(showAiDialog, aiQuality, aiSeconds, aiMode) {
         if (showAiDialog) {
             delay(350)
