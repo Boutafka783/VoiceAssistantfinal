@@ -1518,6 +1518,15 @@ async function orFetch(path, body, timeoutMs) {
     if (!r.ok) throw new Error(`openrouter ${path.split('/')[0]} ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return r;
 }
+async function orGenerateImage(model, prompt, timeoutMs) {
+    const json = await (await orFetch('chat/completions', {
+        model: await orModelId('gemini', model), modalities: ['image', 'text'],
+        messages: [{ role: 'user', content: prompt }]
+    }, timeoutMs)).json();
+    const m = /^data:([^;]+);base64,(.+)$/s.exec(json.choices?.[0]?.message?.images?.[0]?.image_url?.url || '');
+    if (m) return { image: m[2], mime: m[1] };
+    throw new Error(`${model}: no image in response`);
+}
 async function orEditImage(model, prompt, mime, image, timeoutMs) {
     const json = await (await orFetch('chat/completions', {
         model: await orModelId('gemini', model), modalities: ['image', 'text'],
@@ -2809,19 +2818,21 @@ app.post('/api/ai/image', async (req, res) => {
     if (typeof prompt !== 'string' || prompt.length < 3 || prompt.length > 1000) return res.status(400).json({ error: 'Invalid prompt' });
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
     if (isFreeKey(licenseKey) && !limitCheck(freeImageLimiter, licenseKey, deviceId, req.ip).allowed) return res.status(429).json({ error: 'RATE_LIMIT' });
-    if (GEMINI_API_KEYS.length === 0 && !freeImageAvailable()) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
+    if (GEMINI_API_KEYS.length === 0 && !OR_PAID && !freeImageAvailable()) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
 
     // Gemini image generation is PAID: a real license is required. Agnes / Hugging Face stay free.
     const recraftRequested = isRecraftModel(body.model);
-    const geminiImageRequested = typeof body.model === 'string' && IMAGE_MODELS.includes(body.model);
+    // The app sends the picker choice as imageModel ('gemini'); model is only set for an explicit model id.
+    const geminiImageRequested = !recraftRequested && (body.imageModel === 'gemini'
+        || (typeof body.model === 'string' && IMAGE_MODELS.includes(body.model)));
     const needPaidImage = () => {
         if (!isFreeKey(licenseKey)) return null;                       // already a real license
         if (isValidLicenseKey(body._realLicenseKey)) { licenseKey = body._realLicenseKey; return null; }
         if (recraftRequested) return { error: 'PAYMENT_REQUIRED', reason: 'paid_model', provider: 'recraft', model: RECRAFT_MODEL_ID };
-        return { error: 'PAYMENT_REQUIRED', reason: 'paid_model', provider: 'gemini', model: geminiImageRequested ? body.model : IMAGE_MODELS[0] };
+        return { error: 'PAYMENT_REQUIRED', reason: 'paid_model', provider: 'gemini', model: IMAGE_MODELS.includes(body.model) ? body.model : IMAGE_MODELS[0] };
     };
-    if (recraftRequested && AGNES_API_KEYS.length === 0 && GEMINI_API_KEYS.length === 0) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
+    if (recraftRequested && AGNES_API_KEYS.length === 0 && GEMINI_API_KEYS.length === 0 && !OR_PAID) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
     if (geminiImageRequested || recraftRequested) {
         const pay = needPaidImage();
         if (pay) return res.status(402).json(pay);
@@ -2845,7 +2856,7 @@ app.post('/api/ai/image', async (req, res) => {
         const pay = needPaidImage();
         if (pay) return res.status(402).json(pay);
     }
-    if (GEMINI_API_KEYS.length === 0 && !(recraftRequested && AGNES_API_KEYS.length > 0)) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
+    if (GEMINI_API_KEYS.length === 0 && !OR_PAID && !(recraftRequested && AGNES_API_KEYS.length > 0)) return res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
 
     let jobId = null;
     try {
@@ -2880,6 +2891,11 @@ app.post('/api/ai/image', async (req, res) => {
         }
         if (!b64) for (const model of chain) {
             try {
+                if (!GEMINI_API_KEYS.length && OR_PAID) {   // no direct Gemini key: go through OpenRouter
+                    const out = await orGenerateImage(model, prompt, 90_000);
+                    b64 = out.image; mime = out.mime;
+                    break;
+                }
                 const apiKey = getNextGeminiKey();
                 const base = `https://generativelanguage.googleapis.com/v1beta/models/${model}`;
                 const isImagen = model.startsWith('imagen');
