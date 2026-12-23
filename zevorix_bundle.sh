@@ -31,7 +31,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-const val GEMINI_API_KEY = "AQ.Ab8RN6JMgxW9_1H8CqZYKDmu8sDG2wHtH13ZmMqI-kgO-a7-Cw"
+const val GEMINI_API_KEY = ""
 const val OPENAI_API_KEY = ""
 const val CLAUDE_API_KEY = ""
 
