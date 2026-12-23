@@ -50863,9 +50863,9 @@ class WhisperRecognizer(context: Context) {
         const val END_SILENCE_FRAMES = 45     // 0.9 s of quiet ends it
         const val MIN_SPEECH_FRAMES = 12      // shorter bursts (clicks, coughs) are ignored
         const val NO_SPEECH_FRAMES = 400      // 8 s without anyone talking
-        const val MAX_UTTERANCE_FRAMES = 1500 // 30 s hard cap
+        const val MAX_UTTERANCE_FRAMES = 600  // 12 s hard cap
         const val TAIL_KEEP_FRAMES = 12       // quiet kept after the last word
-        const val MIN_SPEECH_RMS = 250.0
+        const val MIN_SPEECH_RMS = 450.0
         const val MAX_NOISE = 1500.0
     }
 
@@ -50990,7 +50990,8 @@ class WhisperRecognizer(context: Context) {
         val frame = ShortArray(FRAME)
         val preRoll = java.util.ArrayDeque<ShortArray>()
         val out = ByteArrayOutputStream()
-        var noise = 100.0
+        var noise = 250.0
+        var peak = 0.0   // recent loudest speech frame
         var speaking = false
         var voiced = 0
         var speechFrames = 0
@@ -51014,7 +51015,9 @@ class WhisperRecognizer(context: Context) {
             }
             val rms = sqrt(sum / n)
             val threshold = if (speaking) max(MIN_SPEECH_RMS * 0.6, noise * 2.0) else max(MIN_SPEECH_RMS, noise * 3.0)
-            val loud = rms > threshold
+            // In a noisy place the background stays above the threshold, so also compare with the speaker's own level.
+            if (speaking) peak = max(peak * 0.995, rms)
+            val loud = rms > threshold && (!speaking || rms > peak * 0.25)
             if (!loud) noise = (noise * 0.97 + rms * 0.03).coerceAtMost(MAX_NOISE)
 
             if (!speaking) {
@@ -51049,6 +51052,7 @@ class WhisperRecognizer(context: Context) {
                     if (speechFrames >= MIN_SPEECH_FRAMES) break
                     // Only a click or a cough: forget it and keep listening.
                     out.reset()
+                    peak = 0.0
                     speaking = false
                     voiced = 0
                     speechFrames = 0
