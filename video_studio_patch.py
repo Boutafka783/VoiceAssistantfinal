@@ -519,7 +519,7 @@ fun VideoStudioScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("الجودة:")
-                        listOf("480p", "720p", "1080p").forEach { q ->
+                        listOf("720p", "1080p").forEach { q ->
                             FilterChip(
                                 selected = aiQuality == q,
                                 onClick = { aiQuality = q },
@@ -532,7 +532,7 @@ fun VideoStudioScreen(
                     if (aiMode != "edit") Slider(
                         value = aiSeconds,
                         onValueChange = { aiSeconds = it },
-                        valueRange = 2f..20f,
+                        valueRange = 2f..15f,
                         steps = 17
                     )
                     Text(

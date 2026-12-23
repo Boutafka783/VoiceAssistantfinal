@@ -3725,16 +3725,16 @@ app.post('/api/ai/stt', async (req, res) => {
 // ----------------------------------------------------------------------------
 // VIDEO PRICING — the credit cost depends on QUALITY and DURATION, plus a small profit margin.
 //   cost = ceil( creditsPerSecond[quality] x seconds x (1 + margin%) )
-// The app may send:  quality ("480p" | "720p" | "1080p", or "low" | "standard" | "high")
+// The app may send:  quality ("720p" | "1080p", or "low" | "standard" | "high")
 //                    duration (seconds; also accepted as seconds / durationSeconds)
 // Missing values fall back to the defaults below (720p, 6 s = about the old flat price of 60).
 // Everything can be tuned from Render without touching the code:
-//   VIDEO_CREDITS_PER_SEC  JSON, e.g. {"480p":6,"720p":9,"1080p":14}   (base cost, no margin)
+//   VIDEO_CREDITS_PER_SEC  JSON, e.g. {"720p":9,"1080p":14}   (base cost, no margin)
 //   VIDEO_MARGIN_PERCENT   profit margin on every video (default 15)
-//   VIDEO_DEFAULT_QUALITY (720p) · VIDEO_DEFAULT_SECONDS (6) · VIDEO_MIN_SECONDS (2) · VIDEO_MAX_SECONDS (20)
+//   VIDEO_DEFAULT_QUALITY (720p) · VIDEO_DEFAULT_SECONDS (6) · VIDEO_MIN_SECONDS (2) · VIDEO_MAX_SECONDS (15, never above 15)
 // Free providers (Agnes / Hugging Face) still charge nothing unless they all fail and the paid chain runs.
 // ----------------------------------------------------------------------------
-let VIDEO_BASE_PER_SEC = { '480p': 6, '720p': 9, '1080p': 14 };
+let VIDEO_BASE_PER_SEC = { '720p': 9, '1080p': 14 };
 try {
     const o = JSON.parse(process.env.VIDEO_CREDITS_PER_SEC || 'null');
     if (o && typeof o === 'object' && Object.keys(o).length && Object.values(o).every(n => Number(n) > 0)) {
@@ -3742,10 +3742,12 @@ try {
         for (const [k, v] of Object.entries(o)) VIDEO_BASE_PER_SEC[String(k).toLowerCase()] = Number(v);
     }
 } catch (_) {}
-const VIDEO_QUALITY_ALIASES = { low: '480p', sd: '480p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '480p' };
+delete VIDEO_BASE_PER_SEC['480p'];   // Omni renders 720p at minimum
+if (!Object.keys(VIDEO_BASE_PER_SEC).length) VIDEO_BASE_PER_SEC = { '720p': 9, '1080p': 14 };
+const VIDEO_QUALITY_ALIASES = { low: '720p', sd: '720p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '720p', '480p': '720p' };
 const VIDEO_MARGIN_PERCENT = process.env.VIDEO_MARGIN_PERCENT === undefined ? 15 : Math.max(0, Number(process.env.VIDEO_MARGIN_PERCENT) || 0);
-const VIDEO_MIN_SECONDS = Math.max(1, parseInt(process.env.VIDEO_MIN_SECONDS || '', 10) || 2);
-const VIDEO_MAX_SECONDS = Math.max(VIDEO_MIN_SECONDS, parseInt(process.env.VIDEO_MAX_SECONDS || '', 10) || 20);
+const VIDEO_MIN_SECONDS = Math.min(15, Math.max(1, parseInt(process.env.VIDEO_MIN_SECONDS || '', 10) || 2));
+const VIDEO_MAX_SECONDS = Math.min(15, Math.max(VIDEO_MIN_SECONDS, parseInt(process.env.VIDEO_MAX_SECONDS || '', 10) || 15));
 const VIDEO_DEFAULT_SECONDS = Math.min(VIDEO_MAX_SECONDS, Math.max(VIDEO_MIN_SECONDS, parseInt(process.env.VIDEO_DEFAULT_SECONDS || '', 10) || 6));
 const VIDEO_DEFAULT_QUALITY = (() => {
     const q = String(process.env.VIDEO_DEFAULT_QUALITY || '720p').trim().toLowerCase();
@@ -3853,7 +3855,7 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, () => useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
+        orVideoOpts.run(vp, async () => useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
             console.error('Edit Video Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Edit failed: ${err.message}`, 'Edit failed');
         });
@@ -4723,6 +4725,46 @@ async function omniSaveAndNotify(buffer, deviceId, jobId, prompt) {
         status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
     }).catch(() => {});
     await sendNotification(deviceId, 'video_ready', { url: signedUrl, prompt: String(prompt || '') });
+}
+
+// True only for a pending job whose credits were really taken. Multipart requests are parsed after the
+// OpenRouter license check, so background jobs prove payment through the job record instead.
+async function paidJob(jobId) {
+    if (!firebaseReady || !jobId) return false;
+    const job = (await db.collection('jobs').doc(jobId).get()).data();
+    return !!(job && job.licenseKey && job.cost > 0 && job.status === 'pending');
+}
+
+async function generateVideoWithOmni(prompt, deviceId, jobId) {
+    let buffer;
+    if (OR_PAID) {
+        buffer = await orLicense.run(await paidJob(jobId), () => orVideo(prompt));
+    } else {
+        const key = getNextGeminiKey();
+        const json = await omniCreate(key, [{ type: 'text', text: prompt }]);
+        const part = omniExtractVideo(json);
+        if (!part) throw new Error(`gemini-omni returned no video (status=${json && json.status})`);
+        buffer = await omniVideoBuffer(key, part);
+    }
+    await omniSaveAndNotify(buffer, deviceId, jobId, prompt);
+}
+
+async function editVideoWithOmni(file, prompt, deviceId, jobId) {
+    let buffer;
+    if (OR_PAID) {
+        buffer = await orLicense.run(await paidJob(jobId), () => orEditVideo(file, prompt));
+    } else {
+        // Uploaded files only exist for the key that uploaded them: one key for the whole job.
+        const key = getNextGeminiKey();
+        const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
+        const up = await omniUploadVideo(key, file.buffer, mime);
+        await waitGeminiFileActive(up.uri, key);
+        const json = await omniCreate(key, [{ type: 'video', uri: up.uri }, { type: 'text', text: prompt }]);
+        const part = omniExtractVideo(json);
+        if (!part) throw new Error(`gemini-omni returned no video (status=${json && json.status})`);
+        buffer = await omniVideoBuffer(key, part);
+    }
+    await omniSaveAndNotify(buffer, deviceId, jobId, prompt);
 }
 
 // Paid chain for video generation: Gemini Omni first, then Replicate if Omni fails (and Replicate is configured).
