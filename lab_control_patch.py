@@ -22,7 +22,11 @@ FUN = '''    /** Types [goal] into the freshly opened lab and presses its agent 
     suspend fun runAgent(lab: String, goal: String, labs: Map<String, String>): String {
         val cls = labs[lab] ?: return err("unknown lab")
         // circuit has its own agent button; mech, arch, flight and robot share the zvAgentBox panel.
-        val find = if (lab == "circuit")
+        val find = if (lab == "security") {
+            // Read-only scans of this phone and its own network; the model passes device, wifi or network.
+            val id = when (goal.trim().lowercase()) { "wifi" -> "wifi-btn"; "network" -> "net-btn"; else -> "scan-btn" }
+            "var i={},b=document.getElementById('" + id + "');if(b&&!b.onclick)b=null;"
+        } else if (lab == "circuit")
             "var i=document.getElementById('aiText'),b=document.getElementById('btnAgent');"
         else
             "var x=document.getElementById('zvAgentBox'),i=document.getElementById('zvAgentGoal')," +
@@ -51,6 +55,7 @@ run = swap(run, '            "read_lab" -> LabStateRegistry.read(args.optString(
     '                if (lab == "code") openCode(ctx, args.optString("goal"), args.optString("board"))\n'
     '                else if (lab == "appbuilder") openBuilder(ctx, args.optString("goal"), args.optString("name"))\n'
     '                else if (lab == "video") openVideo(ctx, args.optString("goal"))\n'
+    '                else if (lab == "browser") openBrowser(ctx, args.optString("goal"))\n'
     '                else {\n'
     '                    val opened = openLab(ctx, lab)\n'
     '                    if (JSONObject(opened).optBoolean("ok")) LabStateRegistry.runAgent(lab, args.optString("goal"), labs) else opened\n'
@@ -91,6 +96,16 @@ run = swap(run, "    private fun openApp(ctx: Context, name: String): String {",
             return json(true, "Video Studio is open with the description filled in; the user must press generate")
         }
         return json(false, "Video Studio is not available in this build")
+    }
+
+    /** The in-app browser opens an address, or searches for the text. The agent cannot read the page. */
+    private fun openBrowser(ctx: Context, goal: String): String {
+        for (pkg in packages) {
+            val c = try { Class.forName("$pkg.BrowserActivity") } catch (e: ClassNotFoundException) { null } ?: continue
+            ctx.startActivity(Intent(ctx, c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("url", goal))
+            return json(true, "the in-app browser is open on it; you cannot see the page content")
+        }
+        return json(false, "the browser is not available in this build")
     }
 
     private fun openApp(ctx: Context, name: String): String {''')
