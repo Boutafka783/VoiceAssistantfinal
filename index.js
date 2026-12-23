@@ -1131,6 +1131,11 @@ const MODEL_COOLDOWN_MS = parseInt(process.env.MODEL_COOLDOWN_MS) || 60_000;
 const FIRST_CHUNK_TIMEOUT_MS = parseInt(process.env.AI_FIRST_CHUNK_TIMEOUT_MS) || 90_000;
 const STREAM_START_DEADLINE_MS = parseInt(process.env.AI_STREAM_START_DEADLINE_MS) || 240_000;
 const ATTEMPT_TIMEOUT_MS = parseInt(process.env.AI_ATTEMPT_TIMEOUT_MS) || 180_000;
+// ZV-LABTIME V1: the workshop screens give up after 130 s, so the whole model chain must end before that.
+const LAB_AI_BUDGET = {
+    attemptMs: parseInt(process.env.AI_LAB_ATTEMPT_TIMEOUT_MS) || 60_000,
+    totalMs: parseInt(process.env.AI_LAB_TOTAL_TIMEOUT_MS) || 115_000
+};
 const modelCooldown = new Map(); // "provider:model" -> time until which it goes to the back of the chain
 
 function providerHasKey(p) {
@@ -1237,10 +1242,10 @@ async function* guardFirstChunk(stream, ms, abortController) {
 }
 
 // One non-streaming attempt on one specific model (Gemini rotates keys: one retry on a bad/limited key).
-async function callOne(provider, model, messages, systemPrompt, attachments, webSearch) {
+async function callOne(provider, model, messages, systemPrompt, attachments, webSearch, timeoutMs) {
     const ac = new AbortController();
     // Huge files need longer; the app waits 360s.
-    const timer = setTimeout(() => ac.abort(), isHugeRequest(messages, systemPrompt) ? Math.max(ATTEMPT_TIMEOUT_MS, 350_000) : ATTEMPT_TIMEOUT_MS);
+    const timer = setTimeout(() => ac.abort(), timeoutMs || (isHugeRequest(messages, systemPrompt) ? Math.max(ATTEMPT_TIMEOUT_MS, 350_000) : ATTEMPT_TIMEOUT_MS));
     try {
         if (provider === 'gemini') {
             // No direct Gemini key: go through OpenRouter (orKey() allows licensed requests only). Web search needs the direct key.
@@ -2181,7 +2186,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
 // ============================================================================
 // v8: extract the chat core so /api/ai/circuit can call it directly instead
 //     of looping back through HTTP. Saves ~50-200ms per circuit request.
-async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemPrompt, provider, providers, model: requestedModel, attachments, cost, models, fallback, ip, webSearch = false, allowModeration = false }) { 
+async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemPrompt, provider, providers, model: requestedModel, attachments, cost, models, fallback, ip, webSearch = false, allowModeration = false, budget = null }) { 
     // Reply in the language of the latest user message (including dialects); only text behavior changes.
     const languagePolicy = 'LANGUAGE POLICY: Reply in the same language as the latest user message. Detect it naturally, including dialects and mixed-language messages, and use that language for the entire response unless the user explicitly requests another language or an active persona/task specifically requires a different language. Do not force Arabic or English. Keep the selected voice unchanged; this policy affects response text only. If the user switches language, switch with them.';
     systemPrompt = (systemPrompt ? systemPrompt + '\n\n' : '') + languagePolicy;
@@ -2217,10 +2222,23 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
     let lastError = null;
     const started = Date.now();
 
-    for (const { provider: p, model } of withAttachmentSupport(buildModelChain(sel.order, sel.models, fallback, sel.primary, freeOnly, allowModeration), attachments, freeOnly)) {
+    let chain = withAttachmentSupport(buildModelChain(sel.order, sel.models, fallback, sel.primary, freeOnly, allowModeration), attachments, freeOnly);
+    if (budget) { // ZV-LABTIME V1: in workshops a recently failed model goes last, even the selected one
+        const cooling = e => (modelCooldown.get(`${e.provider}:${e.model}`) || 0) > started ? 1 : 0;
+        chain = [...chain].sort((a, b) => cooling(a) - cooling(b));
+    }
+    for (const [index, { provider: p, model }] of chain.entries()) {
         if (webSearch && p !== 'gemini') continue; // live search only works with Gemini grounding
+        let timeoutMs;
+        if (budget) {
+            const left = budget.totalMs - (Date.now() - started);
+            if (left < 10_000) break; // answer before the app gives up
+            // no other model to fall back to (auto switch off, or last in the chain): give it all the time left
+            timeoutMs = index === chain.length - 1 ? left : Math.min(budget.attemptMs, left);
+        }
+        const attemptStarted = Date.now();
         try {
-            const result = await callOne(p, model, messages, systemPrompt || '', attachments || [], webSearch);
+            const result = await callOne(p, model, messages, systemPrompt || '', attachments || [], webSearch, timeoutMs);
             markModelOk(p, model);
             const latencyMs = Date.now() - started;
             if (jobId) db.collection('jobs').doc(jobId).update({
@@ -2231,6 +2249,8 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
         } catch (e) {
             lastError = e;
             markModelFailed(p, model, e);
+            // a workshop timeout keeps the model at the back for longer, so the next agent round skips it
+            if (budget && Date.now() - attemptStarted >= timeoutMs) modelCooldown.set(`${p}:${model}`, Date.now() + 5 * 60_000);
             console.warn(`Model ${p}/${model} failed: ${String(e.message).slice(0, 200)}`);
         }
     }
@@ -7002,7 +7022,8 @@ app.post('/api/ai/circuit', async (req, res) => {
             models: b.models,
             fallback: b.fallback,
             attachments: [],
-            cost: 1
+            cost: 1,
+            budget: LAB_AI_BUDGET
         });
 
         if (!result.ok) return res.status(result.status).json(result.body);
@@ -7135,7 +7156,8 @@ app.post('/api/ai/lab', async (req, res) => {
             models: b.models,
             fallback: b.fallback,
             attachments: [],
-            cost: 1
+            cost: 1,
+            budget: LAB_AI_BUDGET
         });
 
         if (!result.ok) return res.status(result.status).json(result.body);
