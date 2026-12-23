@@ -1543,7 +1543,8 @@ const orVideoOpts = new AsyncLocalStorage();   // seconds + quality the user pai
 async function orVideo(prompt, image) {
     const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
-    const model = await orModelId('gemini', GEMINI_VIDEO_MODEL);
+    // Paid video from an image uses Wan; text-to-video stays on Gemini Omni.
+    const model = image ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
     return orVideoJob({ model, prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
         ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: orDataUrl(image) }, frame_type: 'first_frame' }] } : {}) });
 }
@@ -1582,6 +1583,32 @@ async function orAudioVideo(prompt, image, audio, publicBase) {
                 { type: 'audio_url', audio_url: { url: `${publicBase}/tmp-media/${id}` } }
             ] });
     } finally { clearTimeout(expire); tempMedia.delete(id); }
+}
+
+// Music through OpenRouter (Lyria). The audio arrives as base64 pieces in a stream.
+const OR_MUSIC_MODEL = (process.env.OR_MUSIC_MODEL || 'google/lyria-3-pro-preview').trim();
+async function orMusic(prompt) {
+    const r = await orFetch('chat/completions', { model: OR_MUSIC_MODEL, modalities: ['text', 'audio'], stream: true,
+        messages: [{ role: 'user', content: prompt }] }, OMNI_TIMEOUT_MS);
+    const chunks = [];
+    let b64 = '', done = false;
+    const flush = () => { if (b64) chunks.push(Buffer.from(b64, 'base64')); b64 = ''; };
+    for (const line of (await r.text()).split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') { done = true; break; }
+        let json;
+        try { json = JSON.parse(data); } catch (_) { continue; }
+        if (json.error) throw new Error(`openrouter music: ${JSON.stringify(json.error).slice(0, 200)}`);
+        b64 += json.choices?.[0]?.delta?.audio?.data || '';
+        if (b64.endsWith('=')) flush();   // a padded piece ends a base64 block
+    }
+    flush();
+    if (!done) throw new Error('openrouter music: stream ended early');   // never deliver a cut track
+    const buffer = Buffer.concat(chunks);
+    if (!buffer.length) throw new Error('openrouter music: no audio in response');
+    const wav = buffer.subarray(0, 4).toString('latin1') === 'RIFF';
+    return { buffer, ext: wav ? 'wav' : 'mp3', mime: wav ? 'audio/wav' : 'audio/mpeg' };
 }
 
 async function orVideoJob(body, submitTimeoutMs = 60_000) {
@@ -3893,7 +3920,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         }
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         if (!omniReady()) return res.status(503).json({ error: 'Video from image/audio is not configured' });
-        if (audio) return res.status(400).json({ error: 'Gemini Omni does not accept audio' });
+        if (audio && !OR_PAID) return res.status(400).json({ error: 'Gemini Omni does not accept audio' });
     const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
@@ -5717,6 +5744,13 @@ async function runFreeMusic({ prompt, deviceId, model }) {
 // Paid music: Replicate first (as before). If it is not configured or fails to start, the Hugging Face Spaces are tried.
 // (A Replicate failure after it started arrives later through /webhook/replicate, which handles it and refunds.)
 async function generateMusicPaidChain(prompt, deviceId, jobId) {
+    // Licensed (paid) jobs use Lyria through OpenRouter. A failure here refunds the credits.
+    if (OR_PAID && await paidJob(jobId)) {
+        const audio = await orLicense.run(true, () => orMusic(prompt));
+        await musicSaveAndNotify(audio, deviceId, jobId, prompt);
+        console.log(`🎵 ${OR_MUSIC_MODEL} music ready for ${deviceId}`);
+        return;
+    }
     const replicateOk = REPLICATE_TOKEN && BASE_URL && REPLICATE_MUSIC_VERSION;
     if (replicateOk) {
         try { return await triggerReplicateAsync(prompt, deviceId, 'music', jobId); }
