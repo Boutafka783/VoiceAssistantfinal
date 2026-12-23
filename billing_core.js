@@ -51,9 +51,21 @@ function reconcilePoints(upfrontPoints, finalPoints, currentBalance) {
         balanceAfter: balance - extraTaken + refund };
 }
 
+// Whole points are taken only once enough real cost has piled up; the remainder is
+// carried to the next request, so rounding never inflates the margin.
+// Integer nano-dollars avoid floating-point drift.
+function accrueCharge(carryUsd, billedUsd, creditUsd) {
+    const nano = (v) => Math.round((finiteNonNegative(v) || 0) * 1e9);
+    const credit = nano(creditUsd);
+    if (credit <= 0) throw new TypeError('Invalid billing input');
+    const total = nano(carryUsd) + nano(billedUsd);
+    const points = Math.floor(total / credit);
+    return { points, carryUsd: (total - points * credit) / 1e9 };
+}
+
 function utcDayMonth(timestamp = Date.now()) {
     const d = new Date(timestamp);
     return { day: d.toISOString().slice(0, 10), month: d.toISOString().slice(0, 7) };
 }
 
-module.exports = { finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, utcDayMonth };
+module.exports = { finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, accrueCharge, utcDayMonth };
