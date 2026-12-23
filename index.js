@@ -1456,7 +1456,8 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
     // ~3 characters per token for code; keep room for the answer. Unknown context size: assume 128k.
     const budget = Math.min(LARGE_FILE_MAX_CHARS, Math.max(30_000, ((orContext.get(modelId) || 128_000) - maxTokens - 8000) * 3));
     const fitted = fitLargeFiles(messages, systemPrompt, budget);
-    systemPrompt = provider === 'claude' ? APP_GUIDE + '\n\n' + fitted.systemPrompt : fitted.systemPrompt;
+    const isAgent = String(fitted.systemPrompt).startsWith('You are the agent of');   // APP_GUIDE contradicts the agent's tool rules
+    systemPrompt = provider === 'claude' && !isAgent ? APP_GUIDE + '\n\n' + fitted.systemPrompt : fitted.systemPrompt;
     const msgs = fitted.messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const parts = [];
     for (const a of attachments || []) {
