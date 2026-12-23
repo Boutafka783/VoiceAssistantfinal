@@ -3771,7 +3771,7 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
         const paidPick = body.model === GEMINI_VIDEO_MODEL || body.model === 'replicate';
         const freeModel = paidPick ? undefined : body.model;
         const licensed = type === 'video' && useOmni(GEMINI_VIDEO_MODEL) && body.model !== 'replicate' && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
-        if (!licensed && type === 'video' && useFreeVideo(freeModel) && await claimVideoTrial(req.ip, deviceId)) {
+        if (!licensed && type === 'video' && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && useFreeVideo(freeModel) && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
             runFreeVideo({ prompt, deviceId, model: freeModel });
@@ -3846,7 +3846,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const cost = vp.cost;
     try {
         const licensed = omniReady() && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
-        if (!licensed && HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
+        if (!licensed && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
             runRefsFree({ image, audio, prompt, deviceId });
@@ -3854,22 +3854,11 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         }
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         if (!omniReady()) return res.status(503).json({ error: 'Video from image/audio is not configured' });
-        const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
+        if (audio) return res.status(400).json({ error: 'Gemini Omni does not accept audio' });
+    const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(async omniErr => {
-            console.warn('[video] Gemini Omni (refs) failed, trying Hugging Face:', String(omniErr.message || '').slice(0, 200));
-            for (const entry of HF_REF_VIDEOS) {
-                const inp = entry.input || [];
-                if ((inp.includes('{image}') && !image && !inp.includes('{audio}')) || (inp.includes('{audio}') && !audio && !inp.includes('{image}'))) continue;
-                try {
-                    await generateVideoFromRefsWithHf(entry, image, audio, prompt, deviceId, '');
-                    await failJob(jobId, 'omni failed, delivered by a free provider: refunded').catch(e => console.error('[video] refund failed:', e.message));
-                    return;
-                } catch (e) { console.warn(`[video] HF refs ${entry.id} failed:`, String(e.message || '').slice(0, 200)); }
-            }
-            throw omniErr;
-        }).catch(err => {
+        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
             console.error('Video-from-refs Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Image/audio video failed: ${err.message}`, 'Generation failed');
         });
@@ -4701,80 +4690,10 @@ async function omniSaveAndNotify(buffer, deviceId, jobId, prompt) {
 
 // Paid chain for video generation: Gemini Omni first, then Replicate if Omni fails (and Replicate is configured).
 // The Replicate result arrives later through /webhook/replicate, which also handles its own failures.
-async function generateVideoPaidChain(prompt, deviceId, jobId, model) {
-    // Paid videos always start with Gemini Omni. A free-provider model name sent by the app (Agnes / a Hugging Face id)
-    // must not skip it, so those names are treated as "default".
-    if (model && (model === AGNES_VIDEO_MODEL || model === 'hf' || HF_VIDEOS.some(x => x.id === model))) model = undefined;
-    if (!useOmni(model)) return triggerReplicateAsync(prompt, deviceId, 'video', jobId);
-    try {
-        await generateVideoWithOmni(prompt, deviceId, jobId);
-    } catch (omniErr) {
-        console.warn('[video] Gemini Omni failed, trying Hugging Face:', String(omniErr.message || '').slice(0, 200));
-        for (const entry of hfSelect(undefined)) {
-            try {
-                await generateVideoWithHf(prompt, deviceId, '', entry);
-                await failJob(jobId, 'omni failed, delivered by a free provider: refunded').catch(e => console.error('[video] refund failed:', e.message));
-                return;
-            } catch (hfErr) { console.warn(`[video] HF:${entry.id} failed:`, String(hfErr.message || '').slice(0, 200)); }
-        }
-        if (!REPLICATE_TOKEN || !BASE_URL || !REPLICATE_VIDEO_VERSION) throw omniErr;
-        console.warn('[video] Gemini Omni failed, trying Replicate:', String(omniErr.message || '').slice(0, 200));
-        try {
-            await triggerReplicateAsync(prompt, deviceId, 'video', jobId);
-        } catch (repErr) {
-            throw new Error(`omni: ${String(omniErr.message || '').slice(0, 120)} | replicate: ${String(repErr.message || '').slice(0, 120)}`);
-        }
-    }
+async function generateVideoPaidChain(prompt, deviceId, jobId) {
+    if (!useOmni()) throw new Error('Gemini Omni is not configured');
+    await generateVideoWithOmni(prompt, deviceId, jobId);
 }
-
-async function generateVideoWithOmni(prompt, deviceId, jobId) {
-    if (OR_PAID) {
-        const job = jobId ? (await db.collection('jobs').doc(jobId).get()).data() : null;
-        const paid = !!(job && job.cost > 0 && isValidLicenseKey(job.licenseKey));
-        return omniSaveAndNotify(await orLicense.run(paid, () => orVideo(prompt)), deviceId, jobId, prompt);
-    }
-    let json = null, key = null, lastErr = null;
-    const tries = Math.min(GEMINI_API_KEYS.length, 3);
-    for (let i = 0; i < tries; i++) {
-        key = getNextGeminiKey();
-        try { json = await omniCreate(key, prompt); lastErr = null; break; }
-        catch (e) { lastErr = e; if (!/^gemini-omni (429|500|503)/.test(e.message)) break; }
-    }
-    if (lastErr) throw lastErr;
-    const part = omniExtractVideo(json);
-    if (!part) throw new Error(`gemini-omni returned no video (status=${json && json.status})`);
-    await omniSaveAndNotify(await omniVideoBuffer(key, part), deviceId, jobId, prompt);
-    console.log(`🚀 ${GEMINI_VIDEO_MODEL} video ready for ${deviceId}`);
-}
-
-// The job was paid for with a license: required before the server spends OpenRouter credit on it.
-async function paidJob(jobId) {
-    const job = jobId ? (await db.collection('jobs').doc(jobId).get()).data() : null;
-    return !!(job && job.cost > 0 && isValidLicenseKey(job.licenseKey));
-}
-
-async function editVideoWithOmni(file, prompt, deviceId, jobId) {
-    if (OR_PAID) {
-        const paid = await paidJob(jobId);
-        return omniSaveAndNotify(await orLicense.run(paid, () => orEditVideo(file, prompt)), deviceId, jobId, prompt);
-    }
-    // The uploaded file only exists for the key that uploaded it: one key for the whole job.
-    const key = getNextGeminiKey();
-    const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
-    const uploaded = await omniUploadVideo(key, file.buffer, mime);
-    await waitGeminiFileActive(uploaded.uri, key);
-    const json = await omniCreate(key, [{ type: 'video', uri: uploaded.uri }, { type: 'text', text: prompt }]);
-    const part = omniExtractVideo(json);
-    if (!part) throw new Error(`gemini-omni returned no video (status=${json && json.status})`);
-    await omniSaveAndNotify(await omniVideoBuffer(key, part), deviceId, jobId, prompt);
-    console.log(`🚀 ${GEMINI_VIDEO_MODEL} edit ready for ${deviceId}`);
-}
-
-// Video from an IMAGE and/or an AUDIO file (+ text prompt) through Gemini Omni.
-const REF_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
-const REF_AUDIO_MIMES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/aac', 'audio/flac', 'audio/mp4', 'audio/x-m4a', 'audio/m4a'];
-const REF_IMAGE_MAX = 15 * 1024 * 1024;
-const REF_AUDIO_MAX = 30 * 1024 * 1024;
 
 async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase) {
     if (OR_PAID) {
@@ -7060,7 +6979,7 @@ app.post('/api/ai/circuit', async (req, res) => {
         const mode = typeof b.mode === 'string' ? b.mode : '';
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!CIRCUIT_MODES.has(mode)) return res.status(400).json({ error: 'bad mode' });
-        if (!prompt || prompt.length > 20000) return res.status(400).json({ error: 'bad prompt' });
+        if (!prompt || prompt.length > (isValidLicenseKey(req.body._realLicenseKey || req.body.licenseKey) ? 200000 : 20000)) return res.status(400).json({ error: 'bad prompt' });
         if (typeof b.licenseKey !== 'string' || typeof b.deviceId !== 'string') {
             return res.status(400).json({ error: 'missing license or device' });
         }
@@ -7180,7 +7099,7 @@ function extractLabJson(text) {
     try {
         const obj = JSON.parse(text.slice(a, b + 1));
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-        if (Object.keys(obj).length === 0 || JSON.stringify(obj).length > 60000) return null;
+        if (Object.keys(obj).length === 0 || JSON.stringify(obj).length > 600000) return null;
         return obj;
     } catch (_) { return null; }
 }
@@ -7194,7 +7113,7 @@ app.post('/api/ai/lab', async (req, res) => {
         const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
         if (!LAB_NAMES.has(lab)) return res.status(400).json({ error: 'bad lab' });
         if (!LAB_MODES.has(mode)) return res.status(400).json({ error: 'bad mode' });
-        if (!prompt || prompt.length > 20000) return res.status(400).json({ error: 'bad prompt' });
+        if (!prompt || prompt.length > (isValidLicenseKey(req.body._realLicenseKey || req.body.licenseKey) ? 200000 : 20000)) return res.status(400).json({ error: 'bad prompt' });
         if (typeof b.licenseKey !== 'string' || typeof b.deviceId !== 'string') {
             return res.status(400).json({ error: 'missing license or device' });
         }
