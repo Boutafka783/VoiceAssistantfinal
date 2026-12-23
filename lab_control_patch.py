@@ -48,12 +48,28 @@ run = swap(run, '            "read_lab" -> LabStateRegistry.read(args.optString(
     '            "read_lab" -> LabStateRegistry.read(args.optString("lab"), labs)\n'
     '            "lab_task" -> {\n'
     '                val lab = args.optString("lab")\n'
-    '                val opened = openLab(ctx, lab)\n'
-    '                if (JSONObject(opened).optBoolean("ok")) LabStateRegistry.runAgent(lab, args.optString("goal"), labs) else opened\n'
+    '                if (lab == "code") openCode(ctx, args.optString("goal"), args.optString("board")) else {\n'
+    '                    val opened = openLab(ctx, lab)\n'
+    '                    if (JSONObject(opened).optBoolean("ok")) LabStateRegistry.runAgent(lab, args.optString("goal"), labs) else opened\n'
+    '                }\n'
     '            }\n')
 run = swap(run, '            "generate_image" -> tr(lang, ',
-    '            "lab_task" -> tr(lang, "تشغيل وكيل الورشة على هذا الهدف؟ يستهلك نقاطاً.\\n", "Run the lab agent on this goal? It uses points.\\n") + t.args.optString("goal")\n'
+    '            "lab_task" -> tr(lang, "تشغيل الورشة على هذا الهدف؟ قد يستهلك نقاطاً، وفي ورشة الكود يستبدل الكود الحالي.\\n", "Run the lab on this goal? It may use points; Code Studio replaces the current code.\\n") + t.args.optString("goal")\n'
     '            "generate_image" -> tr(lang, ')
+run = swap(run, "    private fun openApp(ctx: Context, name: String): String {",
+    '''    /** Code Studio is a native screen: it receives the project description and writes + compiles it. */
+    private fun openCode(ctx: Context, goal: String, board: String): String {
+        for (pkg in packages) {
+            val c = try { Class.forName("$pkg.CodeStudioActivity") } catch (e: ClassNotFoundException) { null } ?: continue
+            val i = Intent(ctx, c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("zv_goal", goal)
+            if (board.isNotBlank()) i.putExtra("board", board)
+            ctx.startActivity(i)
+            return json(true, "Code Studio is writing and compiling the code on screen; not finished yet, nothing flashed")
+        }
+        return json(false, "Code Studio is not available in this build")
+    }
+
+    private fun openApp(ctx: Context, name: String): String {''')
 open(REG, "w", encoding="utf-8", newline="\n").write(reg)
 open(RUN, "w", encoding="utf-8", newline="\n").write(run)
 print(">> LAB CONTROL V1 applied")

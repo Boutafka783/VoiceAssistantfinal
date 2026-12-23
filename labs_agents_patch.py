@@ -83,7 +83,9 @@ if (!window.ZVAgentCore) (function () {
         try {
           for (var round = 1; round <= MAX && !stop && !done; round++) {
             say(lines.concat([L("⏳ الجولة ", "⏳ Round ") + round + "/" + MAX]));
-            var prompt = cfg.prompt(g, round, MAX, readings, hist);
+            var prompt = cfg.prompt(g, round, MAX, readings, hist) + "\n" +
+              L("إذا كانت القطع المتاحة لا تكفي للهدف، اذكر في report: أقترح إضافة (اسم القطعة) مع السبب.",
+                "If the available parts are not enough for the goal, say in report: suggest adding (part name) and why.");
             if (cfg.maxPrompt && prompt.length > cfg.maxPrompt) throw new Error(L("الطلب كبير جداً على الخادم (المشهد ضخم). قلّل العناصر.", "Request too large for the server (scene too big). Reduce the parts."));
             var obj = extractJson(await send(cfg, prompt, 4));
             if (stop) break;

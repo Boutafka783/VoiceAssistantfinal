@@ -572,16 +572,17 @@ class CodeStudioActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val code = intent.getStringExtra("code")
         val board = intent.getStringExtra("board")
+        val goal = if (savedInstanceState == null) intent.getStringExtra("zv_goal") else null
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) { CodeStudioScreen(code, board) }
+                Surface(modifier = Modifier.fillMaxSize()) { CodeStudioScreen(code, board, goal) }
             }
         }
     }
 }
 
 @Composable
-fun CodeStudioScreen(initialCode: String?, initialBoard: String?) {
+fun CodeStudioScreen(initialCode: String?, initialBoard: String?, initialGoal: String? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val manager = remember { McuFlashManager(context) }
@@ -859,6 +860,14 @@ fun CodeStudioScreen(initialCode: String?, initialBoard: String?) {
             } finally {
                 busy = false
             }
+        }
+    }
+
+    // ZV-LAB CONTROL: the app agent sent a project description (generate and compile only, never flash).
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!initialGoal.isNullOrBlank()) {
+            aiPrompt = initialGoal
+            generateAndCompile()
         }
     }
 

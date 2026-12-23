@@ -6869,6 +6869,7 @@ function circuitSystemPrompt(mode, lang) {
             'relay a,b=coil, c=common, out=normally open; diode and led a=anode. Include one power source and protect every LED with a resistor. ' +
             'Send ONLY changes, never the whole circuit; omit empty lists. Build large designs stage by stage, a few parts per round. ' +
             'If a part you need is not in the catalog, put English keywords in "find". ' +
+            'If it is still not there after searching, say in "report" which part you suggest adding to the workshop and why; never silently replace it. ' +
             'Some catalog parts may not be electrically simulated: never claim they work unless the measurements show it. ' +
             'Set done=true, with no changes, only when the measurements prove the goal is met.';
     }
@@ -8596,8 +8597,8 @@ const AGENT_TOOLS = {
     },
     lab_task: {
         free: true, confirm: true,
-        en: 'Opens a design lab and starts its own agent, which builds and tests the design to reach the goal. Labs: circuit, mech, arch, flight, robot. Use it when the user asks to design, build or change something in one of them. The goal must be complete and self-contained. It only starts the work: never claim it is finished.',
-        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'arch', 'flight', 'robot'] }, goal: { type: 'text', required: true, max: 600 } }
+        en: 'Opens a design lab and starts its own agent, which builds and tests the design to reach the goal. Labs: circuit, mech, arch, flight, robot, code. code writes and compiles (never flashes) firmware for ESP32 or Arduino boards; use it for any microcontroller programming request. Use it when the user asks to design, build or change something in one of them. The goal must be complete and self-contained. It only starts the work: never claim it is finished.',
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'arch', 'flight', 'robot', 'code'] }, goal: { type: 'text', required: true, max: 600 }, board: { type: 'text', required: false, max: 20 } }
     },
     /* ZV-LABSTATE V1 */
     read_lab: {
