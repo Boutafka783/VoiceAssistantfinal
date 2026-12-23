@@ -9035,6 +9035,12 @@ if (firebaseReady) {
         .catch(e => console.error('❌ Firestore NOT usable — wrong/expired service-account key or project:', e.message));
 }
 
+// CODE_AGENT_V1: sandboxed coding agent for licensed users (separate from the owner's repo agent).
+require('./code_agent').attach(app, {
+    db: () => (firebaseReady ? db : null), isValidLicenseKey, isValidDeviceId, deductCredits, usageCredits,
+    modelId: orModelId, orKey, hasPaidKey: () => !!OR_PAID, withPaidKey: fn => orLicense.run(true, fn)
+});
+
 const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Server on port ${PORT} (v8)`);
     { const mb = (n) => Math.round(n / 1048576) + 'MB'; const m = process.memoryUsage(); console.log(`📈 Memory at start: rss=${mb(m.rss)} heap=${mb(m.heapUsed)}`); setTimeout(() => { const x = process.memoryUsage(); console.log(`📈 Memory +10s: rss=${mb(x.rss)} heap=${mb(x.heapUsed)}`); }, 10000).unref(); }
