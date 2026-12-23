@@ -316,7 +316,7 @@ PM = "com.zevorix.assistant.data.PremiumMode.active"
 sub(ROOT / "data/AiSettings.kt", r"fun imageModel\(\): String = ", "fun imageModel(): String = if (" + PM + r') "gemini" else ', "image engine")
 ai = ROOT / "data/AiChatService.kt"
 sub(ai, r'\.apply \{ if \((imageModel|AiSettings\.imageModel\(\)) == "recraft"\) put\("model", "recraft-v4\.1-flash-v2"\) \}',
-    r'\g<0>\n            .apply { if (' + PM + r') put("model", IMAGE_MODEL) }', "image model")
+    r'\g<0>\n            .apply { if (' + PM + r') put("model", "gemini-3.1-flash-image") }', "image model")
 sub(ai, r"val isFreeMode = !PaymentConfigManager\.isPaymentEnabled\.value", r"\g<0> && !" + PM, "image license key")
 
 (ROOT / "CodeAgentActivity.kt").write_text(r'''package com.zevorix.assistant
