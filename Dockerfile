@@ -10,13 +10,12 @@ RUN apt-get update \
 USER node
 WORKDIR /app
 
-COPY --chown=node:node package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --omit=dev --no-audit --no-fund; \
-    else npm install --omit=dev --no-audit --no-fund; fi
+COPY --chown=node:node package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
 
-COPY --chown=node:node index.js repo_agent.js code_agent.js ./
+COPY --chown=node:node index.js repo_agent.js code_agent.js billing_core.js ./
 # يفشل البناء مبكراً إن كُسرت الصياغة في أحد الملفين
-RUN node --check index.js && node --check repo_agent.js
+RUN node --check index.js && node --check repo_agent.js && node --check code_agent.js && node --check billing_core.js
 
 ENV NODE_ENV=production \
     PORT=10000 \

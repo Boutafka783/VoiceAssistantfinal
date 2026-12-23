@@ -16,6 +16,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const admin = require('firebase-admin');
+const { normalizeUsage, calculateBilling, utcDayMonth } = require('./billing_core');
 
 // Google Play Developer API (Service Account) — verifies and consumes credit-pack purchases.
 let androidPublisher = null;
@@ -668,10 +669,110 @@ app.get('/api/admin/openrouter-credits', async (req, res) => {
         const d = (await r.json()).data || {};
         const total = Number(d.total_credits), used = Number(d.total_usage);
         if (!Number.isFinite(total) || !Number.isFinite(used)) return res.json({ ok: false, error: 'bad_response' });
-        res.json({ ok: true, total, used, remaining: total - used });
+        let billing = { available: false };
+        if (firebaseReady) {
+            try {
+                const [globalSnap, usersSnap, modelsSnap, ledgerSnap, dailySnap, monthlySnap] = await Promise.all([
+                    db.collection('billing_stats').doc('global').get(),
+                    db.collection('billing_stats_users').orderBy('billedCostUsd', 'desc').limit(100).get(),
+                    db.collection('billing_stats_models').orderBy('billedCostUsd', 'desc').limit(100).get(),
+                    db.collection('billing_ledger').orderBy('createdAt', 'desc').limit(100).get(),
+                    db.collection('billing_stats_daily').orderBy('date', 'desc').limit(90).get(),
+                    db.collection('billing_stats_monthly').orderBy('month', 'desc').limit(24).get()
+                ]);
+                const clean = x => x ? { ...x } : {};
+                billing = {
+                    available: true, totals: clean(globalSnap.exists ? globalSnap.data() : {}),
+                    users: usersSnap.docs.map(x => ({ id: x.id, ...x.data() })),
+                    models: modelsSnap.docs.map(x => ({ id: x.id, ...x.data() })),
+                    recent: ledgerSnap.docs.map(x => ({ id: x.id, ...x.data() })),
+                    daily: dailySnap.docs.map(x => x.data()), monthly: monthlySnap.docs.map(x => x.data())
+                };
+            } catch (e) {
+                console.warn('[admin] billing stats unavailable:', String(e.message || '').slice(0, 160));
+                billing = { available: false, error: 'billing_stats_unavailable' };
+            }
+        }
+        res.json({ ok: true, total, used, remaining: total - used, billing });
     } catch (e) {
         console.warn('[admin] openrouter-credits failed:', e.message);
         res.status(500).json({ ok: false });
+    }
+});
+
+// ----------------------------------------------------------------------------
+// ADMIN BILLING RECONCILIATION — retry pending OpenRouter generation usage.
+// POST /api/admin/billing/reconcile-pending  Authorization: Bearer <ADMIN_TOKEN>
+// This is deliberately admin-only; it never exposes API keys or raw license keys.
+// ----------------------------------------------------------------------------
+app.post('/api/admin/billing/reconcile-pending', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set' });
+        const now = Date.now();
+        const f = adminFails.get(req.ip);
+        if (f && now - f.t < 60000 && f.n >= 10) return res.status(429).json({ ok: false, error: 'too many attempts' });
+        const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+        const want = Buffer.from(ADMIN_TOKEN);
+        if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+            if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
+            if (adminFails.size > 2000) adminFails.clear();
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        if (!firebaseReady) return res.status(503).json({ ok: false, error: 'Firestore not ready' });
+        if (!OR_PAID) return res.status(503).json({ ok: false, error: 'OpenRouter billing key not configured' });
+        const limit = Math.max(1, Math.min(50, Number(req.body?.limit) || 25));
+        const [usageSnap, videoSnap] = await Promise.all([
+            db.collection('jobs').where('billingStatus', '==', 'pending_usage').limit(limit).get(),
+            db.collection('jobs').where('billingStatus', '==', 'pending_video').limit(limit).get()
+        ]);
+        let settled = 0, stillPending = 0, failed = 0, examined = 0;
+        for (const doc of usageSnap.docs) {
+            examined++;
+            try {
+                const job = doc.data();
+                const usage = await getOpenRouterGenerationUsage(job.billingGenerationId, OR_PAID);
+                if (!usage) { stillPending++; continue; }
+                const result = await settleOpenRouterJob({ jobId: doc.id, licenseKey: job.licenseKey,
+                    provider: job.provider || 'openrouter', model: usage.model || job.model, usage });
+                if (result.settled) settled++; else stillPending++;
+            } catch (e) {
+                failed++;
+                console.warn('[billing] pending usage reconciliation failed:', doc.id, String(e.message || '').slice(0, 120));
+            }
+        }
+        for (const doc of videoSnap.docs) {
+            examined++;
+            try {
+                const pending = doc.data();
+                if (!pending.openRouterVideoJobId) { stillPending++; continue; }
+                const video = await (await orFetch(`videos/${encodeURIComponent(pending.openRouterVideoJobId)}`, null, 20_000)).json();
+                if (video.status === 'completed') {
+                    if (normalizeUsage(video.usage)?.hasCost) {
+                        const result = await settleOpenRouterJob({ jobId: doc.id, licenseKey: pending.licenseKey,
+                            provider: 'openrouter', model: video.model || pending.model, usage: video.usage });
+                        if (result.settled) settled++; else stillPending++;
+                    } else {
+                        await markOpenRouterBillingPending(doc.id, { generationId: video.generation_id || video.id,
+                            provider: 'openrouter', model: video.model || pending.model });
+                        stillPending++;
+                    }
+                } else if (['failed', 'cancelled', 'expired'].includes(video.status)) {
+                    await markOpenRouterBillingPending(doc.id, { generationId: video.generation_id || null,
+                        provider: 'openrouter', model: video.model || pending.model });
+                    await db.collection('jobs').doc(doc.id).set({ openRouterVideoStatus: String(video.status),
+                        billingManualReview: true }, { merge: true });
+                    stillPending++;
+                } else stillPending++;
+            } catch (e) {
+                failed++;
+                console.warn('[billing] pending video reconciliation failed:', doc.id, String(e.message || '').slice(0, 120));
+            }
+        }
+        return res.json({ ok: true, examined, settled, stillPending, failed });
+    } catch (e) {
+        console.warn('[admin] billing reconciliation failed:', String(e.message || '').slice(0, 160));
+        return res.status(500).json({ ok: false, error: 'reconciliation_failed' });
     }
 });
 
@@ -827,6 +928,8 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
             licenseKey, deviceId, type, cost,
             prompt: String(prompt || '').slice(0, 200),
             status: 'pending', refunded: false,
+            billingStatus: 'reserved', billingReservedPoints: cost,
+            requestId: jobRef.id,
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
         return cur - cost;
@@ -836,20 +939,23 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
 
 // ----------------------------------------------------------------------------
 // PRICING — credits follow the real API cost (Claude, ChatGPT, Gemini, DeepSeek), plus a profit margin.
-//   1) UPFRONT: a message costs at least 1 credit (CLAUDE_BASE_CREDITS / MODEL_BASE_CREDITS raise it for expensive models).
-//   2) AFTER THE REPLY (streaming): the real token usage reported by the provider is priced:
+//   1) UPFRONT: a message reserves credits (CLAUDE_BASE_CREDITS / MODEL_BASE_CREDITS raise it for configured expensive models).
+//   2) AFTER THE REPLY (streaming and non-streaming): the real OpenRouter usage cost is reconciled:
 //        credits = ceil( usd_cost x (1 + margin%) / CREDIT_USD )
 //      and any amount above what was already charged is deducted (never more than the balance).
 // Tune everything from Render (no code change):
-//   CREDIT_USD             what ONE credit earns you, net of payment fees (default 0.07: the cheapest NOWPAYMENTS pack, $130/1800 = 0.0722, minus ~3%)
-//   CLAUDE_MARGIN_PERCENT  profit margin on the API cost (default 20)
+//   CREDIT_USD             what ONE credit earns you, net of payment fees (default 0.10: $10 NOWPayments pack for 100 credits (before payment fees))
+//   BILLING_MARGIN_PERCENT profit margin on the API cost (default 30; CLAUDE_MARGIN_PERCENT remains a legacy fallback)
 //   CLAUDE_PRICES          JSON, USD per million tokens, e.g. {"sonnet":{"in":2,"out":10},"opus":{"in":4,"out":20}}
 //   CLAUDE_BASE_CREDITS    JSON, e.g. {"haiku":1,"sonnet":1,"opus":1,"fable":2}
 //   MODEL_PRICES / MODEL_BASE_CREDITS   same idea for the other providers, keyed by exact model id (defaults: see OTHER_PRICES)
 // Haiku/Fable prices below are conservative guesses: confirm them on the Anthropic pricing page.
 // ----------------------------------------------------------------------------
-const CREDIT_USD = Math.max(0.0001, Number(process.env.CREDIT_USD) || 0.07);
-const CLAUDE_MARGIN_PERCENT = process.env.CLAUDE_MARGIN_PERCENT === undefined ? 20 : Math.max(0, Number(process.env.CLAUDE_MARGIN_PERCENT) || 0);
+const CREDIT_USD = Math.max(0.0001, Number(process.env.CREDIT_USD) || 0.10);
+const BILLING_MARGIN_PERCENT = process.env.BILLING_MARGIN_PERCENT !== undefined
+    ? Math.max(0, Number(process.env.BILLING_MARGIN_PERCENT) || 0)
+    : (process.env.CLAUDE_MARGIN_PERCENT !== undefined ? Math.max(0, Number(process.env.CLAUDE_MARGIN_PERCENT) || 0) : 30);
+const CLAUDE_MARGIN_PERCENT = BILLING_MARGIN_PERCENT; // backward-compatible internal alias
 let CLAUDE_PRICES = { haiku: { in: 0.5, out: 2.5 }, sonnet: { in: 2, out: 10 }, opus: { in: 4, out: 20 }, fable: { in: 10, out: 50 } };
 let CLAUDE_BASE_CREDITS = { haiku: 1, sonnet: 1, opus: 1, fable: 2 };
 try { const o = JSON.parse(process.env.CLAUDE_PRICES || 'null'); if (o && typeof o === 'object') CLAUDE_PRICES = { ...CLAUDE_PRICES, ...o }; } catch (_) {}
@@ -913,25 +1019,158 @@ function chatCreditCost(cost, provider, model) {
     const base = fam ? CLAUDE_BASE_CREDITS[fam] : MODEL_BASE_CREDITS[String(target).toLowerCase()];
     return Math.max(cost, base || cost);
 }
-// Credits the real token usage is worth (0 when the model has no known price or the provider reported no usage).
+// OpenRouter actual cost wins when supplied. Missing cost is unknown, never free;
+// non-OpenRouter providers retain the existing model-price fallback.
 function usageCredits(model, usage) {
+    if (!usage || typeof usage !== 'object') return 0;
+    const reportedCost = usage.actualCostUsd ?? usage.cost;
+    if (reportedCost !== undefined && reportedCost !== null && Number.isFinite(Number(reportedCost)) && Number(reportedCost) >= 0) {
+        return calculateBilling(Number(reportedCost), CREDIT_USD, BILLING_MARGIN_PERCENT).points;
+    }
     const p = modelPrice(model);
-    if (!p || !usage || !((usage.input || 0) + (usage.output || 0))) return 0;
-    const usd = ((usage.input || 0) * p.in + (usage.output || 0) * p.out) / 1e6;
-    return Math.ceil(usd * (1 + CLAUDE_MARGIN_PERCENT / 100) / CREDIT_USD - 1e-9);
+    const input = Number(usage.input ?? usage.prompt_tokens ?? usage.input_tokens ?? 0);
+    const output = Number(usage.output ?? usage.completion_tokens ?? usage.output_tokens ?? 0);
+    if (!p || !Number.isFinite(input) || !Number.isFinite(output) || input + output <= 0) return 0;
+    const usd = (input * p.in + output * p.out) / 1e6;
+    return calculateBilling(usd, CREDIT_USD, BILLING_MARGIN_PERCENT).points;
+}
+
+function billingUserHash(licenseKey) {
+    return crypto.createHash('sha256').update(String(licenseKey || '')).digest('hex').slice(0, 40);
+}
+
+async function markOpenRouterBillingPending(jobId, info = {}) {
+    if (!firebaseReady || !jobId) return false;
+    const jobRef = db.collection('jobs').doc(jobId);
+    const ledgerRef = db.collection('billing_ledger').doc(jobId);
+    await db.runTransaction(async (tx) => {
+        const snap = await tx.get(jobRef);
+        if (!snap.exists) return;
+        const job = snap.data();
+        if (job.billingSettled) return;
+        tx.set(jobRef, { billingStatus: 'pending_usage', billingPendingAt: admin.firestore.FieldValue.serverTimestamp(),
+            billingGenerationId: info.generationId || job.billingGenerationId || null }, { merge: true });
+        tx.set(ledgerRef, {
+            requestId: jobId, userId: billingUserHash(job.licenseKey), deviceId: job.deviceId || null, licenseHash: billingUserHash(job.licenseKey),
+            model: info.model || job.model || null, provider: info.provider || job.provider || 'openrouter',
+            inputTokens: Number(info.inputTokens || 0), outputTokens: Number(info.outputTokens || 0),
+            actualCostUsd: null, profitUsd: null, billedCostUsd: null, deductedPoints: 0,
+            reservedPoints: Math.max(0, Math.floor(Number(job.cost) || 0)),
+            status: 'pending_usage', generationId: info.generationId || null,
+            createdAt: job.createdAt || admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+    });
+    return true;
+}
+
+// One atomic, idempotent settlement per job. The upfront reservation is reconciled
+// against the final points; any extra debit is capped by the real balance.
+async function settleOpenRouterJob({ jobId, licenseKey, provider, model, usage }) {
+    if (!firebaseReady || !jobId || !licenseKey || isFreeKey(licenseKey)) return { settled: false, reason: 'not_billable' };
+    const normalized = normalizeUsage(usage);
+    if (!normalized || !normalized.hasCost) return { settled: false, reason: 'usage_cost_missing' };
+    const bill = calculateBilling(normalized.actualCostUsd, CREDIT_USD, BILLING_MARGIN_PERCENT);
+    const jobRef = db.collection('jobs').doc(jobId);
+    const ledgerRef = db.collection('billing_ledger').doc(jobId);
+    const licenseRef = db.collection('licenses').doc(licenseKey);
+    const userHash = billingUserHash(licenseKey);
+    const modelHash = crypto.createHash('sha256').update(String(model || 'unknown')).digest('hex').slice(0, 40);
+    return db.runTransaction(async (tx) => {
+        const jobSnap = await tx.get(jobRef);
+        if (!jobSnap.exists) return { settled: false, reason: 'job_missing' };
+        const job = jobSnap.data();
+        if (job.licenseKey && job.licenseKey !== licenseKey) return { settled: false, reason: 'license_mismatch' };
+        const createdAt = job.createdAt || null;
+        const createdMs = createdAt && typeof createdAt.toDate === 'function' ? createdAt.toDate().getTime()
+            : (createdAt instanceof Date ? createdAt.getTime() : Date.now());
+        const { day: dayKey, month: monthKey } = utcDayMonth(createdMs);
+        if (job.billingSettled === true) return { settled: true, duplicate: true, deductedPoints: job.billingDeductedPoints || 0 };
+        const licenseSnap = await tx.get(licenseRef);
+        if (!licenseSnap.exists) return { settled: false, reason: 'license_missing' };
+        const upfront = Math.max(0, Math.floor(Number(job.cost) || 0));
+        const balance = Math.max(0, Math.floor(Number(licenseSnap.data().credits) || 0));
+        const reconciliation = require('./billing_core').reconcilePoints(upfront, bill.points, balance);
+        const { extraTaken, refund, unpaidPoints, deductedPoints } = reconciliation;
+        const netChange = extraTaken - refund;
+        if (netChange) tx.update(licenseRef, { credits: admin.firestore.FieldValue.increment(-netChange) });
+        const status = unpaidPoints > 0 ? 'underfunded' : 'settled';
+        const record = {
+            userId: userHash, deviceId: job.deviceId || null, licenseHash: userHash, requestId: jobId,
+            model: String(model || job.model || 'unknown').slice(0, 180),
+            provider: String(provider || job.provider || 'openrouter').slice(0, 80),
+            inputTokens: normalized.inputTokens, outputTokens: normalized.outputTokens,
+            actualCostUsd: bill.actualCostUsd, profitUsd: bill.profitUsd, billedCostUsd: bill.billedCostUsd,
+            deductedPoints, expectedPoints: bill.points, upfrontPoints: upfront,
+            unpaidPoints, status, createdAt: job.createdAt || admin.firestore.FieldValue.serverTimestamp(),
+            settledAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        tx.set(ledgerRef, record, { merge: true });
+        tx.set(jobRef, { status: 'completed', billingSettled: true, billingStatus: status,
+            actualCostUsd: bill.actualCostUsd, profitUsd: bill.profitUsd, billedCostUsd: bill.billedCostUsd,
+            billingExpectedPoints: bill.points, billingDeductedPoints: deductedPoints,
+            billingUnpaidPoints: unpaidPoints, usage: { input: normalized.inputTokens, output: normalized.outputTokens },
+            provider: record.provider, model: record.model, billingSettledAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        const inc = (n) => admin.firestore.FieldValue.increment(n);
+        tx.set(db.collection('billing_stats').doc('global'), {
+            requestCount: inc(1), inputTokens: inc(normalized.inputTokens), outputTokens: inc(normalized.outputTokens),
+            actualCostUsd: inc(bill.actualCostUsd), profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd),
+            deductedPoints: inc(deductedPoints), unpaidPoints: inc(unpaidPoints), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        tx.set(db.collection('billing_stats_users').doc(userHash), {
+            userId: userHash, deviceId: job.deviceId || null, licenseHash: userHash, requestCount: inc(1),
+            inputTokens: inc(normalized.inputTokens), outputTokens: inc(normalized.outputTokens),
+            actualCostUsd: inc(bill.actualCostUsd), profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd),
+            deductedPoints: inc(deductedPoints), unpaidPoints: inc(unpaidPoints), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        tx.set(db.collection('billing_stats_models').doc(modelHash), {
+            model: record.model, provider: record.provider, requestCount: inc(1),
+            inputTokens: inc(normalized.inputTokens), outputTokens: inc(normalized.outputTokens),
+            actualCostUsd: inc(bill.actualCostUsd), profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd),
+            deductedPoints: inc(deductedPoints), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        tx.set(db.collection('billing_stats_daily').doc(dayKey), {
+            date: dayKey, requestCount: inc(1), actualCostUsd: inc(bill.actualCostUsd),
+            profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd), deductedPoints: inc(deductedPoints)
+        }, { merge: true });
+        tx.set(db.collection('billing_stats_monthly').doc(monthKey), {
+            month: monthKey, requestCount: inc(1), actualCostUsd: inc(bill.actualCostUsd),
+            profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd), deductedPoints: inc(deductedPoints)
+        }, { merge: true });
+        return { settled: true, status, actualCostUsd: bill.actualCostUsd, billedCostUsd: bill.billedCostUsd,
+            expectedPoints: bill.points, deductedPoints, unpaidPoints, extraTaken, refund };
+    });
 }
 // Deducts the part of the real cost that the upfront charge did not cover. Never drives the balance below zero.
 async function chargeExtraCredits(licenseKey, jobId, extra, info) {
     if (!firebaseReady || !licenseKey || isFreeKey(licenseKey) || !(extra > 0)) return 0;
     const ref = db.collection('licenses').doc(licenseKey);
+    const jobRef = jobId ? db.collection('jobs').doc(jobId) : null;
     return await db.runTransaction(async (tx) => {
+        const jobSnap = jobRef ? await tx.get(jobRef) : null;
+        if (jobRef && (!jobSnap.exists || jobSnap.data().extraCreditsSettled === true)) return 0;
         const doc = await tx.get(ref);
         if (!doc.exists) return 0;
         const take = Math.min(extra, Math.max(0, doc.data().credits || 0));
         if (take > 0) tx.update(ref, { credits: admin.firestore.FieldValue.increment(-take) });
-        if (jobId) tx.set(db.collection('jobs').doc(jobId), { usage: info.usage, extraCredits: take, totalCredits: info.paid + take }, { merge: true });
+        if (jobRef) tx.set(jobRef, { usage: info.usage, extraCredits: take, totalCredits: info.paid + take,
+            extraCreditsSettled: true, extraCreditsSettledAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         return take;
     });
+}
+
+async function settleOpenRouterUsageForJob({ jobId, licenseKey, provider, model, usage, generationId, apiKey }) {
+    let finalUsage = usage || {};
+    if (!normalizeUsage(finalUsage)?.hasCost) {
+        finalUsage = await getOpenRouterGenerationUsage(generationId, apiKey || OR_PAID) || finalUsage;
+    }
+    if (!normalizeUsage(finalUsage)?.hasCost) {
+        await markOpenRouterBillingPending(jobId, { generationId, provider, model,
+            inputTokens: normalizeUsage(finalUsage)?.inputTokens || 0,
+            outputTokens: normalizeUsage(finalUsage)?.outputTokens || 0 });
+        return { settled: false, reason: 'usage_cost_missing' };
+    }
+    return settleOpenRouterJob({ jobId, licenseKey, provider, model, usage: finalUsage });
 }
 
 async function failJob(jobId, reason) {
@@ -942,7 +1181,13 @@ async function failJob(jobId, reason) {
         const jd = await tx.get(jobRef);
         if (!jd.exists) return { refunded: false };
         const job = jd.data();
+        if (job.billingSettled === true) return { refunded: false, settled: true };
         if (job.status === 'failed') return { refunded: !!job.refunded };
+        if (job.billingStatus === 'pending_video' || job.billingStatus === 'pending_usage') {
+            tx.update(jobRef, { status: 'billing_pending', billingPendingAt: admin.firestore.FieldValue.serverTimestamp(),
+                failReason: String(reason).slice(0, 500) });
+            return { refunded: false, pending: true };
+        }
         let licRef = null;
         if (job.licenseKey && job.cost > 0) licRef = db.collection('licenses').doc(job.licenseKey);
         if (licRef) tx.update(licRef, { credits: admin.firestore.FieldValue.increment(job.cost) });
@@ -1481,13 +1726,35 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
     if (!res.ok) throw new Error(`${provider} ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return res;
 }
+async function getOpenRouterGenerationUsage(generationId, apiKey = OR_PAID) {
+    if (!generationId || !apiKey) return null;
+    try {
+        const r = await fetchWithTimeout('https://openrouter.ai/api/v1/generation?id=' + encodeURIComponent(generationId),
+            { headers: { Authorization: `Bearer ${apiKey}` } }, 15_000);
+        if (!r.ok) return null;
+        const payload = await r.json();
+        const d = payload.data || payload;
+        const cost = d.total_cost ?? d.usage?.cost ?? d.cost;
+        if (cost === undefined || cost === null || !Number.isFinite(Number(cost)) || Number(cost) < 0) return null;
+        return { prompt_tokens: d.native_tokens_prompt ?? d.usage?.prompt_tokens ?? d.prompt_tokens,
+            completion_tokens: d.native_tokens_completion ?? d.usage?.completion_tokens ?? d.completion_tokens,
+            cost: Number(cost), model: d.model || null, provider_name: d.provider_name || null };
+    } catch (e) {
+        console.warn('[billing] generation lookup failed:', String(e.message || '').slice(0, 140));
+        return null;
+    }
+}
+
 async function callPaidOR(provider, model, messages, systemPrompt, attachments, signal) {
     const json = await (await orRequest(provider, model, messages, systemPrompt, attachments, signal, false)).json();
     const text = json.choices?.[0]?.message?.content?.trim();
     if (!text) throw new Error(provider + ': empty');
-    return { text, provider, model, actualModel: json.model };   // the model OpenRouter really ran
+    const usage = json.usage || null;
+    return { text, provider, model, actualModel: json.model, usage, billingProvider: 'openrouter',
+        generationId: json.id || null, actualCostUsd: normalizeUsage(usage)?.actualCostUsd ?? null };
 }
 async function* streamPaidOR(provider, model, messages, systemPrompt, attachments, signal, meter) {
+    if (meter) { meter.openRouter = true; meter.billingApiKey = OR_PAID; }
     const res = await orRequest(provider, model, messages, systemPrompt, attachments, signal, true);
     const reader = res.body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -1503,7 +1770,13 @@ async function* streamPaidOR(provider, model, messages, systemPrompt, attachment
             try { json = JSON.parse(line.slice(6)); } catch (_) { continue; }
             if (json.error) throw new Error(`${provider}: ${json.error.message}`);
             if (meter && json.model) meter.actual = json.model;
-            if (meter && json.usage) { meter.input = json.usage.prompt_tokens || meter.input; meter.output = json.usage.completion_tokens || meter.output; }
+            if (meter && json.id) meter.generationId = json.id;
+            if (meter && json.usage) {
+                const u = normalizeUsage(json.usage);
+                if (u) { meter.input = u.inputTokens || meter.input; meter.output = u.outputTokens || meter.output;
+                    if (u.hasCost) meter.actualCostUsd = u.actualCostUsd; }
+                meter.openRouter = true;
+            }
             const text = json.choices?.[0]?.delta?.content;
             if (text) yield text;
         }
@@ -1512,8 +1785,9 @@ async function* streamPaidOR(provider, model, messages, systemPrompt, attachment
 
 // ---- OpenRouter media: image editing, text-to-video ----
 const orHeaders = () => ({ 'Authorization': `Bearer ${orKey()}`, 'Content-Type': 'application/json' });
-async function orFetch(path, body, timeoutMs) {
-    const opts = body ? { method: 'POST', headers: orHeaders(), body: JSON.stringify(body) } : { headers: orHeaders() };
+async function orFetch(path, body, timeoutMs, extraHeaders = {}) {
+    const headers = { ...orHeaders(), ...extraHeaders };
+    const opts = body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers };
     const r = await fetchWithTimeout('https://openrouter.ai/api/v1/' + path, opts, timeoutMs);
     if (!r.ok) throw new Error(`openrouter ${path.split('/')[0]} ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return r;
@@ -1524,7 +1798,7 @@ async function orGenerateImage(model, prompt, timeoutMs) {
         messages: [{ role: 'user', content: prompt }]
     }, timeoutMs)).json();
     const m = /^data:([^;]+);base64,(.+)$/s.exec(json.choices?.[0]?.message?.images?.[0]?.image_url?.url || '');
-    if (m) return { image: m[2], mime: m[1] };
+    if (m) return { image: m[2], mime: m[1], usage: json.usage || null, generationId: json.id || null, billingProvider: 'openrouter', billingApiKey: OR_PAID };
     throw new Error(`${model}: no image in response`);
 }
 async function orEditImage(model, prompt, mime, image, timeoutMs) {
@@ -1534,7 +1808,7 @@ async function orEditImage(model, prompt, mime, image, timeoutMs) {
     }, timeoutMs)).json();
     const msg = json.choices?.[0]?.message;
     const m = /^data:([^;]+);base64,(.+)$/s.exec(msg?.images?.[0]?.image_url?.url || '');
-    if (m) return { image: m[2], mime: m[1], model };
+    if (m) return { image: m[2], mime: m[1], model, usage: json.usage || null, generationId: json.id || null, billingProvider: 'openrouter', billingApiKey: OR_PAID };
     const err = new Error(`${model}: no image in response`);
     err.refusal = String(msg?.content || '').slice(0, 200);
     throw err;
@@ -1591,7 +1865,7 @@ async function orMusic(prompt) {
     const r = await orFetch('chat/completions', { model: OR_MUSIC_MODEL, modalities: ['text', 'audio'], stream: true,
         messages: [{ role: 'user', content: prompt }] }, OMNI_TIMEOUT_MS);
     const chunks = [];
-    let b64 = '', done = false;
+    let b64 = '', done = false, usage = null, generationId = null;
     const flush = () => { if (b64) chunks.push(Buffer.from(b64, 'base64')); b64 = ''; };
     for (const line of (await r.text()).split('\n')) {
         if (!line.startsWith('data:')) continue;
@@ -1600,6 +1874,8 @@ async function orMusic(prompt) {
         let json;
         try { json = JSON.parse(data); } catch (_) { continue; }
         if (json.error) throw new Error(`openrouter music: ${JSON.stringify(json.error).slice(0, 200)}`);
+        if (json.id) generationId = json.id;
+        if (json.usage) usage = json.usage;
         b64 += json.choices?.[0]?.delta?.audio?.data || '';
         if (b64.endsWith('=')) flush();   // a padded piece ends a base64 block
     }
@@ -1608,19 +1884,50 @@ async function orMusic(prompt) {
     const buffer = Buffer.concat(chunks);
     if (!buffer.length) throw new Error('openrouter music: no audio in response');
     const wav = buffer.subarray(0, 4).toString('latin1') === 'RIFF';
-    return { buffer, ext: wav ? 'wav' : 'mp3', mime: wav ? 'audio/wav' : 'audio/mpeg' };
+    return { buffer, ext: wav ? 'wav' : 'mp3', mime: wav ? 'audio/wav' : 'audio/mpeg', usage, generationId, billingProvider: 'openrouter', billingApiKey: OR_PAID };
 }
 
 async function orVideoJob(body, submitTimeoutMs = 60_000) {
-    let job = await (await orFetch('videos', body, submitTimeoutMs)).json();
-    const id = encodeURIComponent(job.id), deadline = Date.now() + OMNI_TIMEOUT_MS;
+    const videoContext = orVideoOpts.getStore() || {};
+    const internalJobId = videoContext.requestId || null;
+    const submitHeaders = internalJobId ? { 'Idempotency-Key': String(internalJobId).slice(0, 255) } : {};
+    let job = await (await orFetch('videos', body, submitTimeoutMs, submitHeaders)).json();
+    const openRouterJobId = String(job.id || '');
+    if (!openRouterJobId) throw new Error('openrouter video: missing job id');
+    const id = encodeURIComponent(openRouterJobId), deadline = Date.now() + OMNI_TIMEOUT_MS;
+    if (internalJobId && firebaseReady) {
+        await db.collection('jobs').doc(internalJobId).set({
+            billingStatus: 'pending_video', openRouterVideoJobId: openRouterJobId,
+            provider: 'openrouter', model: String(body.model || 'unknown'),
+            openRouterSubmittedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+    }
     while (job.status === 'pending' || job.status === 'in_progress') {
-        if (Date.now() > deadline) throw new Error('openrouter video: timeout');
+        if (Date.now() > deadline) throw new Error('openrouter video: timeout (job retained for admin reconciliation)');
         await omniSleep(10_000);
         job = await (await orFetch(`videos/${id}`, null, 30_000)).json();
     }
-    if (job.status !== 'completed') throw new Error(`openrouter video ${job.status}: ${JSON.stringify(job.error || '').slice(0, 150)}`);
-    return Buffer.from(await (await orFetch(`videos/${id}/content`, null, 180_000)).arrayBuffer());
+    if (job.status !== 'completed') {
+        if (internalJobId && job.usage && normalizeUsage(job.usage)?.hasCost) {
+            await settleOpenRouterVideoJob(internalJobId, { usage: job.usage,
+                generationId: job.generation_id || job.id, model: job.model || body.model });
+        } else if (internalJobId) {
+            // A terminal video status without usage is not proof of zero cost; retain the reservation
+            // for admin review because some provider-side failures can still be billable.
+            await markOpenRouterBillingPending(internalJobId, { generationId: job.generation_id || null,
+                provider: 'openrouter', model: job.model || body.model });
+            await db.collection('jobs').doc(internalJobId).set({ openRouterVideoStatus: String(job.status || 'unknown') }, { merge: true });
+        }
+        throw new Error(`openrouter video ${job.status}: ${JSON.stringify(job.error || '').slice(0, 150)}`);
+    }
+    const buffer = Buffer.from(await (await orFetch(`videos/${id}/content`, null, 180_000)).arrayBuffer());
+    buffer.openRouterBilling = { usage: job.usage || null, generationId: job.generation_id || job.id,
+        model: job.model || body.model, billingApiKey: OR_PAID };
+    if (internalJobId && !normalizeUsage(job.usage)?.hasCost) {
+        await markOpenRouterBillingPending(internalJobId, { generationId: job.generation_id || job.id,
+            provider: 'openrouter', model: job.model || body.model });
+    }
+    return buffer;
 }
 
 async function callGemini(apiKey, model, messages, systemPrompt, attachments, signal, webSearch) {
@@ -1809,9 +2116,12 @@ async function callFreeCompat(provider, apiKey, model, messages, systemPrompt, s
     if (json && json.error) throw new Error(`${provider} ${parseInt(json.error.code, 10) || 502}: ${String(json.error.message || '').slice(0, 200)}`);
     const text = freeCompatText(json.choices?.[0]?.message?.content).trim();
     if (!text) throw new Error(`${provider}: empty response (finish_reason=${String(json.choices?.[0]?.finish_reason || 'unknown')})`);
+    if (provider === 'openrouter') return { text, provider, model, usage: json.usage || null,
+        generationId: json.id || null, billingProvider: 'openrouter', billingApiKey: apiKey };
     return { text, provider, model };
 }
-async function* streamFreeCompat(provider, apiKey, model, messages, systemPrompt, signal) {
+async function* streamFreeCompat(provider, apiKey, model, messages, systemPrompt, signal, meter) {
+    if (provider === 'openrouter' && meter) { meter.openRouter = true; meter.billingApiKey = apiKey; }
     const { url, init } = freeCompatRequest(provider, apiKey, model, messages, systemPrompt, true);
     const res = await fetchWithTimeout(url, { ...init, signal });
     if (!res.ok) throw new Error(`${provider} ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -1830,6 +2140,15 @@ async function* streamFreeCompat(provider, apiKey, model, messages, systemPrompt
             let json;
             try { json = JSON.parse(data); } catch (_) { continue; }
             if (json.error) throw new Error(`${provider} ${parseInt(json.error.code, 10) || 502}: ${String(json.error.message || '').slice(0, 200)}`);
+            if (provider === 'openrouter' && meter) {
+                if (json.id) meter.generationId = json.id;
+                if (json.model) meter.actual = json.model;
+                if (json.usage) {
+                    const u = normalizeUsage(json.usage);
+                    if (u) { meter.input = u.inputTokens || meter.input; meter.output = u.outputTokens || meter.output;
+                        if (u.hasCost) meter.actualCostUsd = u.actualCostUsd; }
+                }
+            }
             // Some OpenAI-compatible gateways return text content as a string or text-part array.
             // Deliberately do not forward delta.reasoning: only user-visible answer content is emitted.
             const text = freeCompatText(json.choices?.[0]?.delta?.content);
@@ -2077,7 +2396,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
     // Web search must be resilient: try the selected model first, then the allowed fallback chain.
     if (wantsWebSearch(body) && fallback !== false) fallback = true;   // the app's auto-switch OFF always wins
     const requestedModel = typeof body.model === 'string' ? body.model : null;
-    const cost = typeof body.cost === 'number' ? Math.max(1, Math.min(10, Math.floor(body.cost))) : 1;
+    const cost = 1; // Server-controlled reservation; the final bill is computed from trusted provider usage.
 
     if (!isValidDeviceId(deviceId) || !isAcceptedKey(licenseKey) || !Array.isArray(messages) || messages.length === 0) {
         return res.status(400).json({ error: 'Invalid request' });
@@ -2157,6 +2476,11 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         if (Date.now() - startedAt > STREAM_START_DEADLINE_MS) break;
         const ac = new AbortController();
         usageMeter.actual = undefined;
+        usageMeter.actualCostUsd = undefined;
+        usageMeter.generationId = undefined;
+        usageMeter.openRouter = false;
+        usageMeter.input = 0;
+        usageMeter.output = 0;
         try {
             let stream;
             if (p === 'gemini') {
@@ -2170,7 +2494,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
             } else if (p === 'deepseek' && (DEEPSEEK_API_KEY || OR_PAID)) {
                 stream = streamDeepSeek(DEEPSEEK_API_KEY, model, messages, systemPrompt || '', ac.signal, usageMeter);
             } else if ((p === 'openrouter' || p === 'groq' || p === 'cloudflare') && providerHasKey(p)) {
-                stream = streamFreeCompat(p, nextProviderKey(p), model, messages, systemPrompt || '', ac.signal);
+                stream = streamFreeCompat(p, nextProviderKey(p), model, messages, systemPrompt || '', ac.signal, usageMeter);
             } else if (p === 'mistral' && providerHasKey(p)) {
                 stream = streamMistralModeration(nextProviderKey(p), model, messages, ac.signal, usageMeter);
             } else continue;
@@ -2200,15 +2524,30 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         if (jobId) db.collection('jobs').doc(jobId).update({
             status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp(), provider: usedProvider, model: usedModel
         }).catch(() => {});
-        if (jobId && ['claude', 'openai', 'gemini', 'deepseek'].includes(usedProvider)) {
+        if (jobId && usageMeter.openRouter) {
+            (async () => {
+                const usage = { prompt_tokens: usageMeter.input, completion_tokens: usageMeter.output,
+                    cost: usageMeter.actualCostUsd, model: usageMeter.actual };
+                const settled = await settleOpenRouterUsageForJob({ jobId, licenseKey, provider: usedProvider,
+                    model: usageMeter.actual || usedModel, usage, generationId: usageMeter.generationId,
+                    apiKey: usageMeter.billingApiKey || OR_PAID });
+                if (settled.unpaidPoints > 0) console.error('[billing] underfunded settlement:', jobId, settled.unpaidPoints);
+                if (!settled.settled) console.error('[billing] OpenRouter cost unavailable; job left pending, not treated as free:', jobId);
+            })().catch(e => console.error('[billing] OpenRouter settlement failed:', String(e.message || '').slice(0, 180)));
+        } else if (jobId && ['claude', 'openai', 'gemini', 'deepseek'].includes(usedProvider)) {
             const total = usageCredits(usedModel, usageMeter);
             chargeExtraCredits(licenseKey, jobId, total - chargedCost, { usage: { input: usageMeter.input, output: usageMeter.output }, paid: chargedCost })
                 .catch(e => console.warn('[credits] extra charge failed:', String(e.message).slice(0, 120)));
         }
         endStream();
     } else if (sentAnyChunk) {
-        // v8: fire-and-forget refund so the stream closes immediately
-        refundPartial(jobId, 0.5).catch(() => {});
+        if (jobId && usageMeter.openRouter) {
+            markOpenRouterBillingPending(jobId, { generationId: usageMeter.generationId, model: usageMeter.actual || usedModel,
+                provider: usedProvider || 'openrouter', inputTokens: usageMeter.input, outputTokens: usageMeter.output }).catch(() => {});
+        } else {
+            // Direct-provider partial response retains the legacy partial-refund policy.
+            refundPartial(jobId, 0.5).catch(() => {});
+        }
         endStream();
     } else {
         console.warn('[stream] ALL FAILED ' + JSON.stringify({ provider: body.provider, providers: body.providers, model: requestedModel, models: body.models, fallback, freeOnly, chain: chain.map(c => c.provider + '/' + c.model), fails: failTags }).slice(0, 700));
@@ -2281,6 +2620,13 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
                 status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp(),
                 provider: result.provider, model: result.model, latencyMs
             }).catch(() => {});
+            if (jobId && result.billingProvider === 'openrouter') {
+                const settled = await settleOpenRouterUsageForJob({ jobId, licenseKey,
+                    provider: result.provider, model: result.actualModel || result.model,
+                    usage: result.usage || {}, generationId: result.generationId,
+                    apiKey: result.billingApiKey || OR_PAID });
+                if (settled.unpaidPoints > 0) console.error('[billing] underfunded settlement:', jobId, settled.unpaidPoints);
+            }
             return { ok: true, status: 200, body: { text: result.text, provider: result.provider, model: result.model, actualModel: result.actualModel, latencyMs, sources: result.sources } };
         } catch (e) {
             lastError = e;
@@ -2299,7 +2645,7 @@ app.post('/api/ai/chat', async (req, res) => {
     const body = req.body || {};
     // Long generations (App Builder writes a whole HTML page): send keep-alive bytes so proxies/mobile NAT do not drop the silent connection.
     if (body.keepAlive === true) esp32KeepAlive(req, res);
-    const cost = typeof body.cost === 'number' ? Math.max(1, Math.min(10, Math.floor(body.cost))) : 1;
+    const cost = 1; // Server-controlled reservation; the final bill is computed from trusted provider usage.
 
     // webSearch: true -> search the web first and give the results to whatever model the user selected.
     let chatSystemPrompt = body.systemPrompt;
@@ -2901,7 +3247,7 @@ app.post('/api/ai/image', async (req, res) => {
         // Preferred model first (if the client asked for a valid one), then the rest as fallback.
         const wanted = typeof body.model === 'string' && IMAGE_MODELS.includes(body.model) ? body.model : null;
         const chain = wanted ? [wanted, ...IMAGE_MODELS.filter(m => m !== wanted)] : IMAGE_MODELS;
-        let b64 = null, mime = 'image/png', lastErr = null, usedModel = '';
+        let b64 = null, mime = 'image/png', lastErr = null, usedModel = '', billingMeta = null;
         if (recraftRequested && AGNES_API_KEYS.length > 0) {
             for (const spelling of recraftSpellings()) {
                 try {
@@ -2920,7 +3266,7 @@ app.post('/api/ai/image', async (req, res) => {
             try {
                 if (OR_PAID) {   // paid key first (like image editing): direct Gemini keys have no image quota unless billed
                     const out = await orGenerateImage(model, prompt, 90_000);
-                    b64 = out.image; mime = out.mime;
+                    b64 = out.image; mime = out.mime; billingMeta = out; usedModel = model;
                     break;
                 }
                 const apiKey = getNextGeminiKey();
@@ -2956,7 +3302,10 @@ app.post('/api/ai/image', async (req, res) => {
         }
         if (!b64) throw lastErr || new Error('image: all models failed');
 
-        if (jobId) db.collection('jobs').doc(jobId).update({
+        if (billingMeta && billingMeta.billingProvider === 'openrouter') {
+            await settleOpenRouterUsageForJob({ jobId, licenseKey, provider: 'openrouter', model: billingMeta.model || usedModel,
+                usage: billingMeta.usage, generationId: billingMeta.generationId, apiKey: billingMeta.billingApiKey });
+        } else if (jobId) db.collection('jobs').doc(jobId).update({
             status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
         }).catch(() => {});
         res.json(usedModel ? { image: b64, mime, model: usedModel } : { image: b64, mime });
@@ -3266,12 +3615,12 @@ app.post('/api/ai/image-edit', async (req, res) => {
         }
         if (GEMINI_API_KEYS.length > 0 && !isFreeKey(licenseKey)) steps.push(['Gemini', () => editImageWithGemini(prompt, mime, image)]);
         if (AGNES_API_KEYS.length > 0) steps.push(['Agnes', () => editImageWithAgnes(prompt, mime, image, deadline)]);
-        let b64 = null, outMime = 'image/png', lastErr = null, refusal = '', usedModel = '';
+        let b64 = null, outMime = 'image/png', lastErr = null, refusal = '', usedModel = '', billingMeta = null;
         const errs = [];
         for (const [name, run] of steps) {
             try {
                 const out = await run();
-                b64 = out.image; outMime = out.mime; usedModel = out.model;
+                b64 = out.image; outMime = out.mime; usedModel = out.model; if (out.billingProvider === 'openrouter') billingMeta = out;
                 console.log(`🖌️ image-edit ready (${name}: ${usedModel})`);
                 break;
             } catch (err) {
@@ -3289,7 +3638,10 @@ app.post('/api/ai/image-edit', async (req, res) => {
             return res.status(502).json({ message: (errs.join(' | ') || String((lastErr && lastErr.message) || '')).slice(0, 300), error: 'AI_FAILED' });
         }
 
-        if (jobId) db.collection('jobs').doc(jobId).update({
+        if (billingMeta) {
+            await settleOpenRouterUsageForJob({ jobId, licenseKey, provider: 'openrouter', model: usedModel,
+                usage: billingMeta.usage, generationId: billingMeta.generationId, apiKey: billingMeta.billingApiKey });
+        } else if (jobId) db.collection('jobs').doc(jobId).update({
             status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
         }).catch(() => {});
         return res.json({ image: b64, mime: outMime, model: usedModel });
@@ -3690,7 +4042,10 @@ async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
             const text = cleanWhisperResult(j, prompt);
             const lname = String(j.language || '').trim().toLowerCase();
             const code = WHISPER_LANG_CODES[lname] || (/^[a-z]{2,3}$/.test(lname) ? lname : '') || language || '';
-            return { text, language: code, provider: a.provider, model: a.model };
+            const viaOpenRouter = a.provider === 'openai' && !!OR_PAID && url.includes('openrouter.ai');
+            return { text, language: code, provider: a.provider, model: a.model,
+                ...(viaOpenRouter ? { billingProvider: 'openrouter', usage: j.usage || null,
+                    generationId: j.id || null, billingApiKey: key } : {}) };
         } catch (e) {
             lastErr = e;
             console.warn(`[stt] ${a.provider}/${a.model} error: ${e && e.message}`);
@@ -3738,10 +4093,25 @@ app.post('/api/ai/stt', async (req, res) => {
     try {
         const out = await whisperTranscribe(audio, mime, ext, language, prompt, licensed);
         if (jobId) {
-            if (out.text) db.collection('jobs').doc(jobId).update({ status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp() }).catch(() => {});
-            else { try { await failJob(jobId, 'stt: no speech'); } catch (_) {} }   // nothing intelligible: refund
+            if (out.billingProvider === 'openrouter') {
+                // OpenRouter may bill even when the recognizer returns no speech. Settle a reported cost;
+                // if usage is absent, retain a pending ledger entry instead of refunding a possibly billed call.
+                await settleOpenRouterUsageForJob({ jobId, licenseKey,
+                    provider: 'openai', model: out.model, usage: out.usage || {},
+                    generationId: out.generationId, apiKey: out.billingApiKey || OR_PAID });
+            } else if (out.text) {
+                db.collection('jobs').doc(jobId).update({ status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp() }).catch(() => {});
+            } else {
+                try { await failJob(jobId, 'stt: no speech'); } catch (_) {} // direct/free providers: no charge on empty result
+            }
         }
-        return res.json(out);
+        const response = { ...out };
+        // Never return internal billing credentials, generation metadata, or raw provider usage to the app.
+        delete response.billingApiKey;
+        delete response.billingProvider;
+        delete response.generationId;
+        delete response.usage;
+        return res.json(response);
     } catch (e) {
         if (jobId) { try { await failJob(jobId, `stt failed: ${e.message}`); } catch (_) {} }
         console.warn('[stt] FAILED: ' + String((e && e.message) || e).slice(0, 300));
@@ -3855,7 +4225,7 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
 
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt);
         res.status(200).json(type === 'video' ? { status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
-        (type === 'video' ? orVideoOpts.run(vp, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
+        (type === 'video' ? orVideoOpts.run({ ...vp, requestId: jobId }, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
             console.error(`Background error (${type}):`, err.message);
             handleFailure(jobId, deviceId, type, `Start failed: ${err.message}`, 'Generation failed to start');
         });
@@ -3882,7 +4252,7 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, async () => useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
+        orVideoOpts.run({ ...vp, requestId: jobId }, async () => useOmni(body.model) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
             console.error('Edit Video Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Edit failed: ${err.message}`, 'Edit failed');
         });
@@ -3930,7 +4300,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run(vp, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
+        orVideoOpts.run({ ...vp, requestId: jobId }, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
             console.error('Video-from-refs Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Image/audio video failed: ${err.message}`, 'Generation failed');
         });
@@ -4768,10 +5138,23 @@ async function paidJob(jobId) {
     return !!(job && job.licenseKey && job.cost > 0 && job.status === 'pending');
 }
 
+async function settleOpenRouterVideoJob(jobId, meta = {}) {
+    if (!jobId || !firebaseReady) return { settled: false, reason: 'job_missing' };
+    const snap = await db.collection('jobs').doc(jobId).get();
+    if (!snap.exists) return { settled: false, reason: 'job_missing' };
+    const job = snap.data();
+    if (!job.licenseKey) return { settled: false, reason: 'license_missing' };
+    return settleOpenRouterUsageForJob({ jobId, licenseKey: job.licenseKey,
+        provider: 'openrouter', model: meta.model || job.model || 'unknown',
+        usage: meta.usage || {}, generationId: meta.generationId || job.openRouterVideoJobId,
+        apiKey: meta.billingApiKey || OR_PAID });
+}
+
 async function generateVideoWithOmni(prompt, deviceId, jobId) {
     let buffer;
     if (OR_PAID) {
         buffer = await orLicense.run(await paidJob(jobId), () => orVideo(prompt));
+        if (buffer.openRouterBilling) await settleOpenRouterVideoJob(jobId, buffer.openRouterBilling);
     } else {
         const key = getNextGeminiKey();
         const json = await omniCreate(key, [{ type: 'text', text: prompt }]);
@@ -4786,6 +5169,7 @@ async function editVideoWithOmni(file, prompt, deviceId, jobId) {
     let buffer;
     if (OR_PAID) {
         buffer = await orLicense.run(await paidJob(jobId), () => orEditVideo(file, prompt));
+        if (buffer.openRouterBilling) await settleOpenRouterVideoJob(jobId, buffer.openRouterBilling);
     } else {
         // Uploaded files only exist for the key that uploaded them: one key for the whole job.
         const key = getNextGeminiKey();
@@ -4811,7 +5195,9 @@ async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, job
     if (OR_PAID) {
         const paid = await paidJob(jobId);
         const make = () => audio ? orAudioVideo(prompt, image, audio, publicBase) : orVideo(prompt, image);
-        return omniSaveAndNotify(await orLicense.run(paid, make), deviceId, jobId, prompt);
+        const buffer = await orLicense.run(paid, make);
+        if (buffer.openRouterBilling) await settleOpenRouterVideoJob(jobId, buffer.openRouterBilling);
+        return omniSaveAndNotify(buffer, deviceId, jobId, prompt);
     }
     // Uploaded files only exist for the key that uploaded them: one key for the whole job.
     const key = getNextGeminiKey();
@@ -5753,6 +6139,10 @@ async function generateMusicPaidChain(prompt, deviceId, jobId) {
     // Licensed (paid) jobs use Lyria through OpenRouter. A failure here refunds the credits.
     if (OR_PAID && await paidJob(jobId)) {
         const audio = await orLicense.run(true, () => orMusic(prompt));
+        const jobSnap = await db.collection('jobs').doc(jobId).get();
+        const jobLicense = jobSnap.exists ? jobSnap.data().licenseKey : null;
+        await settleOpenRouterUsageForJob({ jobId, licenseKey: jobLicense, provider: 'openrouter', model: OR_MUSIC_MODEL,
+            usage: audio.usage, generationId: audio.generationId, apiKey: audio.billingApiKey });
         await musicSaveAndNotify(audio, deviceId, jobId, prompt);
         console.log(`🎵 ${OR_MUSIC_MODEL} music ready for ${deviceId}`);
         return;

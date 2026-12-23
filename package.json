@@ -5,8 +5,8 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test repo_agent.test.js code_agent.test.js",
-    "check": "node --check index.js && node --check repo_agent.js && node --check code_agent.js"
+    "test": "node --test repo_agent.test.js code_agent.test.js billing_core.test.js",
+    "check": "node --check index.js && node --check repo_agent.js && node --check code_agent.js && node --check billing_core.js"
   },
   "engines": {
     "node": ">=18.17"
