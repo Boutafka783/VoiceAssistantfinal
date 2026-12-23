@@ -58,7 +58,7 @@ object PremiumMode {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient()
     private var prefs: SharedPreferences? = null
-    private val server = BuildConfig.VIDEO_SERVER_URL.trim()
+    val server = BuildConfig.VIDEO_SERVER_URL.trim()
         .ifBlank { "https://voiceassistantfinal.enzonic.dev" }
         .let { if (it.startsWith("http")) it else "https://$it" }
         .replace("/api/generate-video", "").removeSuffix("/api").trimEnd('/')
@@ -254,6 +254,11 @@ fun PremiumModelSection() {
         TextButton(onClick = { PremiumMode.showDashboard = true }) {
             Text("★ ${PremiumMode.points} / ${PremiumMode.plan} نقطة")
         }
+        val context = androidx.compose.ui.platform.LocalContext.current
+        OutlinedButton(
+            onClick = { context.startActivity(android.content.Intent(context, com.zevorix.assistant.CodeAgentActivity::class.java)) },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("الوكيل البرمجي / Code agent") }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("اختيار تلقائي / Auto", style = MaterialTheme.typography.titleSmall)
@@ -313,6 +318,175 @@ ai = ROOT / "data/AiChatService.kt"
 sub(ai, r'\.apply \{ if \((imageModel|AiSettings\.imageModel\(\)) == "recraft"\) put\("model", "recraft-v4\.1-flash-v2"\) \}',
     r'\g<0>\n            .apply { if (' + PM + r') put("model", IMAGE_MODEL) }', "image model")
 sub(ai, r"val isFreeMode = !PaymentConfigManager\.isPaymentEnabled\.value", r"\g<0> && !" + PM, "image license key")
+
+(ROOT / "CodeAgentActivity.kt").write_text(r'''package com.zevorix.assistant
+
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.zevorix.assistant.data.CreditsManager
+import com.zevorix.assistant.data.LicenseManager
+import com.zevorix.assistant.data.PremiumMode
+import com.zevorix.assistant.ui.theme.VoiceAssistantTheme
+import kotlinx.coroutines.*
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+
+private val http = OkHttpClient.Builder()
+    .writeTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+    .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS).build()
+
+private fun url(path: String) = "${PremiumMode.server}/api/code-agent/jobs$path"
+
+private fun owned(path: String) = Request.Builder().url(url(path))
+    .header("x-license", LicenseManager.getBackendKey())
+    .header("x-device", CreditsManager.currentDeviceId()).build()
+
+private fun start(context: Context, project: Uri, task: String): String {
+    val bytes = context.contentResolver.openInputStream(project)!!.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(65536)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            out.write(buffer, 0, n)
+            require(out.size() <= 20 * 1024 * 1024) { "الملف أكبر من 20 ميغابايت" }
+        }
+        out.toByteArray()
+    }
+    val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+        .addFormDataPart("licenseKey", LicenseManager.getBackendKey())
+        .addFormDataPart("deviceId", CreditsManager.currentDeviceId())
+        .addFormDataPart("task", task)
+        .addFormDataPart("project", "project.zip", bytes.toRequestBody("application/zip".toMediaType()))
+        .build()
+    return http.newCall(Request.Builder().url(url("")).post(body).build()).execute().use { r ->
+        val text = r.body?.string().orEmpty()
+        check(r.isSuccessful) {
+            when (r.code) {
+                402 -> "لا توجد نقاط كافية"
+                429 -> "لديك مهمة قيد التنفيذ"
+                503 -> "الوكيل غير مفعّل في الخادم"
+                else -> "تعذّر بدء المهمة (${r.code})"
+            }
+        }
+        JSONObject(text).getString("id")
+    }
+}
+
+class CodeAgentActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { VoiceAssistantTheme { Surface(Modifier.fillMaxSize()) { CodeAgentScreen() } } }
+    }
+}
+
+@Composable
+private fun CodeAgentScreen() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember { context.getSharedPreferences("code_agent", Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
+    var project by remember { mutableStateOf<Uri?>(null) }
+    var task by remember { mutableStateOf("") }
+    var job by remember { mutableStateOf(prefs.getString("job", "").orEmpty()) }
+    var status by remember { mutableStateOf("") }
+    var log by remember { mutableStateOf("") }
+    var report by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { project = it }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { target ->
+        if (target != null) scope.launch {
+            status = runCatching {
+                withContext(Dispatchers.IO) {
+                    http.newCall(owned("/$job/result")).execute().use { r ->
+                        check(r.isSuccessful)
+                        context.contentResolver.openOutputStream(target)!!.use { out -> r.body!!.byteStream().copyTo(out) }
+                    }
+                }
+                "حُفظ المشروع"
+            }.getOrDefault("تعذّر التنزيل")
+        }
+    }
+
+    // Follow the job; leaving the screen and coming back resumes it.
+    LaunchedEffect(job) {
+        while (job.isNotEmpty()) {
+            val reply = withContext(Dispatchers.IO) {
+                runCatching { http.newCall(owned("/$job")).execute().use { it.code to it.body?.string().orEmpty() } }.getOrNull()
+            }
+            if (reply == null) { status = "لا يوجد اتصال، أعيد المحاولة"; delay(5000); continue }
+            if (reply.first == 404) { status = "انتهت صلاحية المهمة"; prefs.edit().remove("job").apply(); job = ""; break }
+            val json = runCatching { JSONObject(reply.second) }.getOrNull()
+            if (json == null) { delay(5000); continue }
+            val lines = json.optJSONArray("log")
+            log = if (lines == null) "" else (0 until lines.length()).joinToString("\n") { lines.getString(it) }
+            report = json.optString("report")
+            val state = json.optString("status")
+            val spent = json.optInt("spent")
+            status = when {
+                state == "running" -> "يعمل... النقاط المستهلكة: $spent"
+                state == "error" -> "توقف بسبب خطأ. النقاط المستهلكة: $spent"
+                json.optString("stopped") == "points" -> "توقف لنفاد النقاط"
+                json.optString("stopped") == "steps" -> "بلغ حد الخطوات. النقاط: $spent"
+                else -> "انتهى. النقاط المستهلكة: $spent"
+            }
+            if (state != "running") { PremiumMode.refresh(); break }
+            delay(3000)
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("الوكيل البرمجي", style = MaterialTheme.typography.headlineSmall)
+        Text("يُرسل مشروعك إلى خدمات خارجية لتنفيذ المهمة. لا تضع فيه كلمات سر أو مفاتيح.",
+            style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { pick.launch(arrayOf("application/zip", "application/x-zip-compressed")) }) {
+            Text(if (project == null) "اختر المشروع (ZIP)" else "تم اختيار المشروع ✓")
+        }
+        OutlinedTextField(value = task, onValueChange = { task = it.take(8000) },
+            label = { Text("ماذا تريد من الوكيل؟") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+        Button(
+            enabled = !busy && project != null && task.isNotBlank() && PremiumMode.active,
+            onClick = {
+                busy = true; log = ""; report = ""; status = "جارٍ الرفع..."
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { start(context, project!!, task) } }
+                        .onSuccess { prefs.edit().putString("job", it).apply(); job = it }
+                        .onFailure { status = it.message ?: "تعذّر بدء المهمة" }
+                    busy = false
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("ابدأ العمل") }
+        if (status.isNotEmpty()) Text(status, color = MaterialTheme.colorScheme.primary)
+        if (log.isNotEmpty()) Text(log, style = MaterialTheme.typography.bodySmall)
+        if (report.isNotEmpty()) Text(report)
+        if (job.isNotEmpty() && (status.startsWith("انتهى") || status.startsWith("توقف لنفاد") || status.startsWith("بلغ"))) {
+            Button(onClick = { save.launch("project-updated.zip") }, modifier = Modifier.fillMaxWidth()) {
+                Text("تنزيل المشروع المعدّل")
+            }
+        }
+    }
+}
+''', encoding="utf-8")
+sub(pathlib.Path("app/src/main/AndroidManifest.xml"), r"</application>",
+    '    <activity android:name="com.zevorix.assistant.CodeAgentActivity" android:exported="false" />\n    </application>', "code agent screen")
 
 total = 0
 for p in ROOT.rglob("*.kt"):
