@@ -3894,6 +3894,12 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
     }
 });
 
+// Limits for /api/generate-video-ref (same sizes as the app: image 15 MB, audio 30 MB).
+const REF_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'];
+const REF_IMAGE_MAX = 15 * 1024 * 1024;
+const REF_AUDIO_MIMES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/aac', 'audio/flac', 'audio/mp4', 'audio/x-m4a'];
+const REF_AUDIO_MAX = 30 * 1024 * 1024;
+
 app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 }]), async (req, res) => {
     const body = req.body || {};
     const { deviceId, licenseKey } = body;
