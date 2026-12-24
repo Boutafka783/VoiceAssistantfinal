@@ -51,3 +51,9 @@ test('account restore moves the license, with a 24h cooldown', async () => {
     t.later(25 * 3600 * 1000);
     assert.equal((await t.call('/api/license/account-restore', { deviceId: 'phone3' }, 'ok-a')).code, 200);
 });
+
+test('owner license is never restored without the admin token', async () => {
+    const { call } = setup({ KEY1: { deviceId: 'phone1', credits: 100000, owner: true, uid: 'a' } });
+    assert.equal((await call('/api/license/restore', { deviceId: 'phone1' })).code, 404);
+    assert.equal((await call('/api/license/account-restore', { deviceId: 'phone1' }, 'ok-a')).code, 404);
+});

@@ -4,7 +4,7 @@ const MOVE_COOLDOWN_MS = 24 * 3600 * 1000;
 module.exports = function registerLicenseRestore(app, d) {
     const limiter = new d.RateLimiter(20, 60_000, 'license-restore');
     const licenses = () => d.db().collection('licenses');
-    const best = docs => docs.filter(x => d.isValidLicenseKey(x.id))
+    const best = docs => docs.filter(x => d.isValidLicenseKey(x.id) && !x.data().owner)
         .sort((a, b) => (b.data().credits || 0) - (a.data().credits || 0))[0] || null;
 
     async function account(req) {

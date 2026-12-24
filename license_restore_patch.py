@@ -146,4 +146,58 @@ sub(D, '                AccountInfoRow(tr("الترخيص", "License"), license)
                 }) { Text(tr("ربط / استعادة الترخيص بحساب Google", "Link / restore license with Google")) }
                 if (restoreMessage.isNotEmpty()) Text(restoreMessage)
 ''')
-print(">> LICENSE_RESTORE_V1 applied")
+# TEST_FREE_V1: admin switch that behaves like a free user (no key sent, balance shown as 0) without touching the server.
+P = f"{A}/data/PremiumMode.kt"
+sub(P, "    var showDashboard by mutableStateOf(false)\n",
+    """    var showDashboard by mutableStateOf(false)
+    var testFree by mutableStateOf(false); private set
+
+    fun chooseTestFree(context: Context, on: Boolean) {
+        init(context)
+        testFree = on
+        prefs?.edit()?.putBoolean("test_free", on)?.apply()
+        if (on) apply(0) else scope.launch { refresh() }
+    }
+""")
+sub(P, '        auto = p.getBoolean("auto", true)\n',
+    '        auto = p.getBoolean("auto", true)\n        testFree = p.getBoolean("test_free", false)\n')
+sub(P, "withContext(Dispatchers.Main) { apply(balance) }",
+    "withContext(Dispatchers.Main) { apply(if (testFree) 0 else balance) }")
+sub(f"{A}/data/LicenseManager.kt", "    fun getBackendKey(): String {\n",
+    '    fun getBackendKey(): String {\n        if (PremiumMode.testFree) return ""\n')
+# The "remember token" checkbox is the owner's paid/free switch: checked = owner license, unchecked = free.
+ADMIN = f"{A}/AdminStatsActivity.kt"
+sub(ADMIN, "var keepToken by remember { mutableStateOf(prefs.contains(\"token\")) }",
+    "var keepToken by remember { mutableStateOf(prefs.contains(\"token\") && !com.zevorix.assistant.data.PremiumMode.testFree) }")
+sub(ADMIN, """            Checkbox(checked = keepToken, onCheckedChange = { keepToken = it })
+            Text("تذكّر الرمز على هذا الجهاز")
+""", """            Checkbox(checked = keepToken, enabled = !licBusy && (keepToken || token.isNotBlank()), onCheckedChange = { on ->
+                if (!on) {
+                    keepToken = false
+                    prefs.edit().remove("token").apply()
+                    com.zevorix.assistant.data.PremiumMode.chooseTestFree(ctx, true)
+                    licMsg = "أنت الآن على النسخة المجانية"
+                } else {
+                    licBusy = true
+                    licMsg = null
+                    fetchOwnerLicense(base, token, com.zevorix.assistant.data.CreditsManager.currentDeviceId()) { res ->
+                        licBusy = false
+                        res.onSuccess { key ->
+                            if (com.zevorix.assistant.data.LicenseManager.grantLifetime(key)) {
+                                keepToken = true
+                                prefs.edit().putString("base", base.trim()).putString("token", token.trim()).apply()
+                                com.zevorix.assistant.data.PremiumMode.chooseTestFree(ctx, false)
+                                licMsg = "أنت الآن على النسخة المدفوعة ✅"
+                            } else licMsg = "الكود رُفض: تحقق من مفتاح الخادم"
+                        }.onFailure { e -> licMsg = e.message ?: "تعذّر الاتصال بالخادم" }
+                    }
+                }
+            })
+            Text("تذكّر الرمز (النسخة المدفوعة)")
+""")
+s = open(ADMIN, encoding="utf-8").read()
+if "activateOwnerLicense() }, enabled" in s:
+    start = s.index("        OutlinedButton(onClick = { activateOwnerLicense() }")
+    end = s.index("        licMsg?.let", start)
+    open(ADMIN, "w", encoding="utf-8").write(s[:start] + s[end:])
+print(">> LICENSE_RESTORE_V1 + TEST_FREE_V1 applied")
