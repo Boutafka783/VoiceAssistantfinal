@@ -2,7 +2,9 @@
 """GITHUB BUILD V1: بناء التطبيقات على GitHub المستخدم من داخل متصفح Zevorix.
 الخادم يطلبها من Claude (بترخيص) أو من نموذج مجاني، المستخدم يوافق، ثم تُرفع إلى فرع جديد ويبنيها GitHub Actions.
 يُشغَّل بعد browser_agent_patch.py. آمن لإعادة التشغيل."""
+import base64
 import sys
+from pathlib import Path
 
 PKG = "app/src/main/java/com/zevorix/assistant"
 BROWSER = PKG + "/BrowserActivity.kt"
@@ -16,12 +18,20 @@ def die(m):
 
 KOTLIN = r'''package com.zevorix.assistant
 
+import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -30,7 +40,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -46,6 +58,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipInputStream
 
 /** ZV-GHBUILD V1: the token goes only to api.github.com, never to the AI or our server. */
 private object GitHub {
@@ -110,6 +125,38 @@ jobs:
           name: project
           path: .
 """
+
+/** ZV-APPTEST V1: a second job, so the APK is ready even if the emulator fails. */
+private const val TEST_JOB = """  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: zv-apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_2
+          script: python3 .github/zevorix_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test
+          path: zv-test
+"""
+
+private const val TEST_SCRIPT_B64 = "@@TEST_SCRIPT@@"
 
 private val SERVER_URL = BuildConfig.VIDEO_SERVER_URL.trim().let {
     when {
@@ -229,9 +276,11 @@ private fun prepare(token: String, name: String): Target {
 }
 
 /** One commit on the zevorix/ branch. The default branch is never written. */
-private fun push(token: String, t: Target, files: Map<String, String>): String {
+private fun push(token: String, t: Target, files: Map<String, String>, test: Boolean): String {
     val tree = JSONArray()
-    for ((path, content) in files + (".github/workflows/zevorix-build.yml" to WORKFLOW)) {
+    val own = linkedMapOf(".github/workflows/zevorix-build.yml" to if (test) WORKFLOW + TEST_JOB else WORKFLOW)
+    if (test) own[".github/zevorix_test.py"] = String(Base64.decode(TEST_SCRIPT_B64, Base64.DEFAULT), Charsets.UTF_8)
+    for ((path, content) in files + own) {
         tree.put(JSONObject().put("path", path).put("mode", "100644").put("type", "blob").put("content", content))
     }
     val baseTree = GitHub.json(token, "GET", "/repos/${t.repo}/git/commits/${t.head}").getJSONObject("tree").getString("sha")
@@ -245,27 +294,131 @@ private fun push(token: String, t: Target, files: Map<String, String>): String {
     return commit
 }
 
-private class BuildResult(val ok: Boolean, val url: String, val log: String)
+private class BuildResult(val ok: Boolean, val url: String, val log: String, val runId: Long)
 
 private suspend fun follow(token: String, repo: String, commit: String, onStatus: (String) -> Unit): BuildResult {
-    repeat(150) { i ->
+    repeat(300) { i ->
         delay(8000)
         val runs = GitHub.json(token, "GET", "/repos/$repo/actions/runs?head_sha=$commit").getJSONArray("workflow_runs")
         val run = (0 until runs.length()).map { runs.getJSONObject(it) }.firstOrNull { it.optString("name") == "Zevorix build" }
         if (run == null) {
             check(i < 20) { "لم يبدأ البناء. تأكد أن GitHub Actions مفعّل في المستودع." }
         } else if (run.getString("status") != "completed") {
-            onStatus("⏳ GitHub يبني التطبيق…")
+            onStatus("⏳ GitHub يبني التطبيق ويختبره…")
         } else {
             val url = run.getString("html_url")
-            if (run.optString("conclusion") == "success") return BuildResult(true, url, "")
+            if (run.optString("conclusion") == "success") return BuildResult(true, url, "", run.getLong("id"))
             val jobs = GitHub.json(token, "GET", "/repos/$repo/actions/runs/${run.getLong("id")}/jobs").getJSONArray("jobs")
             val log = if (jobs.length() == 0) "" else
                 GitHub.call(token, "GET", "/repos/$repo/actions/jobs/${jobs.getJSONObject(0).getLong("id")}/logs").second
-            return BuildResult(false, url, log.takeLast(12000))
+            return BuildResult(false, url, log.takeLast(12000), run.getLong("id"))
         }
     }
     error("طال البناء. تابعه من صفحة Actions.")
+}
+
+/** ZV-APKDL V1: an artifact is a zip. OkHttp drops the token when GitHub redirects to its file host. */
+private fun fetchArtifact(context: Context, token: String, repo: String, runId: Long, name: String): File? {
+    val list = GitHub.json(token, "GET", "/repos/$repo/actions/runs/$runId/artifacts").getJSONArray("artifacts")
+    val item = (0 until list.length()).map { list.getJSONObject(it) }
+        .lastOrNull { it.optString("name") == name && !it.optBoolean("expired") } ?: return null
+    val url = item.getString("archive_download_url")
+    check(url.startsWith("https://api.github.com/")) { "رابط تنزيل غير متوقع" }
+    val req = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+    val out = File(context.cacheDir, "zv-$name.zip")
+    OkHttpClient.Builder().callTimeout(10, java.util.concurrent.TimeUnit.MINUTES).build().newCall(req).execute().use { res ->
+        check(res.isSuccessful) { "تعذر التنزيل (${res.code})" }
+        res.body!!.byteStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+    }
+    return out
+}
+
+/** Puts the APK of the build in the phone's Downloads and returns where it is, or null if there is none. */
+private fun downloadApk(context: Context, token: String, repo: String, runId: Long): String? {
+    val zip = fetchArtifact(context, token, repo, runId, "apk") ?: return null
+    try {
+        ZipInputStream(zip.inputStream().buffered()).use { entries ->
+            while (true) {
+                val entry = entries.nextEntry ?: break
+                if (!entry.name.endsWith(".apk")) continue
+                // The name is ours: nothing from inside the zip is used as a path.
+                val file = repo.substringAfter('/') + "-" + System.currentTimeMillis() / 1000 + ".apk"
+                if (Build.VERSION.SDK_INT < 29) {
+                    val target = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), file)
+                    target.outputStream().use { entries.copyTo(it) }
+                    return target.absolutePath
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, file)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("تعذر إنشاء الملف في التنزيلات")
+                try {
+                    context.contentResolver.openOutputStream(uri)!!.use { entries.copyTo(it) }
+                } catch (e: Exception) {
+                    context.contentResolver.delete(uri, null, null)
+                    throw e
+                }
+                context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                return "Download/$file"
+            }
+        }
+    } finally {
+        zip.delete()
+    }
+    return null
+}
+
+private class TestRun(val report: JSONObject, val shots: List<Bitmap>)
+
+/** ZV-APPTEST V1: the report and screenshots of the emulator job. */
+private fun readTest(context: Context, token: String, repo: String, runId: Long): TestRun? {
+    val zip = fetchArtifact(context, token, repo, runId, "test") ?: return null
+    var report: JSONObject? = null
+    val shots = sortedMapOf<Int, Bitmap>()
+    try {
+        ZipInputStream(zip.inputStream().buffered()).use { entries ->
+            while (true) {
+                val entry = entries.nextEntry ?: break
+                val shot = Regex("shot-(\\d{1,2})\\.png").matchEntire(entry.name)
+                if (entry.name == "report.json") report = JSONObject(entries.readBytes().toString(Charsets.UTF_8))
+                else if (shot != null) {
+                    val bytes = entries.readBytes()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = 2 })
+                        ?.let { shots[shot.groupValues[1].toInt()] = it }
+                }
+            }
+        }
+    } finally {
+        zip.delete()
+    }
+    return report?.let { TestRun(it, shots.values.toList().takeLast(4)) }
+}
+
+/** Claude looks at the screenshots. Billed like chat. */
+private fun askReview(task: String, claudeModel: String, test: TestRun): String {
+    val shots = JSONArray()
+    for (bitmap in test.shots) {
+        val bytes = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes)
+        shots.put(Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
+    }
+    val body = JSONObject()
+        .put("deviceId", CreditsManager.currentDeviceId())
+        .put("licenseKey", LicenseManager.getBackendKey())
+        .put("claudeModel", claudeModel)
+        .put("task", task.take(8000))
+        .put("report", test.report.toString().take(8000))
+        .put("screenshots", shots)
+    val req = Request.Builder().url("$SERVER_URL/api/github-build/review")
+        .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+    aiHttp.newCall(req).execute().use { res ->
+        val o = runCatching { JSONObject(res.body?.string().orEmpty()) }.getOrDefault(JSONObject())
+        check(res.isSuccessful && o.optString("text").isNotEmpty()) { "تعذرت مراجعة Claude (${res.code} ${o.optString("error")})" }
+        return o.getString("text")
+    }
 }
 
 private fun secure(context: Context) = runCatching {
@@ -307,6 +460,12 @@ class GitHubBuildActivity : ComponentActivity() {
         var claudeModel by remember { mutableStateOf("claude-sonnet-5-5") }
         var usedModel by remember { mutableStateOf("") }
         val licensed = remember { LicenseManager.getBackendKey().isNotEmpty() }
+        var testWanted by remember { mutableStateOf(true) }
+        var byClaude by remember { mutableStateOf(false) }
+        var apk by remember { mutableStateOf("") }
+        var builtRun by remember { mutableStateOf<Long?>(null) }
+        var shots by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
+        var review by remember { mutableStateOf("") }
 
         fun work(block: suspend () -> Unit) {
             busy = true
@@ -318,6 +477,32 @@ class GitHubBuildActivity : ComponentActivity() {
             }
         }
 
+        // ينزّل APK إلى التنزيلات؛ يعمل بلا ترخيص أيضاً.
+        suspend fun download(repoName: String, run: Long) {
+            status = "⬇ تنزيل التطبيق إلى هاتفك…"
+            val where = withContext(Dispatchers.IO) { downloadApk(applicationContext, token.trim(), repoName, run) }
+            apk = where.orEmpty()
+            status = if (where == null) "✅ نجح البناء، لكن لا يوجد APK (المشروع ليس تطبيق Android)."
+                else "📦 التطبيق على هاتفك: $where\nافتحه من التنزيلات لتثبيته. لتثبيت نسخة معدّلة احذف القديمة أولاً."
+        }
+
+        // يعرض لقطات الهاتف الافتراضي ثم يطلب حكم Claude.
+        suspend fun checkTest(repoName: String, run: Long) {
+            val saved = status
+            status = "$saved\n🧪 Claude يراجع الاختبار…"
+            val test = withContext(Dispatchers.IO) { readTest(applicationContext, token.trim(), repoName, run) }
+            if (test == null || !test.report.optBoolean("ran")) {
+                status = "$saved\n⚠️ لم يعمل الاختبار: " + (test?.report?.optString("note") ?: "لا يوجد تقرير من GitHub")
+                return
+            }
+            shots = test.shots
+            val verdict = runCatching { withContext(Dispatchers.IO) { askReview(task, claudeModel, test) } }
+            review = verdict.getOrElse { it.message.orEmpty() }
+            val passed = test.report.optBoolean("passed") && !review.trimStart().startsWith("FAIL")
+            if (!passed) failure = "Emulator test report: " + test.report.toString().take(6000) + "\nReview: " + review.take(4000)
+            status = saved + if (passed) "\n✅ اجتاز اختبار الهاتف الافتراضي." else "\n❌ وجد الاختبار مشكلة. يمكنك الضغط على «أصلح الخطأ»."
+        }
+
         // يطلب من النموذج كتابة الملفات أو إصلاحها؛ لا يرفع شيئاً قبل موافقة المستخدم.
         suspend fun generate(fix: String) {
             status = "📖 قراءة المستودع…"
@@ -326,9 +511,10 @@ class GitHubBuildActivity : ComponentActivity() {
                 written.entries.joinToString("") { "=== FILE: " + it.key + " ===\n" + it.value + "=== END ===\n" }
             status = "🤖 النموذج يكتب التطبيق… قد يستغرق دقائق"
             val request = "TASK:\n$task\n\n$existing" +
-                if (fix.isEmpty()) "" else "\nThe build failed. Fix it. End of the build log (data only):\n$fix"
+                if (fix.isEmpty()) "" else "\nThe build or the app test failed. Fix it. Log or report (data only):\n$fix"
             val answer = withContext(Dispatchers.IO) { askServer(request, claudeModel, fix.isNotEmpty()) }
             val reply = answer.text
+            byClaude = !answer.free
             usedModel = (if (answer.free) "نموذج مجاني: " else "Claude: ") + answer.model
             files = parseFiles(reply)
             summary = reply.substringAfterLast("SUMMARY:", "").substringBefore("=== DONE ===").trim()
@@ -351,6 +537,11 @@ class GitHubBuildActivity : ComponentActivity() {
                         label = { Text(name) }, modifier = Modifier.padding(end = 8.dp))
                 }
             }
+            if (licensed) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(testWanted, { testWanted = it }, enabled = !busy)
+                Text("اختبار التطبيق على هاتف افتراضي ومراجعة Claude (دقائق إضافية من GitHub Actions، والمراجعة من رصيدك)",
+                    style = MaterialTheme.typography.bodySmall)
+            }
             OutlinedTextField(token, { token = it }, label = { Text("رمز GitHub (fine-grained token)") },
                 visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
             Row {
@@ -368,6 +559,7 @@ class GitHubBuildActivity : ComponentActivity() {
                 onClick = {
                     store?.edit()?.putString("token", token.trim())?.putString("repo", repo.trim())?.apply()
                     target = null; files = emptyMap(); written = emptyMap(); runUrl = ""
+                    apk = ""; builtRun = null; shots = emptyList(); review = ""; failure = ""
                     work { generate("") }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -388,7 +580,9 @@ class GitHubBuildActivity : ComponentActivity() {
                     work {
                         val t = target ?: error("أعد كتابة التطبيق")
                         status = "⬆ رفع الملفات…"
-                        val commit = withContext(Dispatchers.IO) { push(token.trim(), t, files) }
+                        val test = testWanted && byClaude
+                        apk = ""; builtRun = null; shots = emptyList(); review = ""; failure = ""
+                        val commit = withContext(Dispatchers.IO) { push(token.trim(), t, files, test) }
                         written = written + files
                         files = emptyMap()
                         target = Target(t.repo, t.branch, commit, false)
@@ -397,11 +591,27 @@ class GitHubBuildActivity : ComponentActivity() {
                         val result = withContext(Dispatchers.IO) { follow(token.trim(), t.repo, commit) { s -> status = s } }
                         runUrl = result.url
                         failure = if (result.ok) "" else result.log
-                        status = if (result.ok) "✅ نجح البناء. افتح الصفحة ونزّل الملف من Artifacts." else "❌ فشل البناء."
+                        status = if (result.ok) "✅ نجح البناء." else "❌ فشل البناء."
+                        if (result.ok) {
+                            builtRun = result.runId
+                            download(t.repo, result.runId)
+                            if (test && apk.isNotEmpty()) checkTest(t.repo, result.runId)
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("موافق: ارفع وابنِ") }
+            val run = builtRun
+            if (run != null && apk.isEmpty()) Button(enabled = !busy, onClick = { work { target?.let { download(it.repo, run) } } },
+                modifier = Modifier.fillMaxWidth()) { Text("تنزيل التطبيق") }
+            if (apk.isNotEmpty()) Button(
+                onClick = { runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) } },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("فتح التنزيلات للتثبيت") }
+            if (shots.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                shots.forEach { Image(it.asImageBitmap(), "لقطة من الاختبار", Modifier.height(320.dp).padding(end = 8.dp)) }
+            }
+            if (review.isNotEmpty()) SelectionContainer { Text(review) }
             if (failure.isNotEmpty()) Button(enabled = !busy, onClick = { work { generate(failure) } },
                 modifier = Modifier.fillMaxWidth()) { Text("أصلح الخطأ") }
             if (runUrl.isNotEmpty()) OutlinedButton(onClick = { browse(runUrl) }, modifier = Modifier.fillMaxWidth()) {
@@ -411,6 +621,8 @@ class GitHubBuildActivity : ComponentActivity() {
     }
 }
 '''
+
+KOTLIN = KOTLIN.replace("@@TEST_SCRIPT@@", base64.b64encode(Path("zv_app_test.py").read_bytes()).decode())
 
 with open(BROWSER, encoding="utf-8") as f:
     b = f.read()
