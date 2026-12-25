@@ -284,6 +284,54 @@ private fun fetchNowPaymentsBalance(base: String, token: String, onDone: (Result
     }.start()
 }
 
+private fun formatBybitAccount(title: String, o: JSONObject): String {
+    val e = o.optString("error")
+    if (e.isNotEmpty()) return title + ": " + when (e) {
+        "http_403" -> "Bybit رفض الطلب (غالباً بسبب منطقة الخادم أو تقييد IP)"
+        "bybit_10003", "bybit_10004" -> "المفتاح أو السر غير صحيح"
+        "bybit_10005" -> "صلاحيات المفتاح لا تكفي"
+        "bybit_10010" -> "عنوان IP للخادم غير مسموح في المفتاح"
+        "bybit_33004" -> "انتهت صلاحية المفتاح"
+        else -> "تعذّر الجلب ($e)"
+    }
+    val out = StringBuilder(title)
+    if (o.has("totalUsd")) out.append("\nالإجمالي التقريبي: ").append(o.getString("totalUsd")).append(" USD")
+    val arr = o.getJSONArray("coins")
+    if (arr.length() == 0) out.append("\nلا توجد عملات")
+    for (i in 0 until arr.length()) {
+        val c = arr.getJSONObject(i)
+        out.append("\n").append(c.getString("coin")).append(": ").append(c.getString("amount"))
+    }
+    return out.toString()
+}
+
+private fun fetchBybitBalance(base: String, token: String, onDone: (Result<String>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = URL(base.trim().trimEnd('/') + "/api/admin/bybit-balance").openConnection() as HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 70000
+            conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+            conn.disconnect()
+            if (code == 401) error("رمز المشرف غير صحيح")
+            if (code == 429) error("محاولات كثيرة، انتظر دقيقة ثم أعد المحاولة")
+            if (code == 503) error("ADMIN_TOKEN غير مضبوط في الخادم")
+            if (code == 404) error("المسار غير موجود: انشر index.js المحدَّث على الخادم")
+            if (code !in 200..299) error("خطأ من الخادم ($code)")
+            val j = JSONObject(body)
+            if (!j.optBoolean("ok")) {
+                if (j.optString("error") == "no_key") error("أضف BYBIT_API_KEY و BYBIT_API_SECRET في الخادم")
+                error("تعذّر جلب الرصيد")
+            }
+            formatBybitAccount("حساب التمويل (Funding)", j.getJSONObject("funding")) + "\n\n" +
+                formatBybitAccount("الحساب الموحد (Unified)", j.getJSONObject("unified"))
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
+    }.start()
+}
+
 @Composable
 private fun AdminStatsScreen(onClose: () -> Unit) {
     val ctx = LocalContext.current
@@ -334,6 +382,19 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
         fetchNowPaymentsBalance(base, token) { res ->
             npBusy = false
             res.onSuccess { npMsg = it }.onFailure { e -> npMsg = e.message ?: "تعذّر الاتصال بالخادم" }
+        }
+    }
+
+    var bbMsg by remember { mutableStateOf<String?>(null) }
+    var bbBusy by remember { mutableStateOf(false) }
+
+    fun loadBybit() {
+        if (token.isBlank() || bbBusy) return
+        bbBusy = true
+        bbMsg = null
+        fetchBybitBalance(base, token) { res ->
+            bbBusy = false
+            res.onSuccess { bbMsg = it }.onFailure { e -> bbMsg = e.message ?: "تعذّر الاتصال بالخادم" }
         }
     }
 
@@ -408,6 +469,15 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
                 npMsg?.let { Text(it) }
                 Button(onClick = { loadNowPayments() }, enabled = token.isNotBlank() && !npBusy, modifier = Modifier.fillMaxWidth()) {
                     Text(if (npBusy) "جارٍ التحميل…" else "عرض الرصيد")
+                }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("رصيد Bybit", style = MaterialTheme.typography.titleMedium)
+                bbMsg?.let { Text(it) }
+                Button(onClick = { loadBybit() }, enabled = token.isNotBlank() && !bbBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (bbBusy) "جارٍ التحميل…" else "عرض الرصيد")
                 }
             }
         }
