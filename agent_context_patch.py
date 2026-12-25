@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AGENT CONTEXT V1: الوكيل يفتح الورشة/المتصفح/صانع الفيديو حسب سياق المحادثة.
-يُشغَّل بعد browser_chat_patch.py. آمن لإعادة التشغيل.
+يُشغَّل بعد model_notice_patch.py (يضيف ذاكرة المحادثة) و browser_chat_patch.py. آمن لإعادة التشغيل.
 ZV_SKIP_INDEX=1 لا يلمس index.js (في CI)."""
 import glob, os, sys
 
@@ -61,13 +61,11 @@ if os.path.isdir("app/src/main/java"):
     p = one("AgentRunner.kt")
     s = read(p)
     if MARK not in s:
-        s = swap(s, "suspend fun run(context: Context, goal: String, lang: String, host: AgentHost): String {",
-                 "/* ZV-AGENT-CTX V1 */\n    suspend fun run(context: Context, goal: String, lang: String, host: AgentHost, history: List<Pair<String, String>> = emptyList()): String {")
-        s = swap(s, 'val msgs = mutableListOf("user" to goal)', 'val msgs = (history + ("user" to goal)).toMutableList()')
         s = swap(s, '            "open_lab" -> openLab(ctx, args.optString("lab"))\n',
                  '            "open_lab" -> openLab(ctx, args.optString("lab"))\n'
                  '            "guide_web" -> guideWeb(ctx, args.optString("url"), args.optString("goal"))\n')
-        s = swap(s, "    private fun openApp(ctx: Context, name: String): String {", r'''    private fun guideWeb(ctx: Context, url: String, goal: String): String {
+        s = swap(s, "    private fun openApp(ctx: Context, name: String): String {", r'''    /* ZV-AGENT-CTX V1 */
+    private fun guideWeb(ctx: Context, url: String, goal: String): String {
         if (!url.startsWith("https://")) return json(false, "url must start with https://")
         ctx.startActivity(
             Intent(ctx, com.zevorix.assistant.BrowserActivity::class.java)
@@ -79,28 +77,6 @@ if os.path.isdir("app/src/main/java"):
     }
 
     private fun openApp(ctx: Context, name: String): String {''')
-        PENDING[p] = s
-
-    p = one("MainViewModel.kt") if False else "app/src/main/java/com/zevorix/assistant/viewmodel/MainViewModel.kt"
-    s = read(p)
-    if MARK not in s:
-        head = "    private suspend fun runAgent(text: String, lang: AppLanguage, speak: Boolean) {\n"
-        s = swap(s, head, head + r'''        /* ZV-AGENT-CTX V1: آخر رسائل المحادثة حتى يفهم الوكيل السياق (أدوار متناوبة، تبدأ بالمستخدم). */
-        val zvHistory = mutableListOf<Pair<String, String>>()
-        repository.messages.value.dropLastWhile { it.isUser }.takeLast(8)
-            .dropWhile { !it.isUser }
-            .forEach { m ->
-                val role = if (m.isUser) "user" else "assistant"
-                val body = m.text.take(1200)
-                if (body.isBlank()) return@forEach
-                if (zvHistory.lastOrNull()?.first == role) {
-                    zvHistory[zvHistory.lastIndex] = role to (zvHistory.last().second + "\n" + body)
-                } else zvHistory.add(role to body)
-            }
-        if (zvHistory.lastOrNull()?.first == "user") zvHistory.removeAt(zvHistory.lastIndex)
-''')
-        s = swap(s, 'if (lang == AppLanguage.ENGLISH) "en" else "ar", host\n            )',
-                 'if (lang == AppLanguage.ENGLISH) "en" else "ar", host, zvHistory\n            )')
         PENDING[p] = s
 
     p = one("BrowserActivity.kt")
