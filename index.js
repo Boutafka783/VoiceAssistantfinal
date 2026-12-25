@@ -731,7 +731,7 @@ app.get('/api/admin/openrouter-credits', async (req, res) => {
 
 // ----------------------------------------------------------------------------
 // BYBIT_BALANCE_V1 — GET /api/admin/bybit-balance   header "Authorization: Bearer <ADMIN_TOKEN>"
-// Read-only Funding + Unified balances. Use a Read-Only Bybit key; key and secret never leave the server.
+// Read-only Funding + Unified + Earn balances (Earn needs the "Earn" key permission). Use a Read-Only Bybit key; key and secret never leave the server.
 // Env: BYBIT_API_KEY, BYBIT_API_SECRET, optional BYBIT_BASE_URL (default https://api.bybit.com).
 // ----------------------------------------------------------------------------
 async function bybitGet(path, query, key, secret) {
@@ -766,16 +766,21 @@ app.get('/api/admin/bybit-balance', async (req, res) => {
         const nonZero = list => (list || [])
             .map(c => ({ coin: c.coin, amount: String(c.walletBalance || '0') }))
             .filter(c => Number(c.amount) !== 0);
-        // Each account is fetched on its own, so one failure does not hide the other.
-        const [funding, unified] = await Promise.all([
+        const earn = category => bybitGet('/v5/earn/position', 'category=' + category, key, secret)
+            .then(x => ({ coins: nonZero((x.list || []).map(p => ({ coin: p.coin, walletBalance: p.amount }))) }))
+            .catch(e => ({ error: e.message }));
+        // Each account is fetched on its own, so one failure does not hide the others.
+        const [funding, unified, earnFlexible, earnOnChain] = await Promise.all([
             bybitGet('/v5/asset/transfer/query-account-coins-balance', 'accountType=FUND', key, secret)
                 .then(x => ({ coins: nonZero(x.balance) }))
                 .catch(e => ({ error: e.message })),
             bybitGet('/v5/account/wallet-balance', 'accountType=UNIFIED', key, secret)
                 .then(x => { const a = (x.list || [])[0] || {}; return { totalUsd: String(a.totalEquity || '0'), coins: nonZero(a.coin) }; })
-                .catch(e => ({ error: e.message }))
+                .catch(e => ({ error: e.message })),
+            earn('FlexibleSaving'),
+            earn('OnChain')
         ]);
-        res.json({ ok: true, funding, unified });
+        res.json({ ok: true, funding, unified, earnFlexible, earnOnChain });
     } catch (e) {
         console.warn('[admin] bybit-balance failed:', e.message);
         res.status(500).json({ ok: false });

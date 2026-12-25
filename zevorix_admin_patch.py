@@ -292,7 +292,9 @@ private fun fetchBybitBalance(base: String, token: String, onDone: (Result<Strin
                 error("تعذّر جلب الرصيد")
             }
             formatBybitAccount("حساب التمويل (Funding)", j.getJSONObject("funding")) + "\n\n" +
-                formatBybitAccount("الحساب الموحد (Unified)", j.getJSONObject("unified"))
+                formatBybitAccount("الحساب الموحد (Unified)", j.getJSONObject("unified")) + "\n\n" +
+                formatBybitAccount("Earn المرن (Flexible)", j.getJSONObject("earnFlexible")) + "\n\n" +
+                formatBybitAccount("Earn على السلسلة (On-Chain)", j.getJSONObject("earnOnChain"))
         }
         Handler(Looper.getMainLooper()).post { onDone(r) }
     }.start()
