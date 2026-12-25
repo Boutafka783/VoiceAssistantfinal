@@ -1074,6 +1074,11 @@ jobs:
           [ -f browser_agent_patch.py ] || { echo "❌ ERROR: browser_agent_patch.py not found in repo root!"; exit 1; }
           python browser_agent_patch.py
 
+      - name: Apply GitHub Build patch (build apps on the user GitHub from the browser)
+        run: |
+          [ -f github_build_patch.py ] || { echo "❌ ERROR: github_build_patch.py not found in repo root!"; exit 1; }
+          python github_build_patch.py
+
       - name: Google Play compliance pass (final)
         run: python setup.py --play-final .
 
