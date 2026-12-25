@@ -137,7 +137,7 @@ object SiteDeployClient {
             val filesJson = JSONObject()
             for ((k, v) in files) filesJson.put(k, v)
             val body = JSONObject()
-                .put("licenseKey", FREE_MODE_KEY)
+                .put("licenseKey", com.zevorix.assistant.data.LicenseManager.getBackendKey().ifEmpty { FREE_MODE_KEY })
                 .put("deviceId", deviceId)
                 .put("provider", provider)
                 .put("appId", appId)
@@ -308,6 +308,7 @@ SCREEN_FUNCS = r'''    // WEBSITE_PATCH_V1 -------------------------------------
         f.code == "NET_TIMEOUT" -> tr("تعذّر النشر: السيرفر لم يرد في الوقت المناسب", "Could not publish: the server did not answer in time")
         f.code == "NET_ERROR" -> tr("تعذّر الاتصال بالسيرفر", "Could not reach the server")
         f.code == "OUT_OF_MEMORY" -> tr("ذاكرة الجهاز غير كافية لهذا الطلب", "Not enough device memory for this request")
+        f.code == "PAYMENT_REQUIRED" && f.message.isNotBlank() -> f.message
         f.code.startsWith("INSUFFICIENT") || f.code == "PAYMENT_REQUIRED" -> tr("تعذّر النشر: الرصيد غير كافٍ", "Could not publish: not enough credits")
         else -> tr("خطأ من السيرفر: ", "Server error: ") + f.code
     }
