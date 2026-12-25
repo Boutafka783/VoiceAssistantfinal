@@ -518,6 +518,7 @@ print(f"  workshop agent: {sites}")
 W = "com.zevorix.assistant.data.PremiumMode.workshop"
 sub(ROOT / "MechSimulatorActivity.kt", r'(\.url\("\$base/api/ai/circuit"\)\s*\.post\()body\.toString\(\)',
     r"\1" + W + "(body).toString()", "mech workshop")
-sub(ROOT / "service/AppBuilderClient.kt", r"(private fun postJson\(baseUrl: String, path: String, body: JSONObject, readTimeoutMs: Int\): Reply \{\n)",
-    r'\1        if (path == "/api/ai/chat") ' + W + "(body)\n", "app builder")
+if (ROOT / "service/AppBuilderClient.kt").exists():
+    sub(ROOT / "service/AppBuilderClient.kt", r"(private fun postJson\(baseUrl: String, path: String, body: JSONObject, readTimeoutMs: Int\): Reply \{\n)",
+        r'\1        if (path == "/api/ai/chat") ' + W + "(body)\n", "app builder")
 print(f">> Premium mode added ({total} chat request sites).")

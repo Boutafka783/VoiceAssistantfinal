@@ -260,7 +260,13 @@ DIALOG = r'''        // ZV-AGENT-UI V1: the agent asks before an expensive actio
 p_screen = find_one("MainScreen.kt", "ui")
 s = read(p_screen)
 if MARK not in s:
-    s = replace_once(s, "                                // APP_BUILDER_MENU_V1\n", MENU_ITEM + "                                // APP_BUILDER_MENU_V1\n", "MainScreen menu (APP_BUILDER_MENU_V1)")
+    # قبل عنصر Video Studio (ورشة صنع التطبيقات حُذفت من البناء)
+    _k = s.find("VideoStudioActivity::class.java")
+    _i = s.rfind("DropdownMenuItem(", 0, _k)
+    if _k < 0 or _i < 0:
+        sys.exit("agent_ui_patch: Video Studio menu item not found in MainScreen.kt")
+    _i = s.rfind("\n", 0, _i) + 1
+    s = s[:_i] + MENU_ITEM + s[_i:]
     s = replace_once(
         s,
         "        val paymentOnForSheet by com.zevorix.assistant.data.PaymentConfigManager.isPaymentEnabled.collectAsStateWithLifecycle()\n",
