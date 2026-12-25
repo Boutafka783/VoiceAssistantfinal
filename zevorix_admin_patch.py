@@ -250,6 +250,40 @@ private fun fetchOpenRouterCredits(base: String, token: String, onDone: (Result<
     }.start()
 }
 
+private fun fetchNowPaymentsBalance(base: String, token: String, onDone: (Result<String>) -> Unit) {
+    Thread {
+        val r = runCatching {
+            val conn = URL(base.trim().trimEnd('/') + "/api/admin/nowpayments-balance").openConnection() as HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 70000
+            conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+            conn.disconnect()
+            if (code == 401) error("رمز المشرف غير صحيح")
+            if (code == 429) error("محاولات كثيرة، انتظر دقيقة ثم أعد المحاولة")
+            if (code == 503) error("ADMIN_TOKEN غير مضبوط في الخادم")
+            if (code == 404) error("المسار غير موجود: انشر index.js المحدَّث على الخادم")
+            if (code !in 200..299) error("خطأ من الخادم ($code)")
+            val j = JSONObject(body)
+            if (!j.optBoolean("ok")) when (val e = j.optString("error")) {
+                "no_key" -> error("لا يوجد NOWPAYMENTS_API_KEY في الخادم")
+                "key_rejected" -> error("مفتاح NOWPayments مرفوض")
+                else -> error("تعذّر جلب الرصيد ($e)")
+            }
+            val arr = j.getJSONArray("balances")
+            fun num(v: Double) = java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString()
+            if (arr.length() == 0) "الرصيد: 0" else (0 until arr.length()).joinToString("\n") { i ->
+                val b = arr.getJSONObject(i)
+                val pending = b.getDouble("pending")
+                b.getString("currency").uppercase(java.util.Locale.US) + ": " + num(b.getDouble("amount")) +
+                    (if (pending != 0.0) " (معلّق: " + num(pending) + ")" else "")
+            }
+        }
+        Handler(Looper.getMainLooper()).post { onDone(r) }
+    }.start()
+}
+
 @Composable
 private fun AdminStatsScreen(onClose: () -> Unit) {
     val ctx = LocalContext.current
@@ -287,6 +321,19 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
         fetchOpenRouterCredits(base, token) { res ->
             orBusy = false
             res.onSuccess { orMsg = it }.onFailure { e -> orMsg = e.message ?: "تعذّر الاتصال بالخادم" }
+        }
+    }
+
+    var npMsg by remember { mutableStateOf<String?>(null) }
+    var npBusy by remember { mutableStateOf(false) }
+
+    fun loadNowPayments() {
+        if (token.isBlank() || npBusy) return
+        npBusy = true
+        npMsg = null
+        fetchNowPaymentsBalance(base, token) { res ->
+            npBusy = false
+            res.onSuccess { npMsg = it }.onFailure { e -> npMsg = e.message ?: "تعذّر الاتصال بالخادم" }
         }
     }
 
@@ -353,6 +400,15 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("إضافة رصيد (موقع OpenRouter)") }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("رصيد NOWPayments", style = MaterialTheme.typography.titleMedium)
+                npMsg?.let { Text(it) }
+                Button(onClick = { loadNowPayments() }, enabled = token.isNotBlank() && !npBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (npBusy) "جارٍ التحميل…" else "عرض الرصيد")
+                }
             }
         }
         errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
