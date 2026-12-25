@@ -271,6 +271,23 @@ private fun formatBybitAccount(title: String, o: JSONObject): String {
     return out.toString()
 }
 
+// USDT summed over every account (NOWPayments pays out in USDT). No price conversion.
+private fun bybitUsdtTotal(j: JSONObject): String {
+    var sum = java.math.BigDecimal.ZERO
+    var partial = false
+    for (name in listOf("funding", "unified", "earnFlexible", "earnOnChain")) {
+        val o = j.getJSONObject(name)
+        val arr = o.optJSONArray("coins")
+        if (arr == null) { partial = true; continue }
+        for (i in 0 until arr.length()) {
+            val c = arr.getJSONObject(i)
+            if (c.getString("coin") == "USDT") sum = sum.add(java.math.BigDecimal(c.getString("amount")))
+        }
+    }
+    val text = "إجمالي USDT: " + sum.setScale(4, java.math.RoundingMode.DOWN).toPlainString()
+    return if (partial) text + "\n(ناقص: تعذّر جلب بعض الحسابات)" else text
+}
+
 private fun fetchBybitBalance(base: String, token: String, onDone: (Result<String>) -> Unit) {
     Thread {
         val r = runCatching {
@@ -291,7 +308,8 @@ private fun fetchBybitBalance(base: String, token: String, onDone: (Result<Strin
                 if (j.optString("error") == "no_key") error("أضف BYBIT_API_KEY و BYBIT_API_SECRET في الخادم")
                 error("تعذّر جلب الرصيد")
             }
-            formatBybitAccount("حساب التمويل (Funding)", j.getJSONObject("funding")) + "\n\n" +
+            bybitUsdtTotal(j) + "\n\n" +
+                formatBybitAccount("حساب التمويل (Funding)", j.getJSONObject("funding")) + "\n\n" +
                 formatBybitAccount("الحساب الموحد (Unified)", j.getJSONObject("unified")) + "\n\n" +
                 formatBybitAccount("Earn المرن (Flexible)", j.getJSONObject("earnFlexible")) + "\n\n" +
                 formatBybitAccount("Earn على السلسلة (On-Chain)", j.getJSONObject("earnOnChain"))
