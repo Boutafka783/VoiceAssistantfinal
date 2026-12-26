@@ -39,25 +39,25 @@ def main():
     private fun enterTalkAudio() {
         val am = audio ?: return
         if (talkAudio) return
+        // Headphones or Bluetooth connected: keep the normal media path (always audible there, and little echo).
+        val external = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+        if (external) return
         talkAudio = true
         try {
             am.mode = AudioManager.MODE_IN_COMMUNICATION
-            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val headset = outputs.any {
-                it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ||
-                    it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-            }
-            if (!headset) {
-                if (android.os.Build.VERSION.SDK_INT >= 31) {
-                    am.availableCommunicationDevices
-                        .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                        ?.let { am.setCommunicationDevice(it) }
-                } else {
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = true
-                }
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                am.availableCommunicationDevices
+                    .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?.let { am.setCommunicationDevice(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
             }
         } catch (_: Exception) { }
     }
@@ -96,13 +96,13 @@ def main():
             "                    _state.update { it.copy(status = LiveStatus.IDLE) }\n", ENGINE)
     # الصوت البشري وصوت الهاتف على مسار الاتصال
     s = rep(s, "            human.speak(text, _state.value.voiceId, false,\n",
-            "            human.voiceCall = true\n"
+            "            human.voiceCall = talkAudio\n"
             "            human.speak(text, _state.value.voiceId, false,\n", ENGINE)
     s = rep(s, "        tts.setLanguage(AppLanguage.detect(text).locale)\n",
             "        tts.setLanguage(AppLanguage.detect(text).locale)\n"
             "        tts.setAudioAttributes(\n"
             "            android.media.AudioAttributes.Builder()\n"
-            "                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)\n"
+            "                .setUsage(if (talkAudio) android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION else android.media.AudioAttributes.USAGE_ASSISTANT)\n"
             "                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)\n"
             "                .build()\n"
             "        )\n", ENGINE)

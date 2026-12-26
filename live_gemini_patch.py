@@ -39,7 +39,7 @@ import org.json.JSONObject
  * Speaker: PCM 24 kHz played as it arrives, dropped at once on "interrupted".
  * All [Listener] calls arrive on the main thread, and none arrive after [close].
  */
-class GeminiLiveSession(context: Context, private val listener: Listener) {
+class GeminiLiveSession(context: Context, private val callAudio: Boolean, private val listener: Listener) {
 
     interface Listener {
         fun onReady()
@@ -181,7 +181,8 @@ class GeminiLiveSession(context: Context, private val listener: Listener) {
     private fun hasHeadset(): Boolean =
         app.getSystemService(AudioManager::class.java)?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any {
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         } == true
 
     @SuppressLint("MissingPermission")
@@ -230,7 +231,7 @@ class GeminiLiveSession(context: Context, private val listener: Listener) {
             val min = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val t = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(if (callAudio) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -309,7 +310,7 @@ ENGINE_METHODS = r'''    // ----------------------------------------------------
         var pendingFirst = firstQuery
         var session: GeminiLiveSession? = null
         fun current() = active && session != null && session === live
-        val created = GeminiLiveSession(app, object : GeminiLiveSession.Listener {
+        val created = GeminiLiveSession(app, talkAudio, object : GeminiLiveSession.Listener {
             override fun onReady() {
                 if (!current()) return
                 lastActivity = android.os.SystemClock.elapsedRealtime()
