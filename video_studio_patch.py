@@ -131,6 +131,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -171,6 +172,7 @@ import com.zevorix.assistant.service.VideoReadyBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -205,7 +207,8 @@ private val TEXT_COLORS = listOf(
 private val SPEED_OPTIONS = listOf(0.5f, 1.0f, 1.5f, 2.0f)
 
 // ── Merge model ──
-private class MergeClip(val uri: Uri, val name: String, val durationMs: Long)
+private class MergeClip(val uri: Uri, val name: String, val durationMs: Long,
+    val startMs: Long = 0L, val endMs: Long = androidx.media3.common.C.TIME_END_OF_SOURCE)
 
 private val MERGE_SIZES = listOf("16:9", "9:16", "1:1")
 
@@ -320,7 +323,10 @@ fun VideoStudioScreen(
 
     var showCreate by remember { mutableStateOf(false) }
     var showStoryboard by remember { mutableStateOf(false) }
-    val story = remember { Story() }
+    val story = remember { loadStory(context) }
+    LaunchedEffect(story) {
+        snapshotFlow { storyJson(story) }.conflate().collect { json -> withContext(Dispatchers.IO) { saveStory(context, json) } }
+    }
 
     // Merge state
     val mergeClips = remember { mutableStateListOf<MergeClip>() }
@@ -740,11 +746,10 @@ fun VideoStudioScreen(
             quality = aiQuality,
             seconds = aiSeconds.toInt(),
             onDismiss = { showStoryboard = false },
-            onMerge = { uris ->
+            onMerge = { done ->
                 mergeClips.clear()
-                uris.forEachIndexed { i, uri ->
-                    mergeClips.add(MergeClip(uri, "مشهد " + (i + 1), mediaDurationMs(context, uri)))
-                }
+                done.forEachIndexed { i, shot -> mergeClips.add(shotClip(context, shot, i + 1)) }
+                mergeSize = story.aspect
                 showStoryboard = false
                 showMergeDialog = true
             }
@@ -1387,14 +1392,96 @@ private class Shot(startImage: Uri? = null) {
     var prompt by mutableStateOf("")
     var image by mutableStateOf(startImage)
     var video by mutableStateOf<Uri?>(null)
+    var trimStart by mutableFloatStateOf(0f)
+    var trimEnd by mutableFloatStateOf(1f)
     var camera by mutableStateOf("")
+    var endImage by mutableStateOf<Uri?>(null)
 }
 
 private class Story {
     var idea by mutableStateOf("")
-    var hero by mutableStateOf<Uri?>(null)
+    val refs = mutableStateListOf<Uri>()
+    var aspect by mutableStateOf("9:16")
     var heroLook by mutableStateOf("")
     val shots = mutableStateListOf(Shot())
+}
+
+// ── Project persistence: media lives in filesDir (cacheDir can be wiped), text in project.json ──
+private fun storyDir(context: Context) = File(context.filesDir, "storyboard").apply { mkdirs() }
+
+/** Moves our own cache files (fast), copies picked content. Returns the original uri if that fails. */
+private fun keep(context: Context, uri: Uri): Uri = try {
+    val dir = storyDir(context)
+    val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(context.contentResolver.getType(uri))
+        ?: uri.lastPathSegment.orEmpty().substringAfterLast('.', "bin")
+    val out = File(dir, java.util.UUID.randomUUID().toString() + "." + ext)
+    val own = if (uri.scheme == "file") File(uri.path!!) else null
+    if (own?.parentFile == dir) uri
+    else if (own != null && own.parentFile == context.cacheDir && own.renameTo(out)) Uri.fromFile(out)
+    else {
+        context.contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { i.copyTo(it) } }
+        Uri.fromFile(out)
+    }
+} catch (e: Exception) {
+    uri
+}
+
+private fun storyJson(story: Story): String {
+    fun name(uri: Uri?) = uri?.lastPathSegment.orEmpty()
+    val shots = org.json.JSONArray()
+    story.shots.forEach {
+        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera)
+            .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
+            .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
+    }
+    return JSONObject().put("idea", story.idea).put("look", story.heroLook).put("aspect", story.aspect)
+        .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots).toString()
+}
+
+private fun saveStory(context: Context, json: String) {
+    try {
+        val tmp = File(storyDir(context), "project.tmp")
+        tmp.writeText(json)
+        tmp.renameTo(File(storyDir(context), "project.json"))
+    } catch (e: java.io.IOException) {
+        android.util.Log.w("Storyboard", "save failed", e)
+    }
+}
+
+private fun loadStory(context: Context): Story {
+    val story = Story()
+    val dir = storyDir(context)
+    val saved = File(dir, "project.json")
+    if (!saved.exists()) return story
+    try {
+        val json = JSONObject(saved.readText())
+        fun uri(name: String) = File(dir, name).takeIf { name.isNotEmpty() && it.isFile }?.let { Uri.fromFile(it) }
+        story.idea = json.optString("idea")
+        story.heroLook = json.optString("look")
+        story.aspect = json.optString("aspect", "9:16")
+        val refs = json.getJSONArray("refs")
+        for (i in 0 until refs.length()) uri(refs.getString(i))?.let { story.refs.add(it) }
+        val shots = json.getJSONArray("shots")
+        if (shots.length() > 0) story.shots.clear()
+        for (i in 0 until shots.length()) {
+            val s = shots.getJSONObject(i)
+            story.shots.add(Shot(uri(s.optString("image"))).apply {
+                prompt = s.optString("prompt")
+                camera = s.optString("camera")
+                endImage = uri(s.optString("end"))
+                video = uri(s.optString("video"))
+                trimStart = s.optDouble("in", 0.0).toFloat()
+                trimEnd = s.optDouble("out", 1.0).toFloat()
+            })
+        }
+        // Remove media that the project no longer uses.
+        val used = (story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video) })
+            .mapNotNull { it.lastPathSegment }.toSet()
+        dir.listFiles()?.filter { it.name != "project.json" && it.name !in used }?.forEach { it.delete() }
+    } catch (e: org.json.JSONException) {
+        saved.renameTo(File(dir, "project.broken"))
+    }
+    return story
 }
 
 /** Camera moves are words added to the prompt: label to text. */
@@ -1459,13 +1546,88 @@ private suspend fun lastFrame(context: Context, video: Uri): Uri? = withContext(
     }
 }
 
+private fun clipped(uri: Uri, startMs: Long, endMs: Long): MediaItem = MediaItem.Builder().setUri(uri)
+    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+        .setStartPositionMs(startMs).setEndPositionMs(endMs).build())
+    .build()
+
+/** A clip with its trim applied; an untouched or unreadable clip is used whole. */
+private fun shotClip(context: Context, shot: Shot, number: Int): MergeClip {
+    val uri = shot.video!!
+    val total = mediaDurationMs(context, uri)
+    val start = (total * shot.trimStart).toLong()
+    val end = if (shot.trimEnd >= 1f || total <= 0L) androidx.media3.common.C.TIME_END_OF_SOURCE else (total * shot.trimEnd).toLong()
+    val length = (if (end == androidx.media3.common.C.TIME_END_OF_SOURCE) total else end) - start
+    return MergeClip(uri, "مشهد " + number, length, start, end)
+}
+
+@Composable
+private fun Thumbnail(video: Uri, selected: Boolean, label: String, onClick: () -> Unit) {
+    val context = LocalContext.current
+    val picture by produceState<android.graphics.Bitmap?>(null, video) {
+        value = withContext(Dispatchers.IO) {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(context, video)
+                r.getFrameAtTime(0)?.let { android.graphics.Bitmap.createScaledBitmap(it, 160, 160 * it.height / it.width, true) }
+            } catch (e: Exception) {
+                null
+            } finally {
+                r.release()
+            }
+        }
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable(onClick = onClick)) {
+        Box(Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)).background(Color.DarkGray)
+            .border(2.dp, if (selected) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(8.dp))) {
+            picture?.let {
+                androidx.compose.foundation.Image(it.asImageBitmap(), label, Modifier.fillMaxSize(),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+            }
+        }
+        Text(label, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun ClipEditor(shot: Shot) {
+    val context = LocalContext.current
+    val video = shot.video ?: return
+    val total = remember(video) { mediaDurationMs(context, video) }
+    val player = remember(video) { ExoPlayer.Builder(context).build().apply { repeatMode = Player.REPEAT_MODE_ONE } }
+    var range by remember(shot, video) { mutableStateOf(shot.trimStart..shot.trimEnd) }
+    DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(player, shot.trimStart, shot.trimEnd) {
+        if (total > 0L) {
+            player.setMediaItem(clipped(video, (total * shot.trimStart).toLong(), (total * shot.trimEnd).toLong()))
+            player.prepare()
+        }
+    }
+    key(player) {
+        AndroidView(factory = { PlayerView(it).apply { this.player = player } }, modifier = Modifier.fillMaxWidth().height(220.dp))
+    }
+    RangeSlider(
+        value = range,
+        onValueChange = { range = it },
+        onValueChangeFinished = {
+            // Keep at least half a second.
+            if ((range.endInclusive - range.start) * total >= 500f) {
+                shot.trimStart = range.start
+                shot.trimEnd = range.endInclusive
+            } else range = shot.trimStart..shot.trimEnd
+        }
+    )
+    Text(formatMs((total * range.start).toLong()) + " - " + formatMs((total * range.endInclusive).toLong()))
+}
+
 @Composable
 private fun StoryboardDialog(
     story: Story,
     quality: String,
     seconds: Int,
     onDismiss: () -> Unit,
-    onMerge: (List<Uri>) -> Unit
+    onMerge: (List<Shot>) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1478,9 +1640,19 @@ private fun StoryboardDialog(
     var count by remember { mutableIntStateOf(4) }
     var estimate by remember { mutableStateOf<String?>(null) }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) picking?.image = uri
+        val shot = picking
+        if (uri != null && shot != null) scope.launch { shot.image = withContext(Dispatchers.IO) { keep(context, uri) } }
     }
-    val pickHero = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { story.hero = it }
+    val pickRefs = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) { scope.launch {
+            val kept = withContext(Dispatchers.IO) { uris.take(3).map { keep(context, it) } }
+            story.refs.clear(); story.refs.addAll(kept)
+        } }
+    }
+    val pickEnd = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val shot = picking
+        if (uri != null && shot != null) scope.launch { shot.endImage = withContext(Dispatchers.IO) { keep(context, uri) } }
+    }
     val idle = busy == null && !working
     val missing = shots.filter { it.video == null }
 
@@ -1488,13 +1660,16 @@ private fun StoryboardDialog(
         busy = shot
         error = ""
         val prompt = shotPrompt(story, shot)
-        val picture = shot.image ?: story.hero
-        if (picture != null) {
-            val (uri, message) = createFromRefs(context, prompt, picture, null, quality, seconds)
-            if (uri != null) shot.video = uri else error = message
+        // A start frame wins over the references: providers do not reliably accept both.
+        val refs = if (shot.image == null) story.refs.toList() else emptyList()
+        if (shot.endImage != null && shot.image == null) {
+            error = "أضف صورة البداية مع صورة النهاية"
+        } else if (shot.image != null || refs.isNotEmpty()) {
+            val (uri, message) = createFromRefs(context, prompt, shot.image, null, quality, seconds, story.aspect, refs, shot.endImage)
+            if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f } else error = message
         } else {
-            when (val result = requestAiVideo(context, prompt, quality, seconds, null)) {
-                is AiVideoResult.Ready -> shot.video = result.uri
+            when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect)) {
+                is AiVideoResult.Ready -> { shot.video = keep(context, result.uri); shot.trimStart = 0f; shot.trimEnd = 1f }
                 is AiVideoResult.Failed -> error = result.message
             }
         }
@@ -1529,7 +1704,7 @@ private fun StoryboardDialog(
                 if (stop || !make(shot)) { ok = false; break }
             }
             working = false
-            val done = shots.mapNotNull { it.video }
+            val done = shots.filter { it.video != null }
             if (ok && done.size >= 2) onMerge(done)
         }
     }
@@ -1552,6 +1727,24 @@ private fun StoryboardDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                var selected by remember { mutableStateOf<Shot?>(null) }
+                val ready = shots.filter { it.video != null }
+                if (ready.isNotEmpty()) {
+                    Text("الخط الزمني", fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ready.forEach { s ->
+                            Thumbnail(s.video!!, selected === s, "مشهد " + (shots.indexOf(s) + 1)) { selected = if (selected === s) null else s }
+                        }
+                    }
+                    selected?.takeIf { it.video != null && it in shots }?.let { s ->
+                        ClipEditor(s)
+                        Row {
+                            val at = shots.indexOf(s)
+                            TextButton(enabled = idle && at > 0, onClick = { shots.add(at - 1, shots.removeAt(at)) }) { Text("قدّم") }
+                            TextButton(enabled = idle && at < shots.size - 1, onClick = { shots.add(at + 1, shots.removeAt(at)) }) { Text("أخّر") }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = story.idea, onValueChange = { story.idea = it.take(1000) }, enabled = idle,
                     label = { Text("فكرة الفيديو (للمخرج)") }, modifier = Modifier.fillMaxWidth()
@@ -1562,8 +1755,16 @@ private fun StoryboardDialog(
                     }
                     TextButton(enabled = idle && story.idea.trim().length >= 3, onClick = { direct() }) { Text("قسّم") }
                 }
-                TextButton(enabled = idle, onClick = { pickHero.launch("image/*") }) {
-                    Text(if (story.hero == null) "صورة الشخصية" else "صورة الشخصية ✓")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("9:16", "16:9").forEach { a ->
+                        FilterChip(selected = story.aspect == a, enabled = idle, onClick = { story.aspect = a }, label = { Text(a) })
+                    }
+                }
+                Row {
+                    TextButton(enabled = idle, onClick = { pickRefs.launch("image/*") }) {
+                        Text("صور مرجعية (" + story.refs.size + "/3)")
+                    }
+                    if (story.refs.isNotEmpty()) TextButton(enabled = idle, onClick = { story.refs.clear() }) { Text("مسح") }
                 }
                 OutlinedTextField(
                     value = story.heroLook, onValueChange = { story.heroLook = it.take(150) }, enabled = idle,
@@ -1589,7 +1790,10 @@ private fun StoryboardDialog(
                     }
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         TextButton(enabled = idle, onClick = { picking = shot; pickImage.launch("image/*") }) {
-                            Text(if (shot.image == null) "صورة" else "صورة ✓")
+                            Text(if (shot.image == null) "البداية" else "البداية ✓")
+                        }
+                        TextButton(enabled = idle, onClick = { picking = shot; pickEnd.launch("image/*") }) {
+                            Text(if (shot.endImage == null) "النهاية" else "النهاية ✓")
                         }
                         TextButton(enabled = idle && shot.prompt.trim().length >= 3, onClick = { generate(shot) }) {
                             Text(if (shot.video == null) "ولّد" else "أعد التوليد")
@@ -1597,7 +1801,7 @@ private fun StoryboardDialog(
                         TextButton(enabled = idle && shot.video != null, onClick = {
                             scope.launch {
                                 val frame = lastFrame(context, shot.video!!)
-                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(frame))
+                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(keep(context, frame)))
                                 else error = "تعذر أخذ آخر إطار"
                             }
                         }) { Text("مدّد") }
@@ -1609,6 +1813,14 @@ private fun StoryboardDialog(
                     if (busy === shot) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 OutlinedButton(enabled = idle, onClick = { shots.add(Shot()) }) { Text("+ مشهد") }
+                var confirmNew by remember { mutableStateOf(false) }
+                TextButton(enabled = idle, onClick = {
+                    if (confirmNew) {
+                        story.idea = ""; story.heroLook = ""; story.refs.clear()
+                        shots.clear(); shots.add(Shot())
+                    }
+                    confirmNew = !confirmNew
+                }) { Text(if (confirmNew) "اضغط مرة أخرى لمسح المشروع" else "مشروع جديد") }
                 Button(
                     enabled = idle && missing.isNotEmpty() && missing.all { it.prompt.trim().length >= 3 },
                     onClick = {
@@ -1628,7 +1840,7 @@ private fun StoryboardDialog(
             }
         },
         confirmButton = {
-            val done = shots.mapNotNull { it.video }
+            val done = shots.filter { it.video != null }
             TextButton(enabled = idle && done.size >= 2, onClick = { onMerge(done) }) {
                 Text("دمج المشاهد (" + done.size + ")")
             }
@@ -1704,7 +1916,8 @@ private fun download(context: Context, url: String, suffix: String): Uri {
     return Uri.fromFile(out)
 }
 
-private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?, quality: String = "", seconds: Int = 0): Pair<Uri?, String> {
+private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?, quality: String = "", seconds: Int = 0,
+    aspect: String = "", refs: List<Uri> = emptyList(), lastFrame: Uri? = null): Pair<Uri?, String> {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
     val device = studioDeviceId(context)
     return try {
@@ -1721,11 +1934,16 @@ private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?
                     if (uri == null) return
                     val file = File.createTempFile("ref_", null, context.cacheDir).also { temps.add(it) }
                     context.contentResolver.openInputStream(uri)!!.use { i -> file.outputStream().use { i.copyTo(it) } }
-                    val mime = context.contentResolver.getType(uri) ?: fallback
+                    val mime = context.contentResolver.getType(uri)
+                        ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(uri.lastPathSegment.orEmpty().substringAfterLast('.'))
+                        ?: fallback
                     form.addFormDataPart(field, field, file.asRequestBody(mime.toMediaType()))
                 }
                 attach("image", image, "image/jpeg")
                 attach("audio", audio, "audio/mpeg")
+                attach("lastFrame", lastFrame, "image/jpeg")
+                refs.forEach { attach("ref", it, "image/jpeg") }
+                if (aspect.isNotEmpty()) form.addFormDataPart("aspectRatio", aspect)
                 val failed = startJob(Request.Builder().url(videoApiUrl("generate-video-ref")).post(form.build()).build())
                 if (failed != null) return@withContext null to failed
             } finally {
@@ -1854,7 +2072,8 @@ private suspend fun startAiVideoJob(
     prompt: String,
     quality: String,
     seconds: Int,
-    sourceUri: Uri?
+    sourceUri: Uri?,
+    aspect: String = ""
 ): String? {
     val deviceId = studioDeviceId(context)
     val license = studioLicenseKey()
@@ -1867,6 +2086,7 @@ private suspend fun startAiVideoJob(
                 .put("licenseKey", license)
                 .put("quality", quality)
                 .put("duration", seconds)
+                .put("aspectRatio", aspect)
             Request.Builder()
                 .url(videoApiUrl("generate-video"))
                 .post(json.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -1906,11 +2126,12 @@ private suspend fun requestAiVideo(
     prompt: String,
     quality: String,
     seconds: Int,
-    sourceUri: Uri?
+    sourceUri: Uri?,
+    aspect: String = ""
 ): AiVideoResult {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
     val error = withContext(Dispatchers.IO) {
-        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri)
+        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri, aspect)
     }
     if (error != null) return AiVideoResult.Failed(error)
 
@@ -1957,7 +2178,7 @@ private fun mergeVideos(
     // Every clip is scaled to the same canvas so clips of different sizes/orientations can be joined.
     val items = clips.map { clip ->
         val fit = Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
-        EditedMediaItem.Builder(MediaItem.fromUri(clip.uri))
+        EditedMediaItem.Builder(clipped(clip.uri, clip.startMs, clip.endMs))
             .setEffects(Effects(emptyList<AudioProcessor>(), listOf<Effect>(fit)))
             .build()
     }
