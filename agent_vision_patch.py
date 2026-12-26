@@ -38,8 +38,12 @@ insert(CONTROL, r"^    fun run\(name: String", """    private var shotPackage = 
         shotPackage = ""
         val root = rootInActiveWindow
         val pkg = root?.packageName?.toString()
-        if (android.os.Build.VERSION.SDK_INT < 30 || root == null || pkg == null || isBlocked(pkg) || hasPassword(root)) {
-            return done(null)
+        if (root == null || pkg == null || isBlocked(pkg) || hasPassword(root)) return done(null)
+        if (android.os.Build.VERSION.SDK_INT < 30) {
+            return ZvShotService.capture { data ->
+                if (data != null) shotPackage = pkg
+                done(data)
+            }
         }
         takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
@@ -112,6 +116,167 @@ insert(RUNNER, r'^ *when \(val r = AgentService\.step\(', f"""            if ({S
 
 insert(RUNNER, r'private val PHONE_TOOLS = setOf\(', '"tap_point", ', after=True)
 insert(CONFIG, r'android:canRetrieveWindowContent="true"\n', '    android:canPerformGestures="true"\n', after=True)
+
+# ---- Android 10 and older: screenshots through MediaProjection (with the system's consent dialog) ----
+SHOT = P + "service/ZvShot.kt"
+MANIFEST = "app/src/main/AndroidManifest.xml"
+SHOT_KT = '''package com.zevorix.assistant.service
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.graphics.Point
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.WindowManager
+
+class ZvShotConsentActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            @Suppress("DEPRECATION")
+            startActivityForResult(manager.createScreenCaptureIntent(), 7)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode == RESULT_OK && data != null && ZvControlService.agentOn) {
+            val i = Intent(this, ZvShotService::class.java).putExtra("code", resultCode).putExtra("data", data)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        }
+        finish()
+    }
+}
+
+class ZvShotService : Service() {
+    companion object {
+        private var running: ZvShotService? = null
+
+        fun request(context: Context) {
+            if (running == null) context.startActivity(
+                Intent(context, ZvShotConsentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+
+        fun stop(context: Context) { context.stopService(Intent(context, ZvShotService::class.java)) }
+
+        fun capture(done: (String?) -> Unit) { running?.grab(done) ?: done(null) }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var width = 0
+    private var height = 0
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("zv_shot", "Zevorix agent", NotificationManager.IMPORTANCE_LOW))
+        @Suppress("DEPRECATION")
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "zv_shot") else Notification.Builder(this)
+        val note = builder.setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Zevorix agent can see the screen").build()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(4711, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else startForeground(4711, note)
+            @Suppress("DEPRECATION")
+            val data = intent?.getParcelableExtra<Intent>("data")
+            if (data == null || projection != null) {
+                if (projection == null) stopSelf()
+                return START_NOT_STICKY
+            }
+            val mp = getSystemService(MediaProjectionManager::class.java)
+                .getMediaProjection(intent!!.getIntExtra("code", 0), data)!!
+            projection = mp
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { stopSelf() }
+            }, main)
+            val size = Point()
+            @Suppress("DEPRECATION")
+            getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(size)
+            val scale = minOf(1f, 1280f / maxOf(size.x, size.y))
+            width = (size.x * scale).toInt() / 2 * 2
+            height = (size.y * scale).toInt() / 2 * 2
+            display = mp.createVirtualDisplay("zv-agent-screen", width, height, resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, main)
+            running = this
+        } catch (_: Exception) { stopSelf() }
+        return START_NOT_STICKY
+    }
+
+    /** A fresh surface for each picture, so an old queued frame is never returned. */
+    private fun grab(done: (String?) -> Unit) {
+        val screen = display ?: return done(null)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        var finished = false
+        fun finish(result: String?) {
+            if (finished) return
+            finished = true
+            reader.setOnImageAvailableListener(null, null)
+            try { screen.surface = null } catch (_: Exception) { }
+            reader.close()
+            done(result)
+        }
+        reader.setOnImageAvailableListener({ r ->
+            if (!finished) try {
+                r.acquireLatestImage()?.let { image ->
+                    val plane = image.planes[0]
+                    val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, image.height, Bitmap.Config.ARGB_8888)
+                    full.copyPixelsFromBuffer(plane.buffer)
+                    image.close()
+                    val out = java.io.ByteArrayOutputStream()
+                    Bitmap.createBitmap(full, 0, 0, width, height).compress(Bitmap.CompressFormat.JPEG, 60, out)
+                    finish(android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP))
+                }
+            } catch (_: Exception) { finish(null) }
+        }, main)
+        main.postDelayed({ finish(null) }, 2000L)
+        try { screen.surface = reader.surface } catch (_: Exception) { finish(null) }
+    }
+
+    override fun onDestroy() {
+        running = null
+        display?.release()
+        display = null
+        projection?.stop()
+        projection = null
+        super.onDestroy()
+    }
+}
+'''
+
+insert(CONTROL, r"^    fun showChatDot\(\) \{\n",
+       "        if (android.os.Build.VERSION.SDK_INT < 30) ZvShotService.request(this)\n", after=True)
+insert(CONTROL, r"^    fun hideChat\(\) \{\n", "        ZvShotService.stop(this)\n", after=True)
+
+manifest = open(MANIFEST, encoding="utf-8").read()
+for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PROJECTION"):
+    if 'android.permission.%s"' % perm not in manifest:
+        manifest = manifest.replace("<application", '<uses-permission android:name="android.permission.%s" />\n    <application' % perm, 1)
+if manifest.count("</application>") != 1:
+    sys.exit("%s: manifest anchor not found" % MARK)
+files[MANIFEST] = manifest.replace("</application>",
+    '    <activity android:name=".service.ZvShotConsentActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar" />\n'
+    '        <service android:name=".service.ZvShotService" android:exported="false" android:foregroundServiceType="mediaProjection" />\n'
+    '    </application>')
+files[SHOT] = SHOT_KT
 
 for path, text in files.items():
     open(path, "w", encoding="utf-8").write(text)
