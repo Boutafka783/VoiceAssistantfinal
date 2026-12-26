@@ -17,7 +17,7 @@ def swap(text, old, new, label):
 JS = r'''<script>
 /* AGENT V1 */
 (function () {
-  var MAX = (window.Android && Android.isLicensed && Android.isLicensed()) ? 100000 : 8, LIMIT = 18000, running = false, stop = false;
+  var MAX = 8, LIMIT = 18000, running = false, stop = false;
   var ref = document.getElementById("btnCode");
   if (!ref) return;
   var btn = document.createElement("button");
@@ -181,10 +181,6 @@ if "/* AGENT V1 */" not in h:
     h = h[:i] + JS + h[i + 7:]
 if 'mode != "agent_ops"' not in k:
     k = swap(k, 'mode != "arduino_code") {', 'mode != "agent_ops" && mode != "arduino_code" && mode != "agent") {', "Kotlin askAi")
-if "fun isLicensed()" not in k:
-    j = k.find("@JavascriptInterface")
-    if j < 0: sys.exit("circuit_agent_patch: no JavascriptInterface")
-    k = k[:j] + "@JavascriptInterface\n        fun isLicensed(): Boolean = com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotEmpty()\n\n        " + k[j:]
 for p, v in ((html, h), (kt, k)):
     with open(p, "w", encoding="utf-8", newline="\n") as f: f.write(v)
 print(">> AGENT V1 applied")
