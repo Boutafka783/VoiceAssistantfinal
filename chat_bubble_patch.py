@@ -47,9 +47,6 @@ engine = swap(engine, "    fun isInstant(): Boolean = live != null\n", """    fu
 """)
 
 bubble = open(BUBBLE, encoding="utf-8").read()
-bubble = swap(bubble, '        item(t("فتح التطبيق", "Open app")) { openApp() }\n',
-              '        item(t("✍️ اكتب", "✍️ Type")) { showChat() }\n'
-              '        item(t("فتح التطبيق", "Open app")) { openApp() }\n')
 bubble = swap(bubble, "    fun hide() {\n", "    fun hide() {\n        hideChat()\n")
 bubble = swap(bubble, "            screenItem.text = ", """            chatLog?.text = engine.state.value.let { s ->
                 listOf(s.userText, s.replyText).filter { it.isNotBlank() }.joinToString("\\n\\n")
