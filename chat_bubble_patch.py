@@ -119,19 +119,20 @@ bubble = swap(bubble, "    private fun openApp() {\n", """    private var chat: 
 
 STATE = "    var showLive by remember { mutableStateOf(false) }\n"
 REQUEST = STATE + """    // ZV-CHAT-BUBBLE V1
+    val bubbleContext = androidx.compose.ui.platform.LocalContext.current
     val requestMicBubble = rememberAudioPermissionRequest(
         onGranted = {
             showVoiceCall = false
             showLive = false
             viewModel.setHandsFree(false)
             viewModel.endVoiceCall()
-            if (!android.provider.Settings.canDrawOverlays(context)) {
-                context.startActivity(android.content.Intent(
+            if (!android.provider.Settings.canDrawOverlays(bubbleContext)) {
+                bubbleContext.startActivity(android.content.Intent(
                     android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    android.net.Uri.parse("package:" + context.packageName)
+                    android.net.Uri.parse("package:" + bubbleContext.packageName)
                 ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            } else if (com.zevorix.assistant.service.LiveBackground.start(context)) {
-                var c: android.content.Context? = context
+            } else if (com.zevorix.assistant.service.LiveBackground.start(bubbleContext)) {
+                var c: android.content.Context? = bubbleContext
                 while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
                 (c as? android.app.Activity)?.moveTaskToBack(true)
             }
