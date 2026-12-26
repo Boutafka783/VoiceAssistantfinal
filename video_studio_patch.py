@@ -126,6 +126,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1645,6 +1650,232 @@ private fun loadStory(context: Context): Story {
     return story
 }
 
+private fun readPicture(context: Context, uri: Uri): android.graphics.Bitmap? = try {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)!!.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    context.contentResolver.openInputStream(uri)!!.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) }
+} catch (e: Exception) { null }
+
+/** Sends the picture to the image editor, then keeps only the selected box from the answer. */
+private suspend fun editPicture(context: Context, source: android.graphics.Bitmap, order: String,
+    box: android.graphics.RectF?): Pair<Uri?, String> = withContext(Dispatchers.IO) {
+    try {
+        val bytes = java.io.ByteArrayOutputStream()
+        source.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, bytes)
+        val area = if (box == null) "" else ". Change only the area from " + (box.left * 100).toInt() + "% to " +
+            (box.right * 100).toInt() + "% of the width and from " + (box.top * 100).toInt() + "% to " +
+            (box.bottom * 100).toInt() + "% of the height. Keep framing and everything else identical."
+        val body = JSONObject().put("deviceId", studioDeviceId(context))
+            .put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+            .put("prompt", order + area).put("mime", "image/jpeg")
+            .put("image", android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP))
+            .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/image-edit")).post(body).build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null to httpErrorMessage(resp.code)
+            val raw = android.util.Base64.decode(JSONObject(resp.body?.string().orEmpty()).getString("image"), android.util.Base64.DEFAULT)
+            val answer = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                ?: return@use null to "الصورة المستلمة تالفة"
+            val out = source.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+            val w = out.width; val h = out.height
+            val full = android.graphics.Bitmap.createScaledBitmap(answer, w, h, true)
+            val part = if (box == null) android.graphics.Rect(0, 0, w, h) else android.graphics.Rect(
+                (box.left * w).toInt(), (box.top * h).toInt(), (box.right * w).toInt(), (box.bottom * h).toInt())
+            android.graphics.Canvas(out).drawBitmap(full, part, part, null)
+            val file = File(storyDir(context), java.util.UUID.randomUUID().toString() + ".jpg")
+            file.outputStream().use { out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 94, it) }
+            Uri.fromFile(file) to ""
+        }
+    } catch (e: java.io.IOException) {
+        null to "تعذر الاتصال بالخادم"
+    } catch (e: org.json.JSONException) {
+        null to "لم تصل الصورة المعدلة"
+    } catch (e: IllegalArgumentException) {
+        null to "تعذر تعديل الصورة"
+    }
+}
+
+@Composable
+private fun PictureEditor(shot: Shot, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val history = remember { mutableStateListOf<Uri>() }
+    var order by remember { mutableStateOf("") }
+    var box by remember { mutableStateOf<android.graphics.RectF?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val picture = remember(shot.image) { shot.image?.let { readPicture(context, it) } } ?: return
+    val ratio = picture.width.toFloat() / picture.height
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("محرر الصورة: اسحب لتحديد منطقة") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Box(Modifier.heightIn(max = 320.dp).aspectRatio(ratio, ratio < 1f)) {
+                    androidx.compose.foundation.Image(picture.asImageBitmap(), null, Modifier.matchParentSize())
+                    androidx.compose.foundation.Canvas(Modifier.matchParentSize().pointerInput(Unit) {
+                        var x = 0f
+                        var y = 0f
+                        var from = androidx.compose.ui.geometry.Offset.Zero
+                        detectDragGestures(onDragStart = { from = it; x = it.x; y = it.y }) { change, drag ->
+                            change.consume()
+                            x += drag.x; y += drag.y
+                            val w = size.width.toFloat(); val h = size.height.toFloat()
+                            box = android.graphics.RectF(
+                                (minOf(from.x, x) / w).coerceIn(0f, 1f), (minOf(from.y, y) / h).coerceIn(0f, 1f),
+                                (maxOf(from.x, x) / w).coerceIn(0f, 1f), (maxOf(from.y, y) / h).coerceIn(0f, 1f))
+                        }
+                    }) {
+                        box?.let { b ->
+                            drawRect(androidx.compose.ui.graphics.Color.Yellow,
+                                androidx.compose.ui.geometry.Offset(b.left * size.width, b.top * size.height),
+                                androidx.compose.ui.geometry.Size(b.width() * size.width, b.height() * size.height),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx()))
+                        }
+                    }
+                }
+                OutlinedTextField(value = order, onValueChange = { order = it.take(500) }, enabled = !busy,
+                    label = { Text("مثل: أزل هذا الرجل") })
+                Row {
+                    TextButton(enabled = !busy && box != null, onClick = { box = null }) { Text("كل الصورة") }
+                    TextButton(enabled = !busy && history.isNotEmpty(), onClick = {
+                        shot.image = history.removeAt(history.lastIndex)
+                    }) { Text("تراجع") }
+                }
+                if (busy) LinearProgressIndicator()
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && order.trim().length >= 3, onClick = {
+                busy = true; error = ""
+                val before = shot.image
+                scope.launch {
+                    val (uri, message) = editPicture(context, picture, order.trim(), box)
+                    if (uri != null) {
+                        before?.let { history.add(it) }
+                        shot.image = uri; shot.continuation = false; box = null
+                    } else error = message
+                    busy = false
+                }
+            }) { Text("عدّل (نقطتان)") }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("تم") } }
+    )
+}
+
+private data class Media(val file: File, val video: Boolean, val text: String)
+
+/** Flat JSON of name to value, kept outside the project folders. */
+private fun readMap(context: Context, name: String): Map<String, String> = try {
+    val o = JSONObject(File(context.filesDir, name).readText())
+    o.keys().asSequence().associateWith { o.getString(it) }
+} catch (e: Exception) { emptyMap() }
+
+private fun writeMap(context: Context, name: String, map: Map<String, String>) {
+    File(context.filesDir, name).writeText(JSONObject(map).toString())
+}
+
+private fun allMedia(context: Context): List<Media> = listProjects(context).flatMap { (id, title) ->
+    val dir = projectDir(context, id)
+    try {
+        val shots = JSONObject(File(dir, "project.json").readText()).getJSONArray("shots")
+        (0 until shots.length()).flatMap { i ->
+            val shot = shots.getJSONObject(i)
+            val takes = shot.optJSONArray("takes")
+            val videos = listOf(shot.optString("video")) +
+                (0 until (takes?.length() ?: 0)).map { takes!!.getString(it) }
+            val text = title + " · " + shot.optString("prompt")
+            (videos.map { it to true } + (shot.optString("image") to false))
+                .filter { it.first.isNotEmpty() && File(dir, it.first).isFile }
+                .map { Media(File(dir, it.first), it.second, text) }
+        }
+    } catch (e: Exception) { emptyList<Media>() }
+}
+
+@Composable
+private fun MediaLibrary(onUse: (Media) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val media = remember { allMedia(context) }
+    var groups by remember { mutableStateOf(readMap(context, "collections.json")) }
+    var search by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf("") }
+    val shown = media.filter {
+        (group.isEmpty() || groups[it.file.name] == group) &&
+            (it.text + " " + groups[it.file.name].orEmpty()).contains(search.trim(), ignoreCase = true)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("مكتبة الوسائط") },
+        text = {
+            Column {
+                OutlinedTextField(value = search, onValueChange = { search = it }, label = { Text("بحث") })
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    groups.values.distinct().forEach { g ->
+                        FilterChip(selected = group == g, onClick = { group = if (group == g) "" else g }, label = { Text(g) })
+                    }
+                }
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    items(shown.size) { index ->
+                        val item = shown[index]
+                        val uri = Uri.fromFile(item.file)
+                        var name by remember(item.file) { mutableStateOf(groups[item.file.name].orEmpty()) }
+                        if (item.video) Thumbnail(uri, false, "فيديو") { onUse(item) }
+                        else remember(item.file) { readPicture(context, uri) }?.let {
+                            androidx.compose.foundation.Image(it.asImageBitmap(), null, Modifier.size(96.dp))
+                        }
+                        Text(item.text, maxLines = 2)
+                        OutlinedTextField(value = name, onValueChange = { name = it.take(30) }, label = { Text("المجموعة") })
+                        Row {
+                            TextButton(onClick = {
+                                groups = if (name.isBlank()) groups - item.file.name else groups + (item.file.name to name.trim())
+                                writeMap(context, "collections.json", groups)
+                            }) { Text("حفظ المجموعة") }
+                            TextButton(onClick = { onUse(item) }) { Text("أضف للمشروع") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
+/** A custom tool is a saved instruction that the director applies to any idea. */
+@Composable
+private fun ToolsDialog(idea: String, onRun: (String) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var tools by remember { mutableStateOf(readMap(context, "tools.json")) }
+    var name by remember { mutableStateOf("") }
+    var rule by remember { mutableStateOf("") }
+    fun save(next: Map<String, String>) { tools = next; writeMap(context, "tools.json", next) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("أدواتي") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (idea.isBlank()) Text("اكتب فكرة الفيديو أولاً لتشغيل أداة.")
+                tools.forEach { (title, saved) ->
+                    Row {
+                        TextButton(enabled = idea.isNotBlank(), onClick = { onRun(saved) }) { Text("▶ " + title) }
+                        TextButton(onClick = { name = title; rule = saved }) { Text("تعديل") }
+                        TextButton(onClick = { save(tools - title) }) { Text("✕") }
+                    }
+                }
+                OutlinedTextField(value = name, onValueChange = { name = it.take(30) }, label = { Text("اسم الأداة") })
+                OutlinedTextField(value = rule, onValueChange = { rule = it.take(600) },
+                    label = { Text("ماذا تفعل؟ مثل: إعلان منتج ينتهي بلقطة قريبة") })
+                TextButton(enabled = name.isNotBlank() && rule.isNotBlank(), onClick = {
+                    save(tools + (name.trim() to rule.trim())); name = ""; rule = ""
+                }) { Text("احفظ الأداة") }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
 /** Camera moves are words added to the prompt: label to text. */
 private val CAMERA_MOVES = listOf(
     "تقريب" to "camera slowly zooms in", "إبعاد" to "camera slowly zooms out",
@@ -2095,11 +2326,97 @@ private fun StoryboardDialog(
         scope.launch { make(shot) }
     }
 
-    fun direct() {
+    var editing by remember { mutableStateOf<Shot?>(null) }
+    var instruction by remember { mutableStateOf("") }
+    var batch by remember { mutableStateOf<Pair<Shot, String>?>(null) }
+    var copies by remember { mutableIntStateOf(2) }
+    var painting by remember { mutableStateOf<Shot?>(null) }
+    painting?.let { PictureEditor(it) { painting = null } }
+    var browsing by remember { mutableStateOf(false) }
+    var tooling by remember { mutableStateOf(false) }
+
+    /** Edits the current take; the old one stays in takes, so edits can be chained or undone. */
+    fun edit(shot: Shot, order: String) {
+        val source = shot.video ?: return
+        working = true
+        busy = shot
+        error = ""
+        scope.launch {
+            when (val r = requestAiVideo(context, order, quality, seconds, source, story.aspect) { shot.jobId = it }) {
+                is AiVideoResult.Ready -> shot.accept(keep(context, r.uri))
+                is AiVideoResult.Failed -> error = r.message
+            }
+            busy = null
+            working = false
+        }
+    }
+
+    fun askCopies(shot: Shot) {
+        working = true
+        scope.launch {
+            val one = fetchVideoQuote(quality, seconds, "generate")
+            batch = shot to (if (one != null) "عدد النسخ: " + copies + "، التكلفة نحو " + (one * copies) + " نقطة."
+                else "تعذر حساب التكلفة، وسيُخصم كل توليد من رصيدك.")
+            working = false
+        }
+    }
+
+    fun makeCopies(shot: Shot) {
+        working = true
+        stop = false
+        scope.launch {
+            var left = copies
+            while (left > 0 && !stop && make(shot)) left--
+            working = false
+        }
+    }
+
+    if (browsing) MediaLibrary(onUse = { item ->
+        browsing = false
+        scope.launch {
+            val uri = withContext(Dispatchers.IO) { keep(context, Uri.fromFile(item.file)) }
+            shots.add(Shot(if (item.video) null else uri).apply { if (item.video) video = uri })
+        }
+    }, onDismiss = { browsing = false })
+    if (tooling) ToolsDialog(story.idea, onRun = { tooling = false; direct(it) }, onDismiss = { tooling = false })
+
+    editing?.let { shot ->
+        var price by remember(shot) { mutableStateOf<Int?>(null) }
+        LaunchedEffect(shot) { price = fetchVideoQuote(quality, seconds, "edit") }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text("عدّل المشهد") },
+            text = {
+                Column {
+                    OutlinedTextField(value = instruction, onValueChange = { instruction = it.take(500) },
+                        label = { Text("مثل: احذف السيارة، أضف مطراً") })
+                    Text(if (price != null) "التكلفة نحو " + price + " نقطة" else "سيُخصم التعديل من رصيدك")
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = instruction.trim().length >= 3, onClick = {
+                    editing = null; edit(shot, instruction.trim())
+                }) { Text("نفّذ") }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("إلغاء") } }
+        )
+    }
+
+    batch?.let { (shot, text) ->
+        AlertDialog(
+            onDismissRequest = { batch = null },
+            title = { Text("توليد عدة نسخ") },
+            text = { Text(text) },
+            confirmButton = { TextButton(onClick = { batch = null; makeCopies(shot) }) { Text("موافق") } },
+            dismissButton = { TextButton(onClick = { batch = null }) { Text("إلغاء") } }
+        )
+    }
+
+    fun direct(rule: String = "") {
         working = true
         error = ""
         scope.launch {
-            val (plan, message) = planShots(context, story.idea.trim(), count)
+            val (plan, message) = planShots(context, (rule + "\n" + story.idea).trim(), count)
             if (plan.isEmpty()) error = message.ifEmpty { "لم تصل أي لقطات" }
             else {
                 shots.removeAll { it.video == null }
@@ -2303,11 +2620,33 @@ private fun StoryboardDialog(
                 val ready = shots.filter { it.video != null }
                 if (previewing) FilmPreview(ready, story.musicFile, story.voiceOver) { previewing = false }
                 if (ready.isNotEmpty()) {
-                    Text("الخط الزمني", fontWeight = FontWeight.SemiBold)
+                    Text("الخط الزمني (اضغط مطولاً واسحب لإعادة الترتيب)", fontWeight = FontWeight.SemiBold)
                     OutlinedButton(enabled = idle, onClick = { selected = null; previewing = true }) { Text("▶ معاينة الفيلم") }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
                         ready.forEach { s ->
-                            Thumbnail(s.video!!, selected === s, "مشهد " + (shots.indexOf(s) + 1)) { selected = if (selected === s) null else s }
+                            key(s) {
+                                var moved by remember { mutableFloatStateOf(0f) }
+                                var wide by remember { mutableIntStateOf(1) }
+                                Box(Modifier.onSizeChanged { wide = maxOf(1, it.width) }.pointerInput(s, idle, rtl) {
+                                    if (idle) detectDragGesturesAfterLongPress(onDragStart = { moved = 0f }) { change, drag ->
+                                        change.consume()
+                                        moved += if (rtl) -drag.x else drag.x
+                                        if (kotlin.math.abs(moved) > wide * 0.7f) {
+                                            val done = shots.filter { it.video != null }
+                                            val other = done.getOrNull(done.indexOf(s) + if (moved > 0) 1 else -1)
+                                            if (other != null) {
+                                                val from = shots.indexOf(s)
+                                                val to = shots.indexOf(other)
+                                                shots.add(to, shots.removeAt(from))
+                                            }
+                                            moved = 0f
+                                        }
+                                    }
+                                }) {
+                                    Thumbnail(s.video!!, selected === s, "مشهد " + (shots.indexOf(s) + 1)) { selected = if (selected === s) null else s }
+                                }
+                            }
                         }
                     }
                     selected?.takeIf { it.video != null && it in shots }?.let { s ->
@@ -2336,6 +2675,10 @@ private fun StoryboardDialog(
                             TextButton(enabled = idle && at < shots.size - 1, onClick = { shots.add(at + 1, shots.removeAt(at)) }) { Text("أخّر") }
                         }
                     }
+                }
+                Row {
+                    TextButton(enabled = idle, onClick = { browsing = true }) { Text("مكتبة الوسائط") }
+                    TextButton(enabled = idle, onClick = { tooling = true }) { Text("أدواتي") }
                 }
                 OutlinedTextField(
                     value = story.idea, onValueChange = { story.idea = it.take(1000) }, enabled = idle,
@@ -2440,6 +2783,10 @@ private fun StoryboardDialog(
                                 working = false
                             }
                         }) { Text("ارسم البداية (نقطتان)") }
+                        if (shot.image != null) TextButton(enabled = idle, onClick = { painting = shot }) { Text("عدّل الصورة") }
+                        if (shot.video != null) TextButton(enabled = idle, onClick = { instruction = ""; editing = shot }) { Text("عدّل") }
+                        TextButton(enabled = idle && shot.prompt.trim().length >= 3, onClick = { askCopies(shot) }) { Text("ولّد " + copies + " نسخ") }
+                        TextButton(enabled = idle, onClick = { copies = if (copies == 4) 2 else copies + 1 }) { Text("العدد: " + copies) }
                         if (shot.takes.isNotEmpty()) TextButton(enabled = idle, onClick = {
                             val previous = shot.takes.removeAt(0)
                             shot.video?.let { shot.takes.add(it) }
