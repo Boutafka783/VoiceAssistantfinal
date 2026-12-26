@@ -752,6 +752,33 @@ fun VideoStudioScreen(
                 mergeSize = story.aspect
                 showStoryboard = false
                 showMergeDialog = true
+            },
+            onFilm = { done, music ->
+                showStoryboard = false
+                statusMessage = "أدمج الفيلم..."
+                isMerging = true
+                mergeVideos(
+                    context = context,
+                    clips = done.mapIndexed { i, shot -> shotClip(context, shot, i + 1) },
+                    size = story.aspect,
+                    onSuccess = { file ->
+                        isMerging = false
+                        selectedVideoUri = Uri.fromFile(file)
+                        trimRange = 0f..1f
+                        playbackSpeed = 1.0f
+                        lastSavedUri = null
+                        if (music != null) {
+                            extraAudioUri = music
+                            extraAudioName = "موسيقى AI"
+                            extraAudioVolume = 0.25f
+                        }
+                        statusMessage = "الفيلم جاهز. راجعه ثم صدّره."
+                    },
+                    onError = { err ->
+                        isMerging = false
+                        statusMessage = "خطأ أثناء الدمج: " + err
+                    }
+                )
             }
         )
     }
@@ -1403,6 +1430,8 @@ private class Story {
     val refs = mutableStateListOf<Uri>()
     var aspect by mutableStateOf("9:16")
     var heroLook by mutableStateOf("")
+    var music by mutableStateOf("")
+    var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
 }
 
@@ -1434,7 +1463,8 @@ private fun storyJson(story: Story): String {
             .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
-    return JSONObject().put("idea", story.idea).put("look", story.heroLook).put("aspect", story.aspect)
+    return JSONObject().put("idea", story.idea).put("look", story.heroLook)
+        .put("music", story.music).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
         .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots).toString()
 }
 
@@ -1458,6 +1488,8 @@ private fun loadStory(context: Context): Story {
         fun uri(name: String) = File(dir, name).takeIf { name.isNotEmpty() && it.isFile }?.let { Uri.fromFile(it) }
         story.idea = json.optString("idea")
         story.heroLook = json.optString("look")
+        story.music = json.optString("music")
+        story.musicFile = uri(json.optString("musicFile"))
         story.aspect = json.optString("aspect", "9:16")
         val refs = json.getJSONArray("refs")
         for (i in 0 until refs.length()) uri(refs.getString(i))?.let { story.refs.add(it) }
@@ -1475,7 +1507,7 @@ private fun loadStory(context: Context): Story {
             })
         }
         // Remove media that the project no longer uses.
-        val used = (story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video) })
+        val used = (listOfNotNull(story.musicFile) + story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video) })
             .mapNotNull { it.lastPathSegment }.toSet()
         dir.listFiles()?.filter { it.name != "project.json" && it.name !in used }?.forEach { it.delete() }
     } catch (e: org.json.JSONException) {
@@ -1621,13 +1653,77 @@ private fun ClipEditor(shot: Shot) {
     Text(formatMs((total * range.start).toLong()) + " - " + formatMs((total * range.endInclusive).toLong()))
 }
 
+// ── Agent: one idea becomes a character, shots and music ──
+private suspend fun planFilm(context: Context, story: Story, count: Int): String {
+    val device = studioDeviceId(context)
+    val idea = story.idea.trim()
+    return try {
+        val plan = withContext(Dispatchers.IO) {
+            val system = "You are a film director. Plan the user's idea as exactly " + count + " consecutive shots. " +
+                "Reply with only a JSON object: {\"character\": fixed look of the main character (under 140 characters, empty if none), " +
+                "\"music\": background music description in English (under 200 characters), " +
+                "\"shots\": array of strings, each under 250 characters, in the user's language, with action and camera movement}."
+            val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+                .put("systemPrompt", system)
+                .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", idea)))
+                .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) throw java.io.IOException(httpErrorMessage(resp.code))
+                val text = JSONObject(resp.body?.string().orEmpty()).optString("text")
+                JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
+            }
+        }
+        val texts = plan.getJSONArray("shots")
+        if (texts.length() == 0) return "لم تصل أي لقطات"
+        story.heroLook = plan.optString("character").take(150)
+        story.music = plan.optString("music").take(300)
+        story.shots.clear()
+        for (i in 0 until minOf(texts.length(), count)) story.shots.add(Shot().apply { prompt = texts.getString(i).take(500) })
+        ""
+    } catch (e: java.io.IOException) {
+        e.message ?: "تعذر الاتصال بالخادم"
+    } catch (e: org.json.JSONException) {
+        "رد المخرج غير مفهوم، أعد المحاولة"
+    } catch (e: IndexOutOfBoundsException) {
+        "رد المخرج غير مفهوم، أعد المحاولة"
+    }
+}
+
+/** A reference picture of the main character, saved with the project. */
+private suspend fun characterImage(context: Context, look: String): Pair<Uri?, String> {
+    val device = studioDeviceId(context)
+    return try {
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+                .put("prompt", "Character reference, full body, plain background: " + look)
+                .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/image")).post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null to httpErrorMessage(resp.code)
+                val json = JSONObject(resp.body?.string().orEmpty())
+                val bytes = android.util.Base64.decode(json.getString("image"), android.util.Base64.DEFAULT)
+                val ext = if (json.optString("mime").contains("png")) ".png" else ".jpg"
+                val out = File(storyDir(context), java.util.UUID.randomUUID().toString() + ext)
+                out.writeBytes(bytes)
+                Uri.fromFile(out) to ""
+            }
+        }
+    } catch (e: java.io.IOException) {
+        null to "تعذر الاتصال بالخادم"
+    } catch (e: org.json.JSONException) {
+        null to "لم تصل صورة الشخصية"
+    } catch (e: IllegalArgumentException) {
+        null to "صورة الشخصية تالفة"
+    }
+}
+
 @Composable
 private fun StoryboardDialog(
     story: Story,
     quality: String,
     seconds: Int,
     onDismiss: () -> Unit,
-    onMerge: (List<Shot>) -> Unit
+    onMerge: (List<Shot>) -> Unit,
+    onFilm: (List<Shot>, Uri?) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1709,6 +1805,69 @@ private fun StoryboardDialog(
         }
     }
 
+    var agentEstimate by remember { mutableStateOf<String?>(null) }
+    var agentStep by remember { mutableStateOf("") }
+
+    /** Plans only when nothing is written yet, so a stopped run resumes without paying twice. */
+    fun prepareAgent() {
+        working = true
+        error = ""
+        scope.launch {
+            if (shots.all { it.prompt.isBlank() && it.video == null }) {
+                agentStep = "أخطط للمشاهد..."
+                error = planFilm(context, story, count)
+            }
+            if (error.isEmpty()) {
+                val left = shots.count { it.video == null }
+                val one = fetchVideoQuote(quality, seconds, "generate")
+                agentEstimate = "المشاهد المتبقية: " + left + "\n" +
+                    (if (one != null) "الفيديو: نحو " + (one * left) + " نقطة، إضافة إلى صورة الشخصية والموسيقى."
+                     else "تعذر حساب التكلفة، وسيُخصم كل طلب من رصيدك.") +
+                    "\nيمكنك الإلغاء ومراجعة الأوصاف أولاً."
+            }
+            agentStep = ""
+            working = false
+        }
+    }
+
+    fun runAgent() {
+        working = true
+        stop = false
+        error = ""
+        scope.launch {
+            if (story.refs.isEmpty() && story.heroLook.isNotBlank() && shots.any { it.video == null }) {
+                agentStep = "أرسم الشخصية..."
+                val (uri, message) = characterImage(context, story.heroLook)
+                if (uri != null) story.refs.add(uri) else error = message
+            }
+            if (error.isEmpty()) for ((i, shot) in shots.toList().withIndex()) {
+                if (stop) break
+                if (shot.video != null) continue
+                agentStep = "أولّد المشهد " + (i + 1) + " من " + shots.size
+                if (!make(shot)) break
+            }
+            val complete = !stop && error.isEmpty() && shots.all { it.video != null }
+            if (complete && story.music != "" && story.musicFile == null) {
+                agentStep = "أصنع الموسيقى..."
+                val (uri, message) = createMusic(context, story.music.take(500))
+                if (uri != null) story.musicFile = keep(context, uri) else error = message
+            }
+            agentStep = ""
+            working = false
+            if (complete && error.isEmpty()) onFilm(shots.toList(), story.musicFile)
+        }
+    }
+
+    agentEstimate?.let { text ->
+        AlertDialog(
+            onDismissRequest = { agentEstimate = null },
+            title = { Text("خطة الوكيل") },
+            text = { Text(text) },
+            confirmButton = { TextButton(onClick = { agentEstimate = null; runAgent() }) { Text("ابدأ") } },
+            dismissButton = { TextButton(onClick = { agentEstimate = null }) { Text("إلغاء") } }
+        )
+    }
+
     estimate?.let { text ->
         AlertDialog(
             onDismissRequest = { estimate = null },
@@ -1727,6 +1886,14 @@ private fun StoryboardDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Button(
+                    enabled = idle && (story.idea.trim().length >= 3 || shots.any { it.prompt.isNotBlank() }),
+                    onClick = { prepareAgent() }
+                ) { Text("✨ الوكيل: اصنع الفيلم") }
+                if (agentStep.isNotEmpty()) {
+                    Text(agentStep)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 var selected by remember { mutableStateOf<Shot?>(null) }
                 val ready = shots.filter { it.video != null }
                 if (ready.isNotEmpty()) {
@@ -1816,7 +1983,7 @@ private fun StoryboardDialog(
                 var confirmNew by remember { mutableStateOf(false) }
                 TextButton(enabled = idle, onClick = {
                     if (confirmNew) {
-                        story.idea = ""; story.heroLook = ""; story.refs.clear()
+                        story.idea = ""; story.heroLook = ""; story.music = ""; story.musicFile = null; story.refs.clear()
                         shots.clear(); shots.add(Shot())
                     }
                     confirmNew = !confirmNew
