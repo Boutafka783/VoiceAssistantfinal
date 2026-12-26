@@ -75,9 +75,17 @@ bubble = swap(bubble, "    private fun openApp() {\n", """    private var chat: 
         send.setOnClickListener {
             val msg = input.text.toString().trim()
             if (msg.isNotEmpty()) {
-                if (engine.sendTyped(msg.take(2000))) input.setText("")
-                else Toast.makeText(context, t("الكتابة تحتاج اتصال المحادثة الفورية.",
-                    "Typing needs the instant conversation."), Toast.LENGTH_SHORT).show()
+                if (!engine.isInstant() || engine.state.value.status == LiveStatus.THINKING) {
+                    Toast.makeText(context, t("انتظر حتى تصير الدائرة زرقاء ثم أرسل.",
+                        "Wait until the button turns blue, then send."), Toast.LENGTH_SHORT).show()
+                } else {
+                    // Close first: the agent must see the app underneath, not this window (our own app is off limits).
+                    hideChat()
+                    main.postDelayed({
+                        if (!engine.sendTyped(msg.take(2000))) Toast.makeText(context,
+                            t("لم تُرسل الرسالة.", "The message wasn't sent."), Toast.LENGTH_SHORT).show()
+                    }, 600L)
+                }
             }
         }
         close.setOnClickListener { hideChat() }
@@ -336,3 +344,32 @@ session = swap(session, """            if (NoiseSuppressor.isAvailable()) {
 """, "")
 open(SESSION, "w", encoding="utf-8").write(session)
 print(">> %s microphone fix applied" % MARK)
+
+# ---- "▶ نفّذ" يذهب إلى الوكيل مباشرة، وتظهر النتيجة فوق أي تطبيق ----
+vm = open(VM, encoding="utf-8").read()
+vm = swap(vm, """                if (_uiState.value.status == AssistantStatus.PROCESSING) false else {
+                    sendTyped(""", """                if (_uiState.value.status == AssistantStatus.PROCESSING) false
+                else if (shot == null) { runBubbleTask(text); true }
+                else {
+                    sendTyped(""")
+vm = swap(vm, "    fun toggleAgentPhone() {\n", """    /** A task typed in the floating chat: the whole sentence goes to the agent, not to the quick command parser. */
+    private fun runBubbleTask(text: String) {
+        val lang = AppLanguage.detect(text)
+        _uiState.update { it.copy(status = AssistantStatus.PROCESSING, partialText = "") }
+        viewModelScope.launch {
+            try {
+                repository.addUserMessage(text)
+                runAgent(text, lang, false)
+                val answer = _uiState.value.messages.lastOrNull { !it.isUser }?.text.orEmpty()
+                if (answer.isNotBlank()) android.widget.Toast.makeText(
+                    getApplication<Application>(), answer.take(200), android.widget.Toast.LENGTH_LONG).show()
+            } finally {
+                _uiState.update { if (it.status == AssistantStatus.PROCESSING) it.copy(status = AssistantStatus.IDLE) else it }
+            }
+        }
+    }
+
+    fun toggleAgentPhone() {
+""")
+open(VM, "w", encoding="utf-8").write(vm)
+print(">> %s bubble tasks go to the agent" % MARK)
