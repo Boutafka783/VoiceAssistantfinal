@@ -57,7 +57,7 @@ swap('            "click", "type", "select", "submit" -> {\n',
 # never let "type" overwrite a file that already has content
 swap("if(e.type==='password'||e.type==='file')return 'refused';e.focus();",
      "if(e.type==='password'||e.type==='file')return 'refused';"
-     "if(e.classList.contains('cm-content')&&e.innerText.trim())return 'refused: use read_code and replace_code';e.focus();")
+     "if(e.classList.contains('cm-content')&&!e.querySelector('.cm-placeholder')&&e.innerText.trim())return 'refused: use read_code and replace_code';e.focus();")
 swap('        val log = mutableListOf<String>()\n', '        val log = mutableListOf<String>()\n        agentCode = ""\n')
 swap('                "Use done when the task is finished,',
      '                "To edit an existing file on GitHub: open its edit page, then {\\"action\\":\\"read_code\\",\\"from\\":1}, "  +\n'
