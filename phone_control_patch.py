@@ -332,7 +332,7 @@ def patch_agent():
 
 ''' % {"s": SVC} + a)
 
-    vm = find("MainViewModel.kt")
+    vm = PKG + "/viewmodel/MainViewModel.kt"
     a = '    fun toggleAgentMode() {\n'
     swap(vm, a, '''    fun toggleAgentPhone() {
         val app = getApplication<Application>()
@@ -356,7 +356,7 @@ def patch_agent():
 
 ''' % {"s": SVC} + a)
 
-    screen = find("MainScreen.kt")
+    screen = PKG + "/ui/MainScreen.kt"
     a = '''                                        viewModel.toggleAgentMode()
                                     }
                                 )
