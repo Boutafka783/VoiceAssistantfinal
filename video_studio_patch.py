@@ -1899,12 +1899,31 @@ private fun StoryboardDialog(
         )
     }
 
-    AlertDialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = { if (idle) onDismiss() },
-        title = { Text("لوحة المشاهد") },
-        text = {
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("لوحة المشاهد") },
+                    navigationIcon = {
+                        IconButton(enabled = idle, onClick = onDismiss) { Icon(Icons.Filled.Close, "إغلاق") }
+                    }
+                )
+            },
+            bottomBar = {
+                val done = shots.filter { it.video != null }
+                Button(
+                    enabled = idle && done.size >= 2, onClick = { onMerge(done) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                ) { Text("دمج المشاهد (" + done.size + ")") }
+            }
+        ) { padding ->
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxSize().padding(padding)
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
@@ -2026,15 +2045,9 @@ private fun StoryboardDialog(
                 Text("كل توليد قد يُخصم من رصيدك.", style = MaterialTheme.typography.bodySmall)
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
             }
-        },
-        confirmButton = {
-            val done = shots.filter { it.video != null }
-            TextButton(enabled = idle && done.size >= 2, onClick = { onMerge(done) }) {
-                Text("دمج المشاهد (" + done.size + ")")
-            }
-        },
-        dismissButton = { TextButton(enabled = idle, onClick = onDismiss) { Text("إغلاق") } }
-    )
+        }
+        }
+    }
 }
 
 @Composable
