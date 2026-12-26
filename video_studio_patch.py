@@ -94,6 +94,7 @@ SCREEN_CODE = r"""@file:kotlin.OptIn(androidx.compose.material3.ExperimentalMate
 package com.zevorix.assistant.ui.screens
 
 import android.content.ContentValues
+import com.zevorix.assistant.service.MusicReadyBus
 import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadataRetriever
@@ -316,6 +317,8 @@ fun VideoStudioScreen(
     var flipHorizontal by remember { mutableStateOf(false) }
     var aspect by remember { mutableStateOf("original") }
     var cropToFill by remember { mutableStateOf(false) }
+
+    var showCreate by remember { mutableStateOf(false) }
 
     // Merge state
     val mergeClips = remember { mutableStateListOf<MergeClip>() }
@@ -729,6 +732,24 @@ fun VideoStudioScreen(
         )
     }
 
+    if (showCreate) {
+        AiCreateDialog(
+            onDismiss = { showCreate = false },
+            onVideo = { uri ->
+                selectedVideoUri = uri
+                trimRange = 0f..1f
+                playbackSpeed = 1.0f
+                lastSavedUri = null
+                statusMessage = "تم إنشاء الفيديو من الصورة والصوت."
+            },
+            onMusic = { uri ->
+                extraAudioUri = uri
+                extraAudioName = "موسيقى AI"
+                statusMessage = "الموسيقى جاهزة وأضيفت كمسار صوت؛ صدّر الفيديو لدمجها."
+            }
+        )
+    }
+
     // ── Main layout ──────────────────────────────────────────────────────────
     Scaffold(
         topBar = {
@@ -745,6 +766,7 @@ fun VideoStudioScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("دمج")
                     }
+                    TextButton(onClick = { showCreate = true }) { Text("إبداع") }
                     TextButton(onClick = { showAiDialog = true }) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
@@ -1342,6 +1364,124 @@ fun VideoStudioScreen(
 }
 
 @Composable
+private fun AiCreateDialog(onDismiss: () -> Unit, onVideo: (Uri) -> Unit, onMusic: (Uri) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var prompt by remember { mutableStateOf("") }
+    var image by remember { mutableStateOf<Uri?>(null) }
+    var audio by remember { mutableStateOf<Uri?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { image = it }
+    val pickAudio = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { audio = it }
+    val ready = !busy && prompt.trim().length >= 3
+
+    fun launchJob(job: suspend () -> Pair<Uri?, String>, done: (Uri) -> Unit) {
+        busy = true
+        error = ""
+        scope.launch {
+            val (uri, message) = job()
+            busy = false
+            if (uri != null) { done(uri); onDismiss() } else error = message
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("إبداع بالذكاء الاصطناعي") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = prompt, onValueChange = { prompt = it.take(500) }, enabled = !busy,
+                    label = { Text("الوصف") }, modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(enabled = !busy, onClick = { pickImage.launch("image/*") }) {
+                    Text(if (image == null) "اختر صورة" else "تم اختيار الصورة ✓")
+                }
+                OutlinedButton(enabled = !busy, onClick = { pickAudio.launch("audio/*") }) {
+                    Text(if (audio == null) "اختر صوتاً" else "تم اختيار الصوت ✓")
+                }
+                Button(
+                    enabled = ready && (image != null || audio != null),
+                    onClick = { launchJob({ createFromRefs(context, prompt.trim(), image, audio) }, onVideo) }
+                ) { Text("اصنع الفيديو") }
+                Button(
+                    enabled = ready,
+                    onClick = { launchJob({ createMusic(context, prompt.trim()) }, onMusic) }
+                ) { Text("اصنع موسيقى") }
+                Text("قد يُخصم من رصيدك.", style = MaterialTheme.typography.bodySmall)
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
+/** Sends the request; returns null when the job started, otherwise an error message. */
+private fun startJob(request: Request): String? =
+    studioHttp.newCall(request).execute().use { if (it.isSuccessful) null else httpErrorMessage(it.code) }
+
+private fun download(context: Context, url: String, suffix: String): Uri {
+    val out = File(context.cacheDir, "ai_" + System.currentTimeMillis() + suffix)
+    URL(url).openStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+    return Uri.fromFile(out)
+}
+
+private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?): Pair<Uri?, String> {
+    val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
+    val device = studioDeviceId(context)
+    return try {
+        withContext(Dispatchers.IO) {
+            val temps = mutableListOf<File>()
+            try {
+                val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+                    .addFormDataPart("prompt", prompt)
+                    .addFormDataPart("deviceId", device)
+                    .addFormDataPart("licenseKey", studioLicenseKey())
+                fun attach(field: String, uri: Uri?, fallback: String) {
+                    if (uri == null) return
+                    val file = File.createTempFile("ref_", null, context.cacheDir).also { temps.add(it) }
+                    context.contentResolver.openInputStream(uri)!!.use { i -> file.outputStream().use { i.copyTo(it) } }
+                    val mime = context.contentResolver.getType(uri) ?: fallback
+                    form.addFormDataPart(field, field, file.asRequestBody(mime.toMediaType()))
+                }
+                attach("image", image, "image/jpeg")
+                attach("audio", audio, "audio/mpeg")
+                val failed = startJob(Request.Builder().url(videoApiUrl("generate-video-ref")).post(form.build()).build())
+                if (failed != null) return@withContext null to failed
+            } finally {
+                temps.forEach { it.delete() }
+            }
+            val event = withTimeoutOrNull(600_000L) { VideoReadyBus.events.first { it.url !in seen } }
+                ?: return@withContext null to "انتهت مهلة الانتظار. سيصلك إشعار إن نجح الطلب."
+            download(context, event.url, ".mp4") to ""
+        }
+    } catch (e: java.io.IOException) {
+        null to ("تعذر الاتصال أو قراءة الملف: " + (e.message ?: ""))
+    }
+}
+
+private suspend fun createMusic(context: Context, prompt: String): Pair<Uri?, String> {
+    val seen = MusicReadyBus.events.replayCache.map { it.url }.toSet()
+    val device = studioDeviceId(context)
+    return try {
+        withContext(Dispatchers.IO) {
+            val json = JSONObject().put("prompt", prompt).put("deviceId", device).put("licenseKey", studioLicenseKey())
+            val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            val failed = startJob(Request.Builder().url(videoApiUrl("generate-music")).post(body).build())
+            if (failed != null) return@withContext null to failed
+            val event = withTimeoutOrNull(600_000L) { MusicReadyBus.events.first { it.url !in seen } }
+                ?: return@withContext null to "انتهت مهلة الانتظار. سيصلك إشعار إن نجح الطلب."
+            download(context, event.url, ".audio") to ""
+        }
+    } catch (e: java.io.IOException) {
+        null to ("تعذر الاتصال بالخادم: " + (e.message ?: ""))
+    }
+}
+
+@Composable
 private fun ToolButton(
     label: String,
     icon: ImageVector,
@@ -1399,11 +1539,7 @@ private suspend fun studioDeviceId(context: Context): String =
         }
     }
 
-private fun studioLicenseKey(): String = when {
-    LicenseManager.hasLifetime() -> "lifetime"
-    LicenseManager.subscriptionActive() -> "subscription"
-    else -> ""
-}
+private fun studioLicenseKey(): String = LicenseManager.getBackendKey()
 
 private fun httpErrorMessage(code: Int): String = when (code) {
     402 -> "الرصيد غير كافٍ أو الميزة تتطلب اشتراكاً"
