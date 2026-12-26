@@ -750,7 +750,13 @@ app.get('/api/admin/nowpayments-balance', async (req, res) => {
         const key = (process.env.NOWPAYMENTS_API_KEY || '').trim();
         if (!key) return res.json({ ok: false, error: 'no_key' });
         const r = await fetchWithTimeout('https://api.nowpayments.io/v1/balance', { headers: { 'x-api-key': key } });
-        if (r.status === 401 || r.status === 403) return res.json({ ok: false, error: 'key_rejected' });
+        if (r.status === 401 || r.status === 403) {
+            // Pass NOWPayments' own reason to the admin screen (never the key).
+            const why = await r.json().catch(() => ({}));
+            const reason = String(why.message || why.code || 'key rejected').split(key).join('***').slice(0, 160);
+            console.warn('[admin] nowpayments-balance rejected:', r.status, reason);
+            return res.json({ ok: false, error: r.status + ': ' + reason });
+        }
         if (!r.ok) return res.json({ ok: false, error: 'nowpayments_' + r.status });
         const d = await r.json();
         const coins = Object.entries(d || {})
