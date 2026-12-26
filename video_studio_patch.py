@@ -757,10 +757,13 @@ fun VideoStudioScreen(
                 showStoryboard = false
                 statusMessage = "أدمج الفيلم..."
                 isMerging = true
+                scope.launch {
+                val clips = done.mapIndexed { i, shot -> shotClip(context, shot, i + 1) }
                 mergeVideos(
                     context = context,
-                    clips = done.mapIndexed { i, shot -> shotClip(context, shot, i + 1) },
+                    clips = clips,
                     size = story.aspect,
+                    voice = if (story.voiceOver) voiceTrack(context, done, clips) else null,
                     onSuccess = { file ->
                         isMerging = false
                         selectedVideoUri = Uri.fromFile(file)
@@ -779,6 +782,7 @@ fun VideoStudioScreen(
                         statusMessage = "خطأ أثناء الدمج: " + err
                     }
                 )
+                }
             }
         )
     }
@@ -1423,6 +1427,18 @@ private class Shot(startImage: Uri? = null) {
     var trimEnd by mutableFloatStateOf(1f)
     var camera by mutableStateOf("")
     var jobId by mutableStateOf("")
+    val takes = mutableStateListOf<Uri>()
+
+    /** A new video never overwrites a paid one: the old one becomes a previous take. */
+    fun accept(uri: Uri) {
+        video?.let { takes.add(it) }
+        video = uri
+        trimStart = 0f
+        trimEnd = 1f
+        jobId = ""
+    }
+    var narration by mutableStateOf("")
+    var voice by mutableStateOf<Uri?>(null)
     var endImage by mutableStateOf<Uri?>(null)
 }
 
@@ -1432,6 +1448,7 @@ private class Story {
     var aspect by mutableStateOf("9:16")
     var heroLook by mutableStateOf("")
     var music by mutableStateOf("")
+    var voiceOver by mutableStateOf(true)
     var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
 }
@@ -1460,12 +1477,13 @@ private fun storyJson(story: Story): String {
     fun name(uri: Uri?) = uri?.lastPathSegment.orEmpty()
     val shots = org.json.JSONArray()
     story.shots.forEach {
-        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("job", it.jobId)
+        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("job", it.jobId).put("narration", it.narration).put("voice", name(it.voice))
+            .put("takes", org.json.JSONArray(it.takes.map { t -> name(t) }))
             .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
     return JSONObject().put("idea", story.idea).put("look", story.heroLook)
-        .put("music", story.music).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
+        .put("music", story.music).put("voiceOver", story.voiceOver).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
         .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots).toString()
 }
 
@@ -1490,6 +1508,7 @@ private fun loadStory(context: Context): Story {
         story.idea = json.optString("idea")
         story.heroLook = json.optString("look")
         story.music = json.optString("music")
+        story.voiceOver = json.optBoolean("voiceOver", true)
         story.musicFile = uri(json.optString("musicFile"))
         story.aspect = json.optString("aspect", "9:16")
         val refs = json.getJSONArray("refs")
@@ -1502,6 +1521,9 @@ private fun loadStory(context: Context): Story {
                 prompt = s.optString("prompt")
                 camera = s.optString("camera")
                 jobId = s.optString("job")
+                narration = s.optString("narration")
+                voice = uri(s.optString("voice"))
+                s.optJSONArray("takes")?.let { list -> for (t in 0 until list.length()) uri(list.getString(t))?.let { takes.add(it) } }
                 endImage = uri(s.optString("end"))
                 video = uri(s.optString("video"))
                 trimStart = s.optDouble("in", 0.0).toFloat()
@@ -1509,7 +1531,7 @@ private fun loadStory(context: Context): Story {
             })
         }
         // Remove media that the project no longer uses.
-        val used = (listOfNotNull(story.musicFile) + story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video) })
+        val used = (listOfNotNull(story.musicFile) + story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video, it.voice) + it.takes })
             .mapNotNull { it.lastPathSegment }.toSet()
         dir.listFiles()?.filter { it.name != "project.json" && it.name !in used }?.forEach { it.delete() }
     } catch (e: org.json.JSONException) {
@@ -1656,7 +1678,7 @@ private fun ClipEditor(shot: Shot) {
 }
 
 // ── Agent: one idea becomes a character, shots and music ──
-private suspend fun planFilm(context: Context, story: Story, count: Int): String {
+private suspend fun planFilm(context: Context, story: Story, count: Int, seconds: Int): String {
     val device = studioDeviceId(context)
     val idea = story.idea.trim()
     return try {
@@ -1664,7 +1686,8 @@ private suspend fun planFilm(context: Context, story: Story, count: Int): String
             val system = "You are a film director. Plan the user's idea as exactly " + count + " consecutive shots. " +
                 "Reply with only a JSON object: {\"character\": fixed look of the main character (under 140 characters, empty if none), " +
                 "\"music\": background music description in English (under 200 characters), " +
-                "\"shots\": array of strings, each under 250 characters, in the user's language, with action and camera movement}."
+                "\"shots\": array of strings, each under 250 characters, in the user's language, with action and camera movement, " +
+                "\"narration\": array of " + count + " narrator lines in the user's language, one per shot, each at most " + (seconds * 2) + " words}."
             val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
                 .put("systemPrompt", system)
                 .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", idea)))
@@ -1680,7 +1703,11 @@ private suspend fun planFilm(context: Context, story: Story, count: Int): String
         story.heroLook = plan.optString("character").take(150)
         story.music = plan.optString("music").take(300)
         story.shots.clear()
-        for (i in 0 until minOf(texts.length(), count)) story.shots.add(Shot().apply { prompt = texts.getString(i).take(500) })
+        val lines = plan.optJSONArray("narration")
+        for (i in 0 until minOf(texts.length(), count)) story.shots.add(Shot().apply {
+            prompt = texts.getString(i).take(500)
+            narration = lines?.optString(i).orEmpty().take(300)
+        })
         ""
     } catch (e: java.io.IOException) {
         e.message ?: "تعذر الاتصال بالخادم"
@@ -1692,12 +1719,13 @@ private suspend fun planFilm(context: Context, story: Story, count: Int): String
 }
 
 /** A reference picture of the main character, saved with the project. */
-private suspend fun characterImage(context: Context, look: String): Pair<Uri?, String> {
+private suspend fun characterImage(context: Context, look: String,
+    prefix: String = "Character reference, full body, plain background: "): Pair<Uri?, String> {
     val device = studioDeviceId(context)
     return try {
         withContext(Dispatchers.IO) {
             val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
-                .put("prompt", "Character reference, full body, plain background: " + look)
+                .put("prompt", (prefix + look).take(1000))
                 .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
             studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/image")).post(body).build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null to httpErrorMessage(resp.code)
@@ -1718,10 +1746,64 @@ private suspend fun characterImage(context: Context, look: String): Pair<Uri?, S
     }
 }
 
+// ── Voice-over: one PCM file per shot, assembled into a single track timed to the trimmed film ──
+private const val VOICE_BYTES_PER_MS = 192 // 48 kHz, stereo, 16 bit
+
+/** The server answers with 24 kHz mono PCM. Each call costs one credit. */
+private suspend fun speak(context: Context, text: String): Pair<Uri?, String> {
+    val device = studioDeviceId(context)
+    return try {
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+                .put("text", text).toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/tts")).post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null to httpErrorMessage(resp.code)
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                if (bytes.size < 2) return@use null to "لم يصل الصوت"
+                val out = File(storyDir(context), java.util.UUID.randomUUID().toString() + ".pcm")
+                out.writeBytes(bytes)
+                Uri.fromFile(out) to ""
+            }
+        }
+    } catch (e: java.io.IOException) {
+        null to "تعذر الاتصال بخادم الصوت"
+    }
+}
+
+/** Speech longer than its shot is cut; shorter speech is followed by silence. Null when there is no speech. */
+private suspend fun voiceTrack(context: Context, shots: List<Shot>, clips: List<MergeClip>): Uri? = withContext(Dispatchers.IO) {
+    if (shots.none { it.voice != null }) return@withContext null
+    try {
+        val parts = shots.zip(clips).map { (shot, clip) ->
+            val part = ByteArray((clip.durationMs.coerceAtLeast(0L) * VOICE_BYTES_PER_MS).toInt())
+            val pcm = shot.voice?.path?.let { File(it).readBytes() } ?: ByteArray(0)
+            // 24 kHz mono to 48 kHz stereo: every sample is written four times.
+            var at = 0
+            var i = 0
+            while (i + 1 < pcm.size && at + 8 <= part.size) {
+                repeat(4) { part[at++] = pcm[i]; part[at++] = pcm[i + 1] }
+                i += 2
+            }
+            part
+        }
+        val size = parts.sumOf { it.size }
+        val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray()).putInt(16)
+            .putShort(1).putShort(2).putInt(48000).putInt(48000 * 4).putShort(4).putShort(16)
+            .put("data".toByteArray()).putInt(size)
+        val out = File(context.cacheDir, "voice_" + System.currentTimeMillis() + ".wav")
+        out.outputStream().use { o -> o.write(header.array()); parts.forEach { o.write(it) } }
+        Uri.fromFile(out)
+    } catch (e: java.io.IOException) {
+        android.util.Log.w("Storyboard", "voice track failed", e)
+        null
+    }
+}
+
 // Plays the shots back to back with their trims, nothing is exported.
 @OptIn(UnstableApi::class)
 @Composable
-private fun FilmPreview(shots: List<Shot>, music: Uri?, onDismiss: () -> Unit) {
+private fun FilmPreview(shots: List<Shot>, music: Uri?, voiceOver: Boolean, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val clips = remember { shots.mapIndexed { i, shot -> shotClip(context, shot, i + 1) } }
     val film = remember {
@@ -1731,31 +1813,41 @@ private fun FilmPreview(shots: List<Shot>, music: Uri?, onDismiss: () -> Unit) {
             playWhenReady = true
         }
     }
-    val sound = remember {
-        music?.let {
-            ExoPlayer.Builder(context).build().apply {
-                setMediaItem(MediaItem.fromUri(it))
-                volume = 0.25f
-                prepare()
-            }
+    val tracks = remember { mutableListOf<ExoPlayer>() }
+    // Put a sound track where the film is, also after skipping between shots.
+    fun follow(track: ExoPlayer) {
+        if (film.isPlaying) {
+            track.seekTo(clips.take(film.currentMediaItemIndex).sumOf { it.durationMs } + film.currentPosition)
+            track.play()
+        } else track.pause()
+    }
+    fun add(uri: Uri, level: Float) {
+        val track = ExoPlayer.Builder(context).build()
+        track.setMediaItem(MediaItem.fromUri(uri))
+        track.volume = level
+        track.prepare()
+        tracks.add(track)
+        follow(track)
+    }
+    LaunchedEffect(Unit) {
+        music?.let { add(it, 0.25f) }
+        val voice = if (voiceOver) voiceTrack(context, shots, clips) else null
+        if (voice != null) {
+            film.volume = 0.35f
+            add(voice, 1f)
         }
     }
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                val track = sound ?: return
-                if (isPlaying) {
-                    // Put the music where the film is, also after skipping between shots.
-                    track.seekTo(clips.take(film.currentMediaItemIndex).sumOf { it.durationMs } + film.currentPosition)
-                    track.play()
-                } else track.pause()
+                tracks.forEach { follow(it) }
             }
         }
         film.addListener(listener)
         onDispose {
             film.removeListener(listener)
             film.release()
-            sound?.release()
+            tracks.forEach { it.release() }
         }
     }
     AlertDialog(
@@ -1766,6 +1858,48 @@ private fun FilmPreview(shots: List<Shot>, music: Uri?, onDismiss: () -> Unit) {
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
     )
+}
+
+// Changes the plan from a plain request. A changed shot keeps its old video as a previous take.
+private suspend fun reviseStory(context: Context, story: Story, request: String): String {
+    val device = studioDeviceId(context)
+    val current = org.json.JSONArray()
+    story.shots.forEach { current.put(JSONObject().put("prompt", it.prompt).put("narration", it.narration)) }
+    return try {
+        val answer = withContext(Dispatchers.IO) {
+            val system = "You edit a film storyboard. Apply the user's request to the JSON array and reply with only the full array, " +
+                "same length and order, same keys, same language. Leave unaffected shots exactly as they are."
+            val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+                .put("systemPrompt", system)
+                .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user")
+                    .put("content", current.toString() + "\nRequest: " + request)))
+                .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) throw java.io.IOException(httpErrorMessage(resp.code))
+                val text = JSONObject(resp.body?.string().orEmpty()).optString("text")
+                org.json.JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+            }
+        }
+        if (answer.length() != story.shots.size) return "لم يُطبَّق التعديل، أعد صياغته"
+        val changes = (0 until answer.length()).map { answer.getJSONObject(it) }
+        story.shots.forEachIndexed { i, shot ->
+            val prompt = changes[i].optString("prompt").take(500)
+            val narration = changes[i].optString("narration").take(300)
+            if (narration != shot.narration) { shot.narration = narration; shot.voice = null }
+            if (prompt.isNotBlank() && prompt != shot.prompt) {
+                shot.prompt = prompt
+                shot.video?.let { shot.takes.add(it) }
+                shot.video = null
+            }
+        }
+        ""
+    } catch (e: java.io.IOException) {
+        e.message ?: "تعذر الاتصال بالخادم"
+    } catch (e: org.json.JSONException) {
+        "رد المخرج غير مفهوم، أعد المحاولة"
+    } catch (e: IndexOutOfBoundsException) {
+        "رد المخرج غير مفهوم، أعد المحاولة"
+    }
 }
 
 @Composable
@@ -1814,7 +1948,7 @@ private fun StoryboardDialog(
         if (shot.jobId.isNotEmpty()) {
             try {
                 val (uri, message) = awaitJob(context, shot.jobId, onJob)
-                if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" }
+                if (uri != null) shot.accept(keep(context, uri))
                 else error = message
             } catch (e: java.io.IOException) {
                 error = "تعذر تنزيل الفيديو، أعد المحاولة"
@@ -1823,10 +1957,10 @@ private fun StoryboardDialog(
             error = "أضف صورة البداية مع صورة النهاية"
         } else if (shot.image != null || refs.isNotEmpty()) {
             val (uri, message) = createFromRefs(context, prompt, shot.image, null, quality, seconds, story.aspect, refs, shot.endImage, onJob)
-            if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" } else error = message
+            if (uri != null) shot.accept(keep(context, uri)) else error = message
         } else {
             when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect, onJob)) {
-                is AiVideoResult.Ready -> { shot.video = keep(context, result.uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" }
+                is AiVideoResult.Ready -> shot.accept(keep(context, result.uri))
                 is AiVideoResult.Failed -> error = result.message
             }
         }
@@ -1862,7 +1996,7 @@ private fun StoryboardDialog(
             }
             working = false
             val done = shots.filter { it.video != null }
-            if (ok && done.size >= 2) onMerge(done)
+            if (ok && done.size >= 2) onFilm(done, story.musicFile)
         }
     }
 
@@ -1886,13 +2020,13 @@ private fun StoryboardDialog(
         scope.launch {
             if (shots.all { it.prompt.isBlank() && it.video == null }) {
                 agentStep = "أخطط للمشاهد..."
-                error = planFilm(context, story, count)
+                error = planFilm(context, story, count, seconds)
             }
             if (error.isEmpty()) {
                 val left = shots.count { it.video == null }
                 val one = fetchVideoQuote(quality, seconds, "generate")
                 agentEstimate = "المشاهد المتبقية: " + left + "\n" +
-                    (if (one != null) "الفيديو: نحو " + (one * left) + " نقطة، إضافة إلى صورة الشخصية والموسيقى."
+                    (if (one != null) "الفيديو: نحو " + (one * left) + " نقطة، إضافة إلى صورة الشخصية والموسيقى" + (if (story.voiceOver) "، ونقطة للتعليق في كل مشهد." else ".")
                      else "تعذر حساب التكلفة، وسيُخصم كل طلب من رصيدك.") +
                     "\nيمكنك الإلغاء ومراجعة الأوصاف أولاً."
             }
@@ -1918,14 +2052,23 @@ private fun StoryboardDialog(
                 if (!make(shot)) break
             }
             val complete = !stop && error.isEmpty() && shots.all { it.video != null }
-            if (complete && story.music != "" && story.musicFile == null) {
+            if (complete && story.voiceOver) {
+                for (shot in shots.toList()) {
+                    if (stop || error.isNotEmpty()) break
+                    if (shot.voice != null || shot.narration.isBlank()) continue
+                    agentStep = "أسجّل التعليق..."
+                    val (uri, message) = speak(context, shot.narration)
+                    if (uri != null) shot.voice = uri else error = message
+                }
+            }
+            if (complete && !stop && error.isEmpty() && story.music != "" && story.musicFile == null) {
                 agentStep = "أصنع الموسيقى..."
                 val (uri, message) = createMusic(context, story.music.take(500))
                 if (uri != null) story.musicFile = keep(context, uri) else error = message
             }
             agentStep = ""
             working = false
-            if (complete && error.isEmpty()) onFilm(shots.toList(), story.musicFile)
+            if (complete && !stop && error.isEmpty()) onFilm(shots.toList(), story.musicFile)
         }
     }
 
@@ -1966,7 +2109,7 @@ private fun StoryboardDialog(
             bottomBar = {
                 val done = shots.filter { it.video != null }
                 Button(
-                    enabled = idle && done.size >= 2, onClick = { onMerge(done) },
+                    enabled = idle && done.size >= 2, onClick = { onFilm(done, story.musicFile) },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
                 ) { Text("دمج المشاهد (" + done.size + ")") }
             }
@@ -1984,10 +2127,26 @@ private fun StoryboardDialog(
                     Text(agentStep)
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
+                FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
+                    label = { Text("تعليق صوتي") })
+                if (shots.any { it.prompt.isNotBlank() }) {
+                    var request by remember { mutableStateOf("") }
+                    OutlinedTextField(value = request, onValueChange = { request = it.take(300) }, enabled = idle,
+                        label = { Text("اطلب تعديلاً على الخطة، مثل: اجعل المشهد 2 ليلاً") }, modifier = Modifier.fillMaxWidth())
+                    TextButton(enabled = idle && request.trim().length >= 3, onClick = {
+                        working = true
+                        error = ""
+                        scope.launch {
+                            error = reviseStory(context, story, request.trim())
+                            if (error.isEmpty()) request = ""
+                            working = false
+                        }
+                    }) { Text("عدّل الخطة") }
+                }
                 var selected by remember { mutableStateOf<Shot?>(null) }
                 var previewing by remember { mutableStateOf(false) }
                 val ready = shots.filter { it.video != null }
-                if (previewing) FilmPreview(ready, story.musicFile) { previewing = false }
+                if (previewing) FilmPreview(ready, story.musicFile, story.voiceOver) { previewing = false }
                 if (ready.isNotEmpty()) {
                     Text("الخط الزمني", fontWeight = FontWeight.SemiBold)
                     OutlinedButton(enabled = idle, onClick = { selected = null; previewing = true }) { Text("▶ معاينة الفيلم") }
@@ -1998,6 +2157,24 @@ private fun StoryboardDialog(
                     }
                     selected?.takeIf { it.video != null && it in shots }?.let { s ->
                         ClipEditor(s)
+                        var change by remember(s) { mutableStateOf("") }
+                        var sure by remember(s) { mutableStateOf(false) }
+                        OutlinedTextField(value = change, onValueChange = { change = it.take(500); sure = false }, enabled = idle,
+                            label = { Text("عدّل الفيديو: أضف، احذف، غيّر الكاميرا") }, modifier = Modifier.fillMaxWidth())
+                        TextButton(enabled = idle && change.trim().length >= 3 && s.jobId.isEmpty(), onClick = {
+                            if (!sure) sure = true else {
+                                sure = false
+                                working = true
+                                error = ""
+                                scope.launch {
+                                    when (val result = requestAiVideo(context, change.trim(), quality, seconds, s.video, onJob = { s.jobId = it })) {
+                                        is AiVideoResult.Ready -> s.accept(keep(context, result.uri))
+                                        is AiVideoResult.Failed -> error = result.message
+                                    }
+                                    working = false
+                                }
+                            }
+                        }) { Text(if (sure) "أكّد: يُحسب كمقطع 15 ثانية" else "طبّق التعديل") }
                         Row {
                             val at = shots.indexOf(s)
                             TextButton(enabled = idle && at > 0, onClick = { shots.add(at - 1, shots.removeAt(at)) }) { Text("قدّم") }
@@ -2036,6 +2213,21 @@ private fun StoryboardDialog(
                         value = shot.prompt, onValueChange = { shot.prompt = it.take(500) }, enabled = idle,
                         label = { Text("وصف المشهد") }, modifier = Modifier.fillMaxWidth()
                     )
+                    if (story.voiceOver) {
+                        OutlinedTextField(
+                            value = shot.narration, onValueChange = { shot.narration = it.take(300); shot.voice = null },
+                            enabled = idle, label = { Text("نص الراوي") }, modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(enabled = idle && shot.narration.isNotBlank() && shot.voice == null, onClick = {
+                            working = true
+                            error = ""
+                            scope.launch {
+                                val (uri, message) = speak(context, shot.narration)
+                                if (uri != null) shot.voice = uri else error = message
+                                working = false
+                            }
+                        }) { Text(if (shot.voice == null) "سجّل الصوت (نقطة)" else "الصوت ✓") }
+                    }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -2069,6 +2261,25 @@ private fun StoryboardDialog(
                             Text("↑")
                         }
                         TextButton(enabled = idle && shots.size > 1, onClick = { shots.removeAt(index) }) { Text("حذف") }
+                    }
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = idle && shot.prompt.trim().length >= 3, onClick = {
+                            working = true
+                            error = ""
+                            scope.launch {
+                                val (uri, message) = characterImage(context, shot.prompt,
+                                    "Film still, " + story.aspect + " composition. " + story.heroLook + ". ")
+                                if (uri != null) shot.image = uri else error = message
+                                working = false
+                            }
+                        }) { Text("ارسم البداية (نقطتان)") }
+                        if (shot.takes.isNotEmpty()) TextButton(enabled = idle, onClick = {
+                            val previous = shot.takes.removeAt(0)
+                            shot.video?.let { shot.takes.add(it) }
+                            shot.video = previous
+                            shot.trimStart = 0f
+                            shot.trimEnd = 1f
+                        }) { Text("نسخة أخرى (" + shot.takes.size + ")") }
                     }
                     if (busy === shot) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -2457,10 +2668,16 @@ private suspend fun requestAiVideo(
 // Merge (Media3 Transformer): clips -> one sequence -> cache file, loaded back into the editor
 // ─────────────────────────────────────────────────────────────────────────────
 @OptIn(UnstableApi::class)
+private fun quieter(volume: Float) = ChannelMixingAudioProcessor().apply {
+    putChannelMixingMatrix(ChannelMixingMatrix.create(1, 1).scaleBy(volume))
+    putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(volume))
+}
+
 private fun mergeVideos(
     context: Context,
     clips: List<MergeClip>,
     size: String,
+    voice: Uri? = null,
     onSuccess: (File) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -2477,10 +2694,12 @@ private fun mergeVideos(
     val items = clips.map { clip ->
         val fit = Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
         EditedMediaItem.Builder(clipped(clip.uri, clip.startMs, clip.endMs))
-            .setEffects(Effects(emptyList<AudioProcessor>(), listOf<Effect>(fit)))
+            .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), listOf<Effect>(fit)))
             .build()
     }
-    val composition = Composition.Builder(listOf(EditedMediaItemSequence(items))).build()
+    val sequences = mutableListOf(EditedMediaItemSequence(items))
+    if (voice != null) sequences.add(EditedMediaItemSequence(listOf(EditedMediaItem.Builder(MediaItem.fromUri(voice)).build())))
+    val composition = Composition.Builder(sequences).build()
 
     val transformer = Transformer.Builder(context)
         .addListener(object : Transformer.Listener {
