@@ -323,9 +323,11 @@ fun VideoStudioScreen(
 
     var showCreate by remember { mutableStateOf(false) }
     var showStoryboard by remember { mutableStateOf(false) }
-    val story = remember { loadStory(context) }
+    var story by remember { mutableStateOf(loadStory(context)) }
     LaunchedEffect(story) {
-        snapshotFlow { storyJson(story) }.conflate().collect { json -> withContext(Dispatchers.IO) { saveStory(context, json) } }
+        val shown = story
+        val id = currentProject(context)
+        snapshotFlow { storyJson(shown) }.conflate().collect { json -> withContext(Dispatchers.IO) { saveStory(context, id, json) } }
     }
 
     // Merge state
@@ -351,6 +353,7 @@ fun VideoStudioScreen(
     var aiPrompt by remember { mutableStateOf("") }
     var aiMode by remember { mutableStateOf("generate") }
     var aiQuality by remember { mutableStateOf("720p") }
+    var aiAspect by remember { mutableStateOf("9:16") }
     var aiSeconds by remember { mutableFloatStateOf(6f) }
     var aiQuote by remember { mutableStateOf<Int?>(null) }
     var isGeneratingAi by remember { mutableStateOf(false) }
@@ -538,6 +541,12 @@ fun VideoStudioScreen(
                             )
                         }
                     }
+                    if (aiMode != "edit") Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("المقاس:")
+                        listOf("9:16", "16:9").forEach { a ->
+                            FilterChip(selected = aiAspect == a, onClick = { aiAspect = a }, label = { Text(a) })
+                        }
+                    }
                     if (aiMode == "edit") Text("التعديل يُحسب بسعر ثابت (15 ثانية) مهما كان طول المقطع", style = MaterialTheme.typography.bodySmall)
                     else Text("المدة: " + aiSeconds.toInt() + " ثانية", style = MaterialTheme.typography.bodySmall)
                     if (aiMode != "edit") Slider(
@@ -572,7 +581,8 @@ fun VideoStudioScreen(
                                 prompt = aiPrompt.trim(),
                                 quality = aiQuality,
                                 seconds = aiSeconds.toInt(),
-                                sourceUri = source
+                                sourceUri = source,
+                                aspect = if (source == null) aiAspect else ""
                             )
                             isGeneratingAi = false
                             when (result) {
@@ -741,7 +751,8 @@ fun VideoStudioScreen(
     }
 
     if (showStoryboard) {
-        StoryboardDialog(
+        key(story) { StoryboardDialog(
+            onSwitch = { id -> selectProject(context, id); story = loadStory(context) },
             story = story,
             quality = aiQuality,
             seconds = aiSeconds.toInt(),
@@ -784,7 +795,7 @@ fun VideoStudioScreen(
                 )
                 }
             }
-        )
+        ) }
     }
 
     if (showCreate) {
@@ -1449,12 +1460,46 @@ private class Story {
     var heroLook by mutableStateOf("")
     var music by mutableStateOf("")
     var voiceOver by mutableStateOf(true)
+    var style by mutableStateOf("")
     var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
 }
 
 // ── Project persistence: media lives in filesDir (cacheDir can be wiped), text in project.json ──
-private fun storyDir(context: Context) = File(context.filesDir, "storyboard").apply { mkdirs() }
+// ── Projects: the first one lives in the root folder (where older saves are), others in subfolders ──
+private fun storyRoot(context: Context) = File(context.filesDir, "storyboard").apply { mkdirs() }
+
+private fun currentProject(context: Context): String =
+    context.getSharedPreferences("storyboard", Context.MODE_PRIVATE).getString("current", "").orEmpty()
+
+private fun selectProject(context: Context, id: String) {
+    context.getSharedPreferences("storyboard", Context.MODE_PRIVATE).edit().putString("current", id).apply()
+}
+
+private fun projectDir(context: Context, id: String) =
+    (if (id.isEmpty()) storyRoot(context) else File(storyRoot(context), id)).apply { mkdirs() }
+
+private fun storyDir(context: Context) = projectDir(context, currentProject(context))
+
+private fun listProjects(context: Context): List<Pair<String, String>> {
+    val ids = listOf("") + storyRoot(context).listFiles().orEmpty().filter { it.isDirectory }.map { it.name }.sorted()
+    return ids.mapIndexed { i, id ->
+        val idea = try {
+            JSONObject(File(projectDir(context, id), "project.json").readText()).optString("idea")
+        } catch (e: java.io.IOException) {
+            ""
+        } catch (e: org.json.JSONException) {
+            ""
+        }
+        id to (idea.take(30).ifBlank { "مشروع " + (i + 1) })
+    }
+}
+
+/** Removes only the files of this project; the root folder also holds the other projects. */
+private fun deleteProject(context: Context, id: String) {
+    projectDir(context, id).listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+    if (id.isNotEmpty()) File(storyRoot(context), id).delete()
+}
 
 /** Moves our own cache files (fast), copies picked content. Returns the original uri if that fails. */
 private fun keep(context: Context, uri: Uri): Uri = try {
@@ -1483,15 +1528,15 @@ private fun storyJson(story: Story): String {
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
     return JSONObject().put("idea", story.idea).put("look", story.heroLook)
-        .put("music", story.music).put("voiceOver", story.voiceOver).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
+        .put("music", story.music).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
         .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots).toString()
 }
 
-private fun saveStory(context: Context, json: String) {
+private fun saveStory(context: Context, project: String, json: String) {
     try {
-        val tmp = File(storyDir(context), "project.tmp")
+        val tmp = File(projectDir(context, project), "project.tmp")
         tmp.writeText(json)
-        tmp.renameTo(File(storyDir(context), "project.json"))
+        tmp.renameTo(File(projectDir(context, project), "project.json"))
     } catch (e: java.io.IOException) {
         android.util.Log.w("Storyboard", "save failed", e)
     }
@@ -1509,6 +1554,7 @@ private fun loadStory(context: Context): Story {
         story.heroLook = json.optString("look")
         story.music = json.optString("music")
         story.voiceOver = json.optBoolean("voiceOver", true)
+        story.style = json.optString("style")
         story.musicFile = uri(json.optString("musicFile"))
         story.aspect = json.optString("aspect", "9:16")
         val refs = json.getJSONArray("refs")
@@ -1533,7 +1579,7 @@ private fun loadStory(context: Context): Story {
         // Remove media that the project no longer uses.
         val used = (listOfNotNull(story.musicFile) + story.refs + story.shots.flatMap { listOfNotNull(it.image, it.endImage, it.video, it.voice) + it.takes })
             .mapNotNull { it.lastPathSegment }.toSet()
-        dir.listFiles()?.filter { it.name != "project.json" && it.name !in used }?.forEach { it.delete() }
+        dir.listFiles()?.filter { it.isFile && it.name != "project.json" && it.name !in used }?.forEach { it.delete() }
     } catch (e: org.json.JSONException) {
         saved.renameTo(File(dir, "project.broken"))
     }
@@ -1547,10 +1593,18 @@ private val CAMERA_MOVES = listOf(
     "يسار" to "camera pans left", "ثابتة" to "static camera"
 )
 
+/** One visual style for the whole project: label to the words added to every prompt. */
+private val STYLES = listOf(
+    "بلا" to "", "أنمي" to "2D anime style, cel shading, clean line art",
+    "ثلاثي الأبعاد" to "3D animated film style", "كرتون" to "flat 2D cartoon style",
+    "واقعي" to "photorealistic, cinematic lighting"
+)
+
 private fun shotPrompt(story: Story, shot: Shot): String {
     val look = story.heroLook.trim()
     val extra = (if (look.isEmpty()) "" else ". Main character: " + look) +
-        (if (shot.camera.isEmpty()) "" else ". " + shot.camera)
+        (if (shot.camera.isEmpty()) "" else ". " + shot.camera) +
+        (if (story.style.isEmpty()) "" else ". " + story.style)
     return shot.prompt.trim().take(500 - extra.length) + extra
 }
 
@@ -1909,7 +1963,8 @@ private fun StoryboardDialog(
     seconds: Int,
     onDismiss: () -> Unit,
     onMerge: (List<Shot>) -> Unit,
-    onFilm: (List<Shot>, Uri?) -> Unit
+    onFilm: (List<Shot>, Uri?) -> Unit,
+    onSwitch: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2042,7 +2097,8 @@ private fun StoryboardDialog(
         scope.launch {
             if (story.refs.isEmpty() && story.heroLook.isNotBlank() && shots.any { it.video == null }) {
                 agentStep = "أرسم الشخصية..."
-                val (uri, message) = characterImage(context, story.heroLook)
+                val (uri, message) = characterImage(context, story.heroLook,
+                    story.style + ". Character reference, full body, plain background: ")
                 if (uri != null) story.refs.add(uri) else error = message
             }
             if (error.isEmpty()) for ((i, shot) in shots.toList().withIndex()) {
@@ -2103,6 +2159,37 @@ private fun StoryboardDialog(
                     title = { Text("لوحة المشاهد") },
                     navigationIcon = {
                         IconButton(enabled = idle, onClick = onDismiss) { Icon(Icons.Filled.Close, "إغلاق") }
+                    },
+                    actions = {
+                        var open by remember { mutableStateOf(false) }
+                        var confirmDelete by remember { mutableStateOf(false) }
+                        Box {
+                            TextButton(enabled = idle, onClick = { open = true; confirmDelete = false }) { Text("المشاريع") }
+                            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                                val current = currentProject(context)
+                                val projects = remember(open) { listProjects(context) }
+                                projects.forEach { (id, name) ->
+                                    DropdownMenuItem(
+                                        text = { Text(if (id == current) "✓ " + name else name) },
+                                        onClick = { open = false; if (id != current) onSwitch(id) }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("+ مشروع جديد") },
+                                    onClick = { open = false; onSwitch("p" + System.currentTimeMillis()) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (confirmDelete) "اضغط للتأكيد: حذف نهائي" else "حذف المشروع الحالي") },
+                                    onClick = {
+                                        if (!confirmDelete) confirmDelete = true else {
+                                            open = false
+                                            deleteProject(context, current)
+                                            onSwitch(if (current.isEmpty()) "p" + System.currentTimeMillis() else "")
+                                        }
+                                    }
+                                )
+                            }
+                        }
                     }
                 )
             },
@@ -2192,6 +2279,12 @@ private fun StoryboardDialog(
                     }
                     TextButton(enabled = idle && story.idea.trim().length >= 3, onClick = { direct() }) { Text("قسّم") }
                 }
+                Text("الأسلوب")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    STYLES.forEach { (label, words) ->
+                        FilterChip(selected = story.style == words, enabled = idle, onClick = { story.style = words }, label = { Text(label) })
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("9:16", "16:9").forEach { a ->
                         FilterChip(selected = story.aspect == a, enabled = idle, onClick = { story.aspect = a }, label = { Text(a) })
@@ -2268,7 +2361,7 @@ private fun StoryboardDialog(
                             error = ""
                             scope.launch {
                                 val (uri, message) = characterImage(context, shot.prompt,
-                                    "Film still, " + story.aspect + " composition. " + story.heroLook + ". ")
+                                    story.style + ". Film still, " + story.aspect + " composition. " + story.heroLook + ". ")
                                 if (uri != null) shot.image = uri else error = message
                                 working = false
                             }
@@ -2284,14 +2377,6 @@ private fun StoryboardDialog(
                     if (busy === shot) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 OutlinedButton(enabled = idle, onClick = { shots.add(Shot()) }) { Text("+ مشهد") }
-                var confirmNew by remember { mutableStateOf(false) }
-                TextButton(enabled = idle, onClick = {
-                    if (confirmNew) {
-                        story.idea = ""; story.heroLook = ""; story.music = ""; story.musicFile = null; story.refs.clear()
-                        shots.clear(); shots.add(Shot())
-                    }
-                    confirmNew = !confirmNew
-                }) { Text(if (confirmNew) "اضغط مرة أخرى لمسح المشروع" else "مشروع جديد") }
                 Button(
                     enabled = idle && missing.isNotEmpty() && missing.all { it.prompt.trim().length >= 3 },
                     onClick = {
