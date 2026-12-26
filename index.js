@@ -8879,6 +8879,7 @@ app.post('/api/esp32/ai', async (req, res) => {
               'Current code:\n' + code + '\n\nCompiler output:\n' + (logText || '(empty)');
 
         esp32KeepAlive(req, res);
+        await esp32DropEmptyLicense(b, 1);
         if (!(await dailyTrialGate(req, res, 'esp32_ai'))) return;
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
@@ -9220,12 +9221,28 @@ app.post('/api/github-build/review', async (req, res) => {
     }
 });
 
+// A license whose balance cannot pay this ESP32 request is served like a free user (free models, daily limits).
+async function esp32DropEmptyLicense(b, need) {
+    const key = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : b.licenseKey;
+    if (!isValidLicenseKey(key)) return;
+    let credits = 0;
+    try { credits = await peekLicenseCredits(key, b.deviceId); } catch (_) { /* unknown key: free rules */ }
+    if (credits >= need) return;
+    b.licenseKey = FREE_MODE_KEY;
+    delete b._realLicenseKey;
+    const sel = resolveSelection({ provider: b.provider, providers: b.providers, model: b.model, models: b.models });
+    const chosen = sel.primary && (pickModel(sel.primary, sel.models) || PROVIDER_MODELS[sel.primary]?.[0]);
+    if (sel.primary && !isFreeModel(sel.primary, chosen)) b.provider = b.providers = b.model = b.models = undefined;   // paid pick: use the free models
+}
+
 async function esp32CompileHandler(req, res) {
     const b = req.body || {};
-    const { licenseKey, deviceId } = b;
+    let { licenseKey, deviceId } = b;
     if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid device' });
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
+    await esp32DropEmptyLicense(b, ESP32_COST);
+    licenseKey = b.licenseKey;
 
     const board = mcuNormalizeBoard(b.board);
     const spec = MCU_BOARDS[board];
