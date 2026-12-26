@@ -25046,22 +25046,22 @@ _replace_once(
 _replace_once(
     _PKG + "/ui/components/PaywallSheet.kt",
     'Text("ترخيص دائم - 10$ (الباقة الموصى بها) ⭐")',
-    'Text("باقة 10$ (100 نقطة) ⭐")'
+    'Text("باقة 10$ (94 نقطة) ⭐")'
 )
 _replace_once(
     _PKG + "/ui/components/PaywallSheet.kt",
     'Text("ترخيص دائم - 30$ (دعم سخي)")',
-    'Text("باقة 30$ (350 نقطة)")'
+    'Text("باقة 30$ (282 نقطة)")'
 )
 _replace_once(
     _PKG + "/ui/components/PaywallSheet.kt",
     'Text("ترخيص دائم - 65$ (باقة المحترفين) 💼")',
-    'Text("باقة 65$ (800 نقطة) 💼")'
+    'Text("باقة 65$ (660 نقطة) 💼")'
 )
 _replace_once(
     _PKG + "/ui/components/PaywallSheet.kt",
     'Text("ترخيص دائم - 130$ (باقة الشركات) 🏢")',
-    'Text("باقة 130$ (1800 نقطة) 🏢")'
+    'Text("باقة 130$ (1320 نقطة) 🏢")'
 )
 
 # 5. MainViewModel: رسالة الخطأ الجديدة. الـ when في aiErrorMessage تعبير ويجب أن يكون شاملاً
@@ -35760,10 +35760,10 @@ _z_replace_region(_Z_PAYWALL, "                        BillingState.Unavailable 
     '                            "الدفع عبر Google Play غير متاح. استخدم كود التفعيل أو ثبّت التطبيق من Google Play."\n')
 _z_replace_region(_Z_PAYWALL, "                Button(\n                    onClick = onBuyLicense10,", "            }\n\n            // آخر عمليات التفعيل",
 r'''                val packs = listOf(
-                    "credits_100" to "100 نقطة — 4.99$ ⭐",
-                    "credits_350" to "350 نقطة — 14.99$",
-                    "credits_800" to "800 نقطة — 29.99$ 💼",
-                    "credits_1800" to "1800 نقطة — 59.99$ 🏢"
+                    "credits_100" to "40 نقطة — 4.99$ ⭐",
+                    "credits_350" to "120 نقطة — 14.99$",
+                    "credits_800" to "260 نقطة — 29.99$ 💼",
+                    "credits_1800" to "520 نقطة — 59.99$ 🏢"
                 )
                 packs.forEach { (productId, label) ->
                     Button(
@@ -36451,10 +36451,10 @@ fun PaywallSheet(
                 modifier = Modifier.padding(bottom = 4.dp)
             )
             val packs = listOf(
-                "credits_100" to "100 نقطة — 4.99$ ⭐",
-                "credits_350" to "350 نقطة — 14.99$",
-                "credits_800" to "800 نقطة — 29.99$ 💼",
-                "credits_1800" to "1800 نقطة — 59.99$ 🏢"
+                "credits_100" to "40 نقطة — 4.99$ ⭐",
+                "credits_350" to "120 نقطة — 14.99$",
+                "credits_800" to "260 نقطة — 29.99$ 💼",
+                "credits_1800" to "520 نقطة — 59.99$ 🏢"
             )
             packs.forEach { (productId, label) ->
                 Button(
@@ -37354,7 +37354,7 @@ write_file("PLAY_STORE_CHECKLIST.md", r'''# قائمة النشر على Google 
 
 ## 1) المنتجات داخل التطبيق (Monetize → Products)
 أنشئ هذه المعرّفات حرفياً (يستخدمها BillingManager):
-- منتجات استهلاكية (In-app products): `credits_100` (4.99$) · `credits_350` (14.99$) · `credits_800` (29.99$) · `credits_1800` (59.99$)
+- منتجات استهلاكية (In-app products): `credits_100` (40 نقطة، 4.99$) · `credits_350` (120 نقطة، 14.99$) · `credits_800` (260 نقطة، 29.99$) · `credits_1800` (520 نقطة، 59.99$)
 - منتج لمرة واحدة: `premium_lifetime`
 - اشتراك شهري: `premium_monthly`
 - فعّل كل المنتجات (Active) وانشر نسخة إلى مسار اختبار مغلق/داخلي قبل التجربة.
@@ -37523,10 +37523,10 @@ object NowPaymentsCheckout {
     }
 
     val packs: List<Pack> = listOf(
-        Pack("pack_10", 10, 100, "⭐", BuildConfig.NOWPAYMENTS_LINK_10),
-        Pack("pack_30", 30, 350, "", BuildConfig.NOWPAYMENTS_LINK_30),
-        Pack("pack_65", 65, 800, "\uD83D\uDCBC", BuildConfig.NOWPAYMENTS_LINK_65),
-        Pack("pack_130", 130, 1800, "\uD83C\uDFE2", BuildConfig.NOWPAYMENTS_LINK_130)
+        Pack("pack_10", 10, 94, "⭐", BuildConfig.NOWPAYMENTS_LINK_10),
+        Pack("pack_30", 30, 282, "", BuildConfig.NOWPAYMENTS_LINK_30),
+        Pack("pack_65", 65, 660, "\uD83D\uDCBC", BuildConfig.NOWPAYMENTS_LINK_65),
+        Pack("pack_130", 130, 1320, "\uD83C\uDFE2", BuildConfig.NOWPAYMENTS_LINK_130)
     )
 
     private val http: OkHttpClient by lazy {
@@ -45824,10 +45824,10 @@ object NowPaymentsCheckout {
     }
 
     val packs = listOf(
-        Pack("pack_10", 10, 100, "⭐", BuildConfig.NOWPAYMENTS_LINK_10),
-        Pack("pack_30", 30, 350, "", BuildConfig.NOWPAYMENTS_LINK_30),
-        Pack("pack_65", 65, 800, "💼", BuildConfig.NOWPAYMENTS_LINK_65),
-        Pack("pack_130", 130, 1800, "🏢", BuildConfig.NOWPAYMENTS_LINK_130)
+        Pack("pack_10", 10, 94, "⭐", BuildConfig.NOWPAYMENTS_LINK_10),
+        Pack("pack_30", 30, 282, "", BuildConfig.NOWPAYMENTS_LINK_30),
+        Pack("pack_65", 65, 660, "💼", BuildConfig.NOWPAYMENTS_LINK_65),
+        Pack("pack_130", 130, 1320, "🏢", BuildConfig.NOWPAYMENTS_LINK_130)
     )
 
     private val http by lazy {
@@ -46278,10 +46278,10 @@ object NowPaymentsCheckout {
         val label: String get() = "باقة ${usd}$ — ${points} نقطة $emoji".trim()
     }
     val packs = listOf(
-        Pack("pack_10", 10, 100, "⭐"),
-        Pack("pack_30", 30, 350, ""),
-        Pack("pack_65", 65, 800, "💼"),
-        Pack("pack_130", 130, 1800, "🏢")
+        Pack("pack_10", 10, 94, "⭐"),
+        Pack("pack_30", 30, 282, ""),
+        Pack("pack_65", 65, 660, "💼"),
+        Pack("pack_130", 130, 1320, "🏢")
     )
 
     private val http by lazy {

@@ -6475,10 +6475,10 @@ async function handleFailure(jobId, deviceId, type, reason, publicMessage) {
 // 16. Google Play Billing (consumable credit packs) + AI content reports
 // ============================================================================
 let CREDITS_PRODUCTS = {
-    'credits_100': 100,
-    'credits_350': 350,
-    'credits_800': 800,
-    'credits_1800': 1800
+    'credits_100': 40,
+    'credits_350': 120,
+    'credits_800': 260,
+    'credits_1800': 520
 };
 // Optional override: PLAY_CREDITS_PRODUCTS='{"credits_100":100,"credits_500":500}'
 try {
