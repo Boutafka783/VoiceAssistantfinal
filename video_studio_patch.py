@@ -1451,6 +1451,64 @@ private class Shot(startImage: Uri? = null) {
     var narration by mutableStateOf("")
     var voice by mutableStateOf<Uri?>(null)
     var endImage by mutableStateOf<Uri?>(null)
+    var continuation by mutableStateOf(false) // start image is the previous shot's last frame
+}
+
+/** A saved character, place or product, shared by all projects and called as @name. */
+private data class Ingredient(val name: String, val note: String, val file: String)
+
+private fun ingredientDir(context: Context) = File(context.filesDir, "ingredients").apply { mkdirs() }
+
+private fun loadIngredients(context: Context): List<Ingredient> = try {
+    val a = org.json.JSONArray(File(ingredientDir(context), "list.json").readText())
+    (0 until a.length()).map { a.getJSONObject(it) }
+        .map { Ingredient(it.getString("name"), it.optString("note"), it.getString("file")) }
+} catch (e: Exception) { emptyList() }
+
+private fun saveIngredients(context: Context, items: List<Ingredient>) {
+    val a = org.json.JSONArray()
+    items.forEach { a.put(JSONObject().put("name", it.name).put("note", it.note).put("file", it.file)) }
+    File(ingredientDir(context), "list.json").writeText(a.toString())
+}
+
+private fun mentioned(prompt: String, items: List<Ingredient>) = items.filter {
+    Regex("@" + Regex.escape(it.name) + "(?![\\p{L}\\p{N}_])").containsMatchIn(prompt)
+}
+
+@Composable
+private fun IngredientLibrary(enabled: Boolean, items: androidx.compose.runtime.snapshots.SnapshotStateList<Ingredient>) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var name by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val clean = name.trim()
+        if (uri != null && clean.isNotEmpty() && items.none { it.name == clean }) {
+            val file = "ing_" + System.currentTimeMillis() + ".jpg"
+            try {
+                context.contentResolver.openInputStream(uri)!!.use { i ->
+                    File(ingredientDir(context), file).outputStream().use { i.copyTo(it) }
+                }
+                items.add(Ingredient(clean, note.trim(), file))
+                saveIngredients(context, items)
+                name = ""; note = ""
+            } catch (e: java.io.IOException) {
+                android.util.Log.w("Storyboard", "ingredient not saved", e)
+            }
+        }
+    }
+    Text("مكتبة المكوّنات (اكتب @الاسم في وصف المشهد، حتى 3)", fontWeight = FontWeight.SemiBold)
+    items.toList().forEach { item ->
+        TextButton(enabled = enabled, onClick = {
+            items.remove(item); saveIngredients(context, items); File(ingredientDir(context), item.file).delete()
+        }) { Text("@" + item.name + "  ✕") }
+    }
+    OutlinedTextField(value = name, onValueChange = { name = it.filter { c -> c.isLetterOrDigit() || c == '_' }.take(20) },
+        enabled = enabled, label = { Text("اسم المكوّن") }, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(value = note, onValueChange = { note = it.take(60) },
+        enabled = enabled, label = { Text("وصف قصير") }, modifier = Modifier.fillMaxWidth())
+    TextButton(enabled = enabled && name.isNotBlank() && items.none { it.name == name }, onClick = { pick.launch("image/*") }) {
+        Text("اختر صورة وأضف")
+    }
 }
 
 private class Story {
@@ -1522,7 +1580,7 @@ private fun storyJson(story: Story): String {
     fun name(uri: Uri?) = uri?.lastPathSegment.orEmpty()
     val shots = org.json.JSONArray()
     story.shots.forEach {
-        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("job", it.jobId).put("narration", it.narration).put("voice", name(it.voice))
+        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("cont", it.continuation).put("job", it.jobId).put("narration", it.narration).put("voice", name(it.voice))
             .put("takes", org.json.JSONArray(it.takes.map { t -> name(t) }))
             .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
@@ -1572,6 +1630,7 @@ private fun loadStory(context: Context): Story {
                 s.optJSONArray("takes")?.let { list -> for (t in 0 until list.length()) uri(list.getString(t))?.let { takes.add(it) } }
                 endImage = uri(s.optString("end"))
                 video = uri(s.optString("video"))
+                continuation = s.optBoolean("cont")
                 trimStart = s.optDouble("in", 0.0).toFloat()
                 trimEnd = s.optDouble("out", 1.0).toFloat()
             })
@@ -1600,12 +1659,12 @@ private val STYLES = listOf(
     "واقعي" to "photorealistic, cinematic lighting"
 )
 
-private fun shotPrompt(story: Story, shot: Shot): String {
+private fun shotPrompt(story: Story, shot: Shot, used: List<Ingredient>): String {
     val look = story.heroLook.trim()
-    val extra = (if (look.isEmpty()) "" else ". Main character: " + look) +
+    val extra = (used.joinToString("") { ". " + it.name + ": " + it.note } + if (look.isEmpty()) "" else ". Main character: " + look) +
         (if (shot.camera.isEmpty()) "" else ". " + shot.camera) +
-        (if (story.style.isEmpty()) "" else ". " + story.style)
-    return shot.prompt.trim().take(500 - extra.length) + extra
+        (if (story.style.isEmpty()) "" else ". " + story.style)).take(300)
+    return shot.prompt.trim().replace("@", "").take(440 - extra.length) + extra
 }
 
 /** The director: asks the chat model to cut an idea into shot descriptions. */
@@ -1972,13 +2031,14 @@ private fun StoryboardDialog(
     var error by remember { mutableStateOf("") }
     val shots = story.shots
     var picking by remember { mutableStateOf<Shot?>(null) }
+    val library = remember { androidx.compose.runtime.mutableStateListOf<Ingredient>().apply { addAll(loadIngredients(context)) } }
     var working by remember { mutableStateOf(false) }
     var stop by remember { mutableStateOf(false) }
     var count by remember { mutableIntStateOf(4) }
     var estimate by remember { mutableStateOf<String?>(null) }
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val shot = picking
-        if (uri != null && shot != null) scope.launch { shot.image = withContext(Dispatchers.IO) { keep(context, uri) } }
+        if (uri != null && shot != null) scope.launch { shot.image = withContext(Dispatchers.IO) { keep(context, uri) }; shot.continuation = false }
     }
     val pickRefs = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) { scope.launch {
@@ -1996,9 +2056,17 @@ private fun StoryboardDialog(
     suspend fun make(shot: Shot): Boolean {
         busy = shot
         error = ""
-        val prompt = shotPrompt(story, shot)
-        // A start frame wins over the references: providers do not reliably accept both.
-        val refs = if (shot.image == null) story.refs.toList() else emptyList()
+        val used = mentioned(shot.prompt, library).take(3)
+        var prompt = shotPrompt(story, shot, used)
+        var refs = (used.map { Uri.fromFile(File(ingredientDir(context), it.file)) } + story.refs).take(3)
+        var start = shot.image
+        val first = start
+        if (first != null && shot.continuation && shot.endImage == null && refs.isNotEmpty()) {
+            // Providers refuse a start frame together with references: send the frame as the first reference.
+            refs = listOf(first) + refs.take(2)
+            start = null
+            prompt = "Begin exactly from the first reference image. " + prompt
+        } else if (first != null) refs = emptyList()
         val onJob: (String) -> Unit = { shot.jobId = it }
         if (shot.jobId.isNotEmpty()) {
             try {
@@ -2008,10 +2076,10 @@ private fun StoryboardDialog(
             } catch (e: java.io.IOException) {
                 error = "تعذر تنزيل الفيديو، أعد المحاولة"
             }
-        } else if (shot.endImage != null && shot.image == null) {
+        } else if (shot.endImage != null && start == null) {
             error = "أضف صورة البداية مع صورة النهاية"
-        } else if (shot.image != null || refs.isNotEmpty()) {
-            val (uri, message) = createFromRefs(context, prompt, shot.image, null, quality, seconds, story.aspect, refs, shot.endImage, onJob)
+        } else if (start != null || refs.isNotEmpty()) {
+            val (uri, message) = createFromRefs(context, prompt, start, null, quality, seconds, story.aspect, refs, shot.endImage, onJob)
             if (uri != null) shot.accept(keep(context, uri)) else error = message
         } else {
             when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect, onJob)) {
@@ -2296,6 +2364,7 @@ private fun StoryboardDialog(
                     }
                     if (story.refs.isNotEmpty()) TextButton(enabled = idle, onClick = { story.refs.clear() }) { Text("مسح") }
                 }
+                IngredientLibrary(idle, library)
                 OutlinedTextField(
                     value = story.heroLook, onValueChange = { story.heroLook = it.take(150) }, enabled = idle,
                     label = { Text("وصف الشخصية (ثابت)") }, modifier = Modifier.fillMaxWidth()
@@ -2320,6 +2389,11 @@ private fun StoryboardDialog(
                                 working = false
                             }
                         }) { Text(if (shot.voice == null) "سجّل الصوت (نقطة)" else "الصوت ✓") }
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        library.forEach { item ->
+                            TextButton(enabled = idle, onClick = { shot.prompt = (shot.prompt + " @" + item.name).trim().take(500) }) { Text("@" + item.name) }
+                        }
                     }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2346,7 +2420,7 @@ private fun StoryboardDialog(
                         TextButton(enabled = idle && shot.video != null, onClick = {
                             scope.launch {
                                 val frame = lastFrame(context, shot.video!!)
-                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(keep(context, frame)))
+                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(keep(context, frame)).apply { continuation = true })
                                 else error = "تعذر أخذ آخر إطار"
                             }
                         }) { Text("مدّد") }
@@ -2362,7 +2436,7 @@ private fun StoryboardDialog(
                             scope.launch {
                                 val (uri, message) = characterImage(context, shot.prompt,
                                     story.style + ". Film still, " + story.aspect + " composition. " + story.heroLook + ". ")
-                                if (uri != null) shot.image = uri else error = message
+                                if (uri != null) { shot.image = uri; shot.continuation = false } else error = message
                                 working = false
                             }
                         }) { Text("ارسم البداية (نقطتان)") }
