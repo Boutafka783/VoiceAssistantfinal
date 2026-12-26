@@ -1049,6 +1049,7 @@ jobs:
         run: |
           [ -f browser_agent_patch.py ] || { echo "❌ ERROR: browser_agent_patch.py not found in repo root!"; exit 1; }
           python browser_agent_patch.py
+          python browser_code_patch.py
 
       - name: Apply GitHub Build patch (build apps on the user GitHub from the browser)
         run: |
