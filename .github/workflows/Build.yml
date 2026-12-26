@@ -1142,6 +1142,13 @@ jobs:
           [ -f failover_all_patch.py ] || { echo "❌ ERROR: failover_all_patch.py not found in repo root!"; exit 1; }
           python failover_all_patch.py
 
+      - name: Live voice barge-in fix (must run after every patch)
+        run: |
+          [ -f live_bargein_patch.py ] || { echo "❌ ERROR: live_bargein_patch.py not found in repo root!"; exit 1; }
+          python live_bargein_patch.py
+          [ -f live_gemini_patch.py ] || { echo "❌ ERROR: live_gemini_patch.py not found in repo root!"; exit 1; }
+          python live_gemini_patch.py
+
       - name: Build Release APK + AAB
         run: |
           set -o pipefail
