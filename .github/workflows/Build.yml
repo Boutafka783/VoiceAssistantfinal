@@ -1032,6 +1032,7 @@ jobs:
         run: |
           [ -f browser_chat_patch.py ] || { echo "❌ ERROR: browser_chat_patch.py not found in repo root!"; exit 1; }
           python browser_chat_patch.py
+          python app_site_route_patch.py
 
       - name: Apply Agent Context patch (open labs / browser from chat context)
         env:
