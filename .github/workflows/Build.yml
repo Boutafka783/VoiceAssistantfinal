@@ -1156,6 +1156,7 @@ jobs:
           python phone_control_patch.py
           python chat_bubble_patch.py
           python agent_vision_patch.py
+          python device_info_patch.py
 
       - name: Build Release APK + AAB
         run: |
