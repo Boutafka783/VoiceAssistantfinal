@@ -415,6 +415,8 @@ app.use(async (req, res, next) => {
     } catch (e) { console.warn('[openrouter] license check:', e.message); }
     orLicense.run(ok, next);
 });
+// Licensed requests with credits use OpenRouter only; everything else uses the direct provider keys.
+function orOnly() { return !!OR_PAID && orLicense.getStore() === true; }
 function orKey() {
     if (orLicense.getStore() !== true) throw new Error('openrouter 402: license required');
     return OR_PAID;
@@ -1489,6 +1491,12 @@ function markModelOk(provider, model) { modelCooldown.delete(`${provider}:${mode
 function buildModelChain(order, models, fallback, primary, onlyFree, allowModeration = false) {
     const chain = [];
     const seen = new Set();
+    // Paid: only the providers served through OpenRouter. Moderation keeps its own model.
+    if (orOnly() && !onlyFree && !(allowModeration && (primary || order[0]) === 'mistral')) {
+        const viaOR = order.filter(p => OR_VENDOR[p]);
+        order = viaOR.length ? viaOR : Object.keys(OR_VENDOR).reverse();
+        if (!OR_VENDOR[primary]) primary = undefined;
+    }
     const main = primary || order[0];
     const strict = fallback === false || (allowModeration && main === 'mistral');
     for (const p of order) {
@@ -1567,7 +1575,7 @@ async function callOne(provider, model, messages, systemPrompt, attachments, web
     try {
         if (provider === 'gemini') {
             // No direct Gemini key: go through OpenRouter (orKey() allows licensed requests only). Web search needs the direct key.
-            if (!GEMINI_API_KEYS.length && OR_PAID && !webSearch) return await callPaidOR('gemini', model, messages, systemPrompt, attachments, ac.signal);
+            if ((orOnly() || (!GEMINI_API_KEYS.length && OR_PAID)) && !webSearch) return await callPaidOR('gemini', model, messages, systemPrompt, attachments, ac.signal);
             let lastErr;
             const tries = Math.min(Math.max(GEMINI_API_KEYS.length, 1), 2);
             for (let i = 0; i < tries; i++) {
@@ -2004,7 +2012,7 @@ async function orVideoJob(body, submitTimeoutMs = 60_000) {
 }
 
 async function callGemini(apiKey, model, messages, systemPrompt, attachments, signal, webSearch) {
-    if (OR_PAID && !webSearch && !FREE_MODELS.has(model)) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal);
+    if (OR_PAID && !webSearch && (orOnly() || !FREE_MODELS.has(model))) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -2032,7 +2040,7 @@ async function callGemini(apiKey, model, messages, systemPrompt, attachments, si
 }
 
 async function callOpenAI(apiKey, model, messages, systemPrompt, signal) {
-    if (OR_PAID) return callPaidOR('openai', model, messages, systemPrompt, null, signal);
+    if (orOnly()) return callPaidOR('openai', model, messages, systemPrompt, null, signal);
     const url = 'https://api.openai.com/v1/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], max_tokens: 8192 };
@@ -2121,7 +2129,7 @@ async function* streamMistralModeration(apiKey, model, messages, signal, meter) 
 
 // DeepSeek uses an OpenAI-compatible API (text only: attachments are not sent).
 async function callDeepSeek(apiKey, model, messages, systemPrompt, signal) {
-    if (OR_PAID) return callPaidOR('deepseek', model, messages, systemPrompt, null, signal);
+    if (orOnly()) return callPaidOR('deepseek', model, messages, systemPrompt, null, signal);
     const url = 'https://api.deepseek.com/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], max_tokens: 8192 };
@@ -2231,7 +2239,7 @@ async function* streamFreeCompat(provider, apiKey, model, messages, systemPrompt
 }
 
 async function callClaude(apiKey, model, messages, systemPrompt, attachments, signal) {
-    if (OR_PAID) return callPaidOR('claude', model, messages, systemPrompt, attachments, signal);
+    if (orOnly()) return callPaidOR('claude', model, messages, systemPrompt, attachments, signal);
     const url = 'https://api.anthropic.com/v1/messages';
     const claudeMessages = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     if (attachments && attachments.length > 0) {
@@ -2257,7 +2265,7 @@ async function callClaude(apiKey, model, messages, systemPrompt, attachments, si
 
 // --- Streaming generators ---
 async function* streamGemini(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (OR_PAID && (!apiKey || !FREE_MODELS.has(model))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (OR_PAID && (orOnly() || !apiKey || !FREE_MODELS.has(model))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -2295,7 +2303,7 @@ async function* streamGemini(apiKey, model, messages, systemPrompt, attachments,
 }
 
 async function* streamOpenAI(apiKey, model, messages, systemPrompt, signal, meter) {
-    if (OR_PAID) { yield* streamPaidOR('openai', model, messages, systemPrompt, null, signal, meter); return; }
+    if (orOnly()) { yield* streamPaidOR('openai', model, messages, systemPrompt, null, signal, meter); return; }
     const url = 'https://api.openai.com/v1/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], stream: true, stream_options: { include_usage: true }, max_tokens: 8192 };
@@ -2324,7 +2332,7 @@ async function* streamOpenAI(apiKey, model, messages, systemPrompt, signal, mete
 }
 
 async function* streamDeepSeek(apiKey, model, messages, systemPrompt, signal, meter) {
-    if (OR_PAID) { yield* streamPaidOR('deepseek', model, messages, systemPrompt, null, signal, meter); return; }
+    if (orOnly()) { yield* streamPaidOR('deepseek', model, messages, systemPrompt, null, signal, meter); return; }
     const url = 'https://api.deepseek.com/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], stream: true, stream_options: { include_usage: true }, max_tokens: 8192 };
@@ -2353,7 +2361,7 @@ async function* streamDeepSeek(apiKey, model, messages, systemPrompt, signal, me
 }
 
 async function* streamClaude(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (OR_PAID) { yield* streamPaidOR('claude', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (orOnly()) { yield* streamPaidOR('claude', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = 'https://api.anthropic.com/v1/messages';
     const base = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     if (attachments && attachments.length > 0) {
@@ -3344,7 +3352,7 @@ app.post('/api/ai/image', async (req, res) => {
         }
         if (!b64) for (const model of chain) {
             try {
-                if (OR_PAID) {   // paid key first (like image editing): direct Gemini keys have no image quota unless billed
+                if (orOnly()) {   // licensed only; free requests use the direct keys: direct Gemini keys have no image quota unless billed
                     const out = await orGenerateImage(model, prompt, 90_000);
                     b64 = out.image; mime = out.mime; billingMeta = out; usedModel = model;
                     break;
@@ -3417,7 +3425,7 @@ const GEMINI_EDIT_TOTAL_MS = 90_000;         // all Gemini models together; leav
 const AGNES_EDIT_TIMEOUT_MS = 110_000;   // 80s + 110s stays under the app's 240s call timeout
 
 async function editGeminiOnce(model, prompt, mime, image, timeoutMs) {
-    if (OR_PAID) return orEditImage(model, prompt, mime, image, timeoutMs);
+    if (orOnly()) return orEditImage(model, prompt, mime, image, timeoutMs);
     const apiKey = getNextGeminiKey();
     if (!apiKey) throw new Error('gemini: no key');
     const r = await fetchWithTimeout(
@@ -4093,7 +4101,7 @@ async function hasPaidLicense(key, deviceId) {
 
 async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
     const attempts = [];
-    if (GROQ_API_KEYS.length) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
+    if (GROQ_API_KEYS.length && !orOnly()) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
     const oa = openaiSttTarget(licensed);
     if (oa) attempts.push({ provider: 'openai', model: oa.model });
     if (attempts.length === 0) { const e = new Error('STT_NOT_CONFIGURED'); e.code = 'STT_NOT_CONFIGURED'; throw e; }
@@ -5232,7 +5240,7 @@ async function settleOpenRouterVideoJob(jobId, meta = {}) {
 
 async function generateVideoWithOmni(prompt, deviceId, jobId) {
     let buffer;
-    if (OR_PAID) {
+    if (OR_PAID && await paidJob(jobId)) {
         buffer = await orLicense.run(await paidJob(jobId), () => orVideo(prompt));
         if (buffer.openRouterBilling) await settleOpenRouterVideoJob(jobId, buffer.openRouterBilling);
     } else {
@@ -5247,7 +5255,7 @@ async function generateVideoWithOmni(prompt, deviceId, jobId) {
 
 async function editVideoWithOmni(file, prompt, deviceId, jobId) {
     let buffer;
-    if (OR_PAID) {
+    if (OR_PAID && await paidJob(jobId)) {
         buffer = await orLicense.run(await paidJob(jobId), () => orEditVideo(file, prompt));
         if (buffer.openRouterBilling) await settleOpenRouterVideoJob(jobId, buffer.openRouterBilling);
     } else {
@@ -5272,7 +5280,7 @@ async function generateVideoPaidChain(prompt, deviceId, jobId) {
 }
 
 async function generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase) {
-    if (OR_PAID) {
+    if (OR_PAID && await paidJob(jobId)) {
         const paid = await paidJob(jobId);
         const make = () => audio ? orAudioVideo(prompt, image, audio, publicBase) : orVideo(prompt, image);
         const buffer = await orLicense.run(paid, make);
