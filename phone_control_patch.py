@@ -39,6 +39,9 @@ class ZvControlService : AccessibilityService() {
             private set
         /** Switched on by the user from the floating button, for the current conversation only. */
         var allowed = false
+        /** Same, for the text agent (switched on from the settings menu). */
+        var agentOn = false
+        var stopRequested = false
 
         fun handle(msg: JSONObject, reply: (String) -> Unit) {
             val id = msg.optString("id")
@@ -55,7 +58,7 @@ class ZvControlService : AccessibilityService() {
             }
         }
 
-        fun cancelPending() { instance?.dismiss() }
+        fun cancelPending() { instance?.answer("Cancelled.") }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -72,8 +75,10 @@ class ZvControlService : AccessibilityService() {
 
     override fun onDestroy() {
         dismiss()
+        hideStop()
         instance = null
         allowed = false
+        agentOn = false
         super.onDestroy()
     }
 
@@ -176,6 +181,30 @@ class ZvControlService : AccessibilityService() {
         }
     }
 
+    private var stopButton: View? = null
+
+    fun showStop() {
+        if (stopButton != null) return
+        val b = Button(this).apply {
+            text = t("⛔ إيقاف الوكيل", "⛔ Stop agent")
+            setOnClickListener {
+                agentOn = false
+                stopRequested = true
+                answer("The user stopped phone control.")
+                hideStop()
+            }
+        }
+        val p = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = 60 }
+        try { getSystemService(WindowManager::class.java).addView(b, p); stopButton = b } catch (_: Exception) { }
+    }
+
+    fun hideStop() {
+        stopButton?.let { try { getSystemService(WindowManager::class.java).removeView(it) } catch (_: Exception) { } }
+        stopButton = null
+    }
+
     private var pending: ((String) -> Unit)? = null
     private val expire = Runnable { answer("The user did not answer. Nothing was done.") }
 
@@ -207,11 +236,11 @@ class ZvControlService : AccessibilityService() {
         button(t("✅ سماح", "✅ Allow")) {
             dismiss() // remove the dialog first so it isn't the active window
             main.postDelayed({
-                done(if (allowed) result(try { action() } catch (_: Exception) { false }) else "Phone control is off.")
+                done(if (allowed || agentOn) result(try { action() } catch (_: Exception) { false }) else "Phone control is off.")
             }, 250L)
         }
         button(t("❌ رفض", "❌ Deny")) { answer("The user refused. Do not retry.") }
-        button(t("⛔ إيقاف التحكم", "⛔ Stop control")) { allowed = false; answer("The user stopped phone control.") }
+        button(t("⛔ إيقاف التحكم", "⛔ Stop control")) { allowed = false; agentOn = false; stopRequested = true; answer("The user stopped phone control.") }
         pending = done
         dialog = box
         val params = WindowManager.LayoutParams(
@@ -259,13 +288,102 @@ def swap(path, old, new):
     files[path] = s.replace(old, new)
 
 
+RUNNER = PKG + "/data/AgentRunner.kt"
+AGENT_API = PKG + "/data/AgentService.kt"
+SVC = "com.zevorix.assistant.service.ZvControlService"
+
+
+def find(name):
+    for root, _, names in os.walk(PKG):
+        if name in names:
+            return os.path.join(root, name).replace("\\", "/")
+    raise RuntimeError("%s: %s not found" % (MARK, name))
+
+
+def patch_agent():
+    a = '            .put("lang", lang)\n'
+    swap(AGENT_API, a, a + '            .put("phone", %s.agentOn)\n' % SVC)
+
+    swap(RUNNER, "MAX_TURNS = 10 ", "MAX_TURNS = 16 ")
+    a = '        for (i in 0 until MAX_TURNS) {\n'
+    swap(RUNNER, a, '''        %(s)s.stopRequested = false
+        try {
+''' % {"s": SVC} + a + '''            if (%s.stopRequested) return tr(lang, "أوقفت التحكم بالهاتف.", "Phone control stopped.")
+''' % SVC)
+    a = '        return tr(lang, "توقف الوكيل بعد أقصى عدد من الخطوات.", "The agent stopped after the maximum number of steps.")\n'
+    swap(RUNNER, a, a + '        } finally {\n            %s.instance?.hideStop()\n        }\n' % SVC)
+    a = '                        withContext(Dispatchers.Main) { exec(ctx, r.tool, r.args, host) }\n'
+    swap(RUNNER, a, '''                        withContext(Dispatchers.Main) {
+                            if (%(s)s.agentOn && r.tool in PHONE_TOOLS) phone(r.tool, r.args)
+                            else exec(ctx, r.tool, r.args, host)
+                        }
+''' % {"s": SVC})
+    a = '    private fun confirmText('
+    swap(RUNNER, a, '''    private val PHONE_TOOLS = setOf("read_screen", "tap", "type_text", "scroll", "open_app", "go_back", "go_home")
+
+    private suspend fun phone(tool: String, args: JSONObject): String {
+        val service = %(s)s.instance ?: return json(false, "control service is off")
+        service.showStop()
+        return kotlinx.coroutines.suspendCancellableCoroutine { c ->
+            c.invokeOnCancellation { %(s)s.cancelPending() }
+            service.run(tool, args) { if (c.isActive) c.resumeWith(Result.success(it.take(7500))) }
+        }
+    }
+
+''' % {"s": SVC} + a)
+
+    vm = find("MainViewModel.kt")
+    a = '    fun toggleAgentMode() {\n'
+    swap(vm, a, '''    fun toggleAgentPhone() {
+        val app = getApplication<Application>()
+        val lang = _uiState.value.language
+        if (%(s)s.agentOn) {
+            %(s)s.agentOn = false
+            repository.addAssistantMessage(lang.tr("تم إيقاف تحكم الوكيل بالهاتف.", "Agent phone control is off."))
+        } else if (%(s)s.instance == null) {
+            repository.addAssistantMessage(lang.tr("فعّل خدمة Zevorix Control ثم اضغط الخيار مرة أخرى.",
+                "Enable the Zevorix Control service, then tap the option again."))
+            app.startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        } else {
+            %(s)s.agentOn = true
+            if (!_uiState.value.agentMode) toggleAgentMode()
+            repository.addAssistantMessage(lang.tr(
+                "تحكم الوكيل بالهاتف مفعّل. سيُرسل نص الشاشة إلى مزود الذكاء المختار، وسأطلب موافقتك قبل الضغط والكتابة وفتح التطبيقات.",
+                "Agent phone control is on. Screen text goes to your selected AI provider; I'll ask before tapping, typing or opening apps."))
+        }
+    }
+
+''' % {"s": SVC} + a)
+
+    screen = find("MainScreen.kt")
+    a = '''                                        viewModel.toggleAgentMode()
+                                    }
+                                )
+'''
+    swap(screen, a, a + '''                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (%s.agentOn) state.language.tr("تحكم الوكيل بالهاتف: مفعّل", "Agent phone control: ON")
+                                            else state.language.tr("تحكم الوكيل بالهاتف", "Agent phone control")
+                                        )
+                                    },
+                                    leadingIcon = { Text("🖐") },
+                                    onClick = {
+                                        showSettingsMenu = false
+                                        viewModel.toggleAgentPhone()
+                                    }
+                                )
+''' % SVC)
+
+
 def main():
     if os.path.exists(CONTROL):
         print(">> %s already applied" % MARK)
         return
 
     a = 'if (context.isNotBlank()) start.put("persona", context)\n'
-    swap(SESSION, a, a + '        start.put("control", true)\n')
+    swap(SESSION, a, a + '        start.put("control", true)\n        start.put("lang", java.util.Locale.getDefault().language)\n')
     a = '                    "go_away" -> post { listener.onGoAway() }\n'
     swap(SESSION, a,
          '                    "tool_call" -> post {\n'
@@ -317,6 +435,7 @@ def main():
     files[RES + "/values/zv_control_strings.xml"] = STRINGS % DESC_EN
     files[RES + "/values-ar/zv_control_strings.xml"] = STRINGS % DESC_AR
     files[CONTROL] = CONTROL_KT
+    patch_agent()
     for path, text in files.items():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
