@@ -1718,6 +1718,56 @@ private suspend fun characterImage(context: Context, look: String): Pair<Uri?, S
     }
 }
 
+// Plays the shots back to back with their trims, nothing is exported.
+@OptIn(UnstableApi::class)
+@Composable
+private fun FilmPreview(shots: List<Shot>, music: Uri?, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val clips = remember { shots.mapIndexed { i, shot -> shotClip(context, shot, i + 1) } }
+    val film = remember {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItems(clips.map { clipped(it.uri, it.startMs, it.endMs) })
+            prepare()
+            playWhenReady = true
+        }
+    }
+    val sound = remember {
+        music?.let {
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.fromUri(it))
+                volume = 0.25f
+                prepare()
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val track = sound ?: return
+                if (isPlaying) {
+                    // Put the music where the film is, also after skipping between shots.
+                    track.seekTo(clips.take(film.currentMediaItemIndex).sumOf { it.durationMs } + film.currentPosition)
+                    track.play()
+                } else track.pause()
+            }
+        }
+        film.addListener(listener)
+        onDispose {
+            film.removeListener(listener)
+            film.release()
+            sound?.release()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("معاينة الفيلم") },
+        text = {
+            AndroidView(factory = { PlayerView(it).apply { player = film } }, modifier = Modifier.fillMaxWidth().height(420.dp))
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
 @Composable
 private fun StoryboardDialog(
     story: Story,
@@ -1935,9 +1985,12 @@ private fun StoryboardDialog(
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 var selected by remember { mutableStateOf<Shot?>(null) }
+                var previewing by remember { mutableStateOf(false) }
                 val ready = shots.filter { it.video != null }
+                if (previewing) FilmPreview(ready, story.musicFile) { previewing = false }
                 if (ready.isNotEmpty()) {
                     Text("الخط الزمني", fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(enabled = idle, onClick = { selected = null; previewing = true }) { Text("▶ معاينة الفيلم") }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ready.forEach { s ->
                             Thumbnail(s.video!!, selected === s, "مشهد " + (shots.indexOf(s) + 1)) { selected = if (selected === s) null else s }
