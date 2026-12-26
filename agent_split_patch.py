@@ -91,6 +91,83 @@ swap(CONTROL, "        @Volatile var external = false\n", """        @Volatile v
         var chatOwner: Any? = null
 """)
 
+# voice: a microphone beside the text box of the external agent replaces "Control my phone" of the live bubble
+LIVE = P + "service/ZvLiveBubble.kt"
+files[LIVE] = open(LIVE, encoding="utf-8").read()
+swap(LIVE, '        controlItem = item("") { toggleControl() }\n',
+     '        controlItem = item("") { toggleControl() }\n        controlItem.visibility = View.GONE\n')
+
+swap(CONTROL, "        var chatOwner: Any? = null\n", """        var chatOwner: Any? = null
+        /** Speech language chosen in the app. */
+        var voiceLang: (() -> String)? = null
+""")
+swap(VM, "    private fun bindBubble() {\n", """    private fun bindBubble() {
+        %s.voiceLang = {
+            if (_uiState.value.language == AppLanguage.ENGLISH) "en-US" else "ar"
+        }
+""" % SVC)
+swap(CONTROL, "            addView(input)\n        }\n", """            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(Button(context).apply {
+                    text = "🎤"
+                    contentDescription = t("تحدث", "Speak")
+                    setOnClickListener { listen(input) }
+                })
+            })
+        }
+""")
+swap(CONTROL, "    private fun closePanel() {\n", """    private var recognizer: android.speech.SpeechRecognizer? = null
+
+    private fun stopListening() {
+        recognizer?.destroy()
+        recognizer = null
+    }
+
+    /** One spoken request: it is written in the box and sent to the external agent. */
+    private fun listen(input: android.widget.EditText) {
+        stopListening()
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this))
+            return toast(t("التعرف على الصوت غير متوفر.", "Speech recognition isn't available."))
+        val r = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val said = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                stopListening()
+                input.hint = t("اكتب طلبك", "Type your request")
+                if (said.isNotEmpty()) {
+                    input.setText(said)
+                    submit(said, false)
+                }
+            }
+
+            override fun onError(error: Int) {
+                stopListening()
+                input.hint = t("اكتب طلبك", "Type your request")
+                toast(t("لم أسمعك، أعد المحاولة.", "I didn't catch that, try again.") + " (" + error + ")")
+            }
+
+            override fun onReadyForSpeech(params: Bundle?) { input.hint = t("أستمع إليك…", "Listening…") }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val lang = voiceLang?.invoke() ?: "ar"
+        r.startListening(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, lang))
+    }
+
+    private fun closePanel() {
+        stopListening()
+""")
+
 for path, text in files.items():
     open(path, "w", encoding="utf-8", newline="\n").write(text)
 print(">> agent split applied")
