@@ -319,6 +319,8 @@ fun VideoStudioScreen(
     var cropToFill by remember { mutableStateOf(false) }
 
     var showCreate by remember { mutableStateOf(false) }
+    var showStoryboard by remember { mutableStateOf(false) }
+    val story = remember { Story() }
 
     // Merge state
     val mergeClips = remember { mutableStateListOf<MergeClip>() }
@@ -732,8 +734,26 @@ fun VideoStudioScreen(
         )
     }
 
+    if (showStoryboard) {
+        StoryboardDialog(
+            story = story,
+            quality = aiQuality,
+            seconds = aiSeconds.toInt(),
+            onDismiss = { showStoryboard = false },
+            onMerge = { uris ->
+                mergeClips.clear()
+                uris.forEachIndexed { i, uri ->
+                    mergeClips.add(MergeClip(uri, "مشهد " + (i + 1), mediaDurationMs(context, uri)))
+                }
+                showStoryboard = false
+                showMergeDialog = true
+            }
+        )
+    }
+
     if (showCreate) {
         AiCreateDialog(
+            onStoryboard = { showCreate = false; showStoryboard = true },
             onDismiss = { showCreate = false },
             onVideo = { uri ->
                 selectedVideoUri = uri
@@ -1363,8 +1383,262 @@ fun VideoStudioScreen(
     }
 }
 
+private class Shot(startImage: Uri? = null) {
+    var prompt by mutableStateOf("")
+    var image by mutableStateOf(startImage)
+    var video by mutableStateOf<Uri?>(null)
+    var camera by mutableStateOf("")
+}
+
+private class Story {
+    var idea by mutableStateOf("")
+    var hero by mutableStateOf<Uri?>(null)
+    var heroLook by mutableStateOf("")
+    val shots = mutableStateListOf(Shot())
+}
+
+/** Camera moves are words added to the prompt: label to text. */
+private val CAMERA_MOVES = listOf(
+    "تقريب" to "camera slowly zooms in", "إبعاد" to "camera slowly zooms out",
+    "دوران" to "camera orbits around the subject", "يمين" to "camera pans right",
+    "يسار" to "camera pans left", "ثابتة" to "static camera"
+)
+
+private fun shotPrompt(story: Story, shot: Shot): String {
+    val look = story.heroLook.trim()
+    val extra = (if (look.isEmpty()) "" else ". Main character: " + look) +
+        (if (shot.camera.isEmpty()) "" else ". " + shot.camera)
+    return shot.prompt.trim().take(500 - extra.length) + extra
+}
+
+/** The director: asks the chat model to cut an idea into shot descriptions. */
+private suspend fun planShots(context: Context, idea: String, count: Int): Pair<List<String>, String> {
+    val device = studioDeviceId(context)
+    return try {
+        withContext(Dispatchers.IO) {
+            val system = "You are a film director. Cut the user's idea into exactly " + count +
+                " consecutive video shots. Reply with only a JSON array of strings, each under 250 characters, " +
+                "in the user's language, describing what is seen."
+            val json = JSONObject()
+                .put("deviceId", device)
+                .put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
+                .put("systemPrompt", system)
+                .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", idea)))
+            val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList<String>() to httpErrorMessage(resp.code)
+                val text = JSONObject(resp.body?.string().orEmpty()).optString("text")
+                val array = org.json.JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+                (0 until minOf(array.length(), count)).map { array.getString(it) } to ""
+            }
+        }
+    } catch (e: java.io.IOException) {
+        emptyList<String>() to "تعذر الاتصال بالخادم"
+    } catch (e: org.json.JSONException) {
+        emptyList<String>() to "رد المخرج غير مفهوم، أعد المحاولة"
+    } catch (e: IndexOutOfBoundsException) {
+        emptyList<String>() to "رد المخرج غير مفهوم، أعد المحاولة"
+    }
+}
+
+/** The last picture of a finished shot, used as the first picture of the next one. */
+private suspend fun lastFrame(context: Context, video: Uri): Uri? = withContext(Dispatchers.IO) {
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(context, video)
+        val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val frame = retriever.getFrameAtTime(maxOf(0L, ms - 50) * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
+            ?: return@withContext null
+        val out = File(context.cacheDir, "frame_" + System.currentTimeMillis() + ".jpg")
+        out.outputStream().use { frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, it) }
+        Uri.fromFile(out)
+    } catch (e: Exception) {
+        null
+    } finally {
+        retriever.release()
+    }
+}
+
 @Composable
-private fun AiCreateDialog(onDismiss: () -> Unit, onVideo: (Uri) -> Unit, onMusic: (Uri) -> Unit) {
+private fun StoryboardDialog(
+    story: Story,
+    quality: String,
+    seconds: Int,
+    onDismiss: () -> Unit,
+    onMerge: (List<Uri>) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf<Shot?>(null) }
+    var error by remember { mutableStateOf("") }
+    val shots = story.shots
+    var picking by remember { mutableStateOf<Shot?>(null) }
+    var working by remember { mutableStateOf(false) }
+    var stop by remember { mutableStateOf(false) }
+    var count by remember { mutableIntStateOf(4) }
+    var estimate by remember { mutableStateOf<String?>(null) }
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) picking?.image = uri
+    }
+    val pickHero = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { story.hero = it }
+    val idle = busy == null && !working
+    val missing = shots.filter { it.video == null }
+
+    suspend fun make(shot: Shot): Boolean {
+        busy = shot
+        error = ""
+        val prompt = shotPrompt(story, shot)
+        val picture = shot.image ?: story.hero
+        if (picture != null) {
+            val (uri, message) = createFromRefs(context, prompt, picture, null, quality, seconds)
+            if (uri != null) shot.video = uri else error = message
+        } else {
+            when (val result = requestAiVideo(context, prompt, quality, seconds, null)) {
+                is AiVideoResult.Ready -> shot.video = result.uri
+                is AiVideoResult.Failed -> error = result.message
+            }
+        }
+        busy = null
+        return error.isEmpty()
+    }
+
+    fun generate(shot: Shot) {
+        scope.launch { make(shot) }
+    }
+
+    fun direct() {
+        working = true
+        error = ""
+        scope.launch {
+            val (plan, message) = planShots(context, story.idea.trim(), count)
+            if (plan.isEmpty()) error = message.ifEmpty { "لم تصل أي لقطات" }
+            else {
+                shots.removeAll { it.video == null }
+                plan.forEach { text -> shots.add(Shot().apply { prompt = text.take(500) }) }
+            }
+            working = false
+        }
+    }
+
+    fun generateAll() {
+        working = true
+        stop = false
+        scope.launch {
+            var ok = true
+            for (shot in shots.filter { it.video == null }) {
+                if (stop || !make(shot)) { ok = false; break }
+            }
+            working = false
+            val done = shots.mapNotNull { it.video }
+            if (ok && done.size >= 2) onMerge(done)
+        }
+    }
+
+    estimate?.let { text ->
+        AlertDialog(
+            onDismissRequest = { estimate = null },
+            title = { Text("تأكيد التوليد") },
+            text = { Text(text) },
+            confirmButton = { TextButton(onClick = { estimate = null; generateAll() }) { Text("موافق، ولّد") } },
+            dismissButton = { TextButton(onClick = { estimate = null }) { Text("إلغاء") } }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (idle) onDismiss() },
+        title = { Text("لوحة المشاهد") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = story.idea, onValueChange = { story.idea = it.take(1000) }, enabled = idle,
+                    label = { Text("فكرة الفيديو (للمخرج)") }, modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(3, 4, 6).forEach { n ->
+                        FilterChip(selected = count == n, enabled = idle, onClick = { count = n }, label = { Text("$n") })
+                    }
+                    TextButton(enabled = idle && story.idea.trim().length >= 3, onClick = { direct() }) { Text("قسّم") }
+                }
+                TextButton(enabled = idle, onClick = { pickHero.launch("image/*") }) {
+                    Text(if (story.hero == null) "صورة الشخصية" else "صورة الشخصية ✓")
+                }
+                OutlinedTextField(
+                    value = story.heroLook, onValueChange = { story.heroLook = it.take(150) }, enabled = idle,
+                    label = { Text("وصف الشخصية (ثابت)") }, modifier = Modifier.fillMaxWidth()
+                )
+                shots.forEachIndexed { index, shot ->
+                    Text("مشهد " + (index + 1) + if (shot.video != null) " ✓" else "", fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(
+                        value = shot.prompt, onValueChange = { shot.prompt = it.take(500) }, enabled = idle,
+                        label = { Text("وصف المشهد") }, modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        CAMERA_MOVES.forEach { (label, move) ->
+                            FilterChip(
+                                selected = shot.camera == move, enabled = idle,
+                                onClick = { shot.camera = if (shot.camera == move) "" else move },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = idle, onClick = { picking = shot; pickImage.launch("image/*") }) {
+                            Text(if (shot.image == null) "صورة" else "صورة ✓")
+                        }
+                        TextButton(enabled = idle && shot.prompt.trim().length >= 3, onClick = { generate(shot) }) {
+                            Text(if (shot.video == null) "ولّد" else "أعد التوليد")
+                        }
+                        TextButton(enabled = idle && shot.video != null, onClick = {
+                            scope.launch {
+                                val frame = lastFrame(context, shot.video!!)
+                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(frame))
+                                else error = "تعذر أخذ آخر إطار"
+                            }
+                        }) { Text("مدّد") }
+                        TextButton(enabled = idle && index > 0, onClick = { shots.add(index - 1, shots.removeAt(index)) }) {
+                            Text("↑")
+                        }
+                        TextButton(enabled = idle && shots.size > 1, onClick = { shots.removeAt(index) }) { Text("حذف") }
+                    }
+                    if (busy === shot) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                OutlinedButton(enabled = idle, onClick = { shots.add(Shot()) }) { Text("+ مشهد") }
+                Button(
+                    enabled = idle && missing.isNotEmpty() && missing.all { it.prompt.trim().length >= 3 },
+                    onClick = {
+                        scope.launch {
+                            val one = fetchVideoQuote(quality, seconds, "generate")
+                            estimate = "سيتم توليد " + missing.size + " مشهد. " +
+                                if (one != null) "التكلفة التقريبية: " + (one * missing.size) + " نقطة."
+                                else "تعذر حساب التكلفة، وسيُخصم كل مشهد من رصيدك."
+                        }
+                    }
+                ) { Text("ولّد الكل وادمج") }
+                if (working && busy != null) {
+                    TextButton(enabled = !stop, onClick = { stop = true }) { Text("أوقف بعد هذا المشهد") }
+                }
+                Text("كل توليد قد يُخصم من رصيدك.", style = MaterialTheme.typography.bodySmall)
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            val done = shots.mapNotNull { it.video }
+            TextButton(enabled = idle && done.size >= 2, onClick = { onMerge(done) }) {
+                Text("دمج المشاهد (" + done.size + ")")
+            }
+        },
+        dismissButton = { TextButton(enabled = idle, onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
+@Composable
+private fun AiCreateDialog(onStoryboard: () -> Unit, onDismiss: () -> Unit, onVideo: (Uri) -> Unit, onMusic: (Uri) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var prompt by remember { mutableStateOf("") }
@@ -1391,6 +1665,7 @@ private fun AiCreateDialog(onDismiss: () -> Unit, onVideo: (Uri) -> Unit, onMusi
         title = { Text("إبداع بالذكاء الاصطناعي") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(enabled = !busy, onClick = onStoryboard) { Text("🎬 لوحة المشاهد") }
                 OutlinedTextField(
                     value = prompt, onValueChange = { prompt = it.take(500) }, enabled = !busy,
                     label = { Text("الوصف") }, modifier = Modifier.fillMaxWidth()
@@ -1429,7 +1704,7 @@ private fun download(context: Context, url: String, suffix: String): Uri {
     return Uri.fromFile(out)
 }
 
-private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?): Pair<Uri?, String> {
+private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?, quality: String = "", seconds: Int = 0): Pair<Uri?, String> {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
     val device = studioDeviceId(context)
     return try {
@@ -1440,6 +1715,8 @@ private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?
                     .addFormDataPart("prompt", prompt)
                     .addFormDataPart("deviceId", device)
                     .addFormDataPart("licenseKey", studioLicenseKey())
+                if (quality.isNotEmpty()) form.addFormDataPart("quality", quality)
+                if (seconds > 0) form.addFormDataPart("duration", seconds.toString())
                 fun attach(field: String, uri: Uri?, fallback: String) {
                     if (uri == null) return
                     val file = File.createTempFile("ref_", null, context.cacheDir).also { temps.add(it) }
