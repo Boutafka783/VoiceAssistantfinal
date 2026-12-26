@@ -307,8 +307,11 @@ def patch_agent():
     swap(RUNNER, "MAX_TURNS = 10 ", "MAX_TURNS = 16 ")
     a = '        for (i in 0 until MAX_TURNS) {\n'
     swap(RUNNER, a, '''        %(s)s.stopRequested = false
-        try {
-''' % {"s": SVC} + a + '''            if (%s.stopRequested) return tr(lang, "أوقفت التحكم بالهاتف.", "Phone control stopped.")
+        val paid = com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotEmpty()
+        var lastCall = ""
+        var repeats = 0
+        try {\n''' % {"s": SVC} + '''        for (i in 0 until (if (paid) Int.MAX_VALUE else MAX_TURNS)) {
+''' + '''            if (%s.stopRequested) return tr(lang, "أوقفت التحكم بالهاتف.", "Phone control stopped.")
 ''' % SVC)
     a = '        return tr(lang, "توقف الوكيل بعد أقصى عدد من الخطوات.", "The agent stopped after the maximum number of steps.")\n'
     swap(RUNNER, a, a + '        } finally {\n            %s.instance?.hideStop()\n        }\n' % SVC)
@@ -318,6 +321,12 @@ def patch_agent():
                             else exec(ctx, r.tool, r.args, host)
                         }
 ''' % {"s": SVC})
+    a = '                    msgs.add("assistant" to r.raw)\n'
+    swap(RUNNER, a, a + '''                    val call = r.tool + r.args.toString()
+                    repeats = if (call == lastCall) repeats + 1 else 1
+                    lastCall = call
+                    if (repeats >= 10) return tr(lang, "توقفت: تكررت الخطوة نفسها 10 مرات.", "Stopped: the same step repeated 10 times.")
+''')
     a = '    private fun confirmText('
     swap(RUNNER, a, '''    private val PHONE_TOOLS = setOf("read_screen", "tap", "type_text", "scroll", "open_app", "go_back", "go_home")
 

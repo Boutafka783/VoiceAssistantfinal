@@ -67,7 +67,7 @@ function attach(app, d) {
     const multer = require('multer');   // loaded here so the tests need no packages
     const jobs = new Map();   // in memory: a server restart forgets running jobs
     const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
-    const maxSteps = parseInt(process.env.CODE_AGENT_MAX_STEPS, 10) || 40;
+    const maxSteps = parseInt(process.env.CODE_AGENT_MAX_STEPS, 10) || Infinity;   // licensed only: stops when points run out
 
     async function license(key, deviceId) {
         if (!d.isValidLicenseKey(key) || !d.isValidDeviceId(deviceId)) return null;
