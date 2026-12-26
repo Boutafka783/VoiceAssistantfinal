@@ -190,6 +190,14 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         var project = activeProject()
         if (action != "publish") {
             val editing = action == "edit"
+            if (action == "create" && com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotBlank()) {
+                val plan = a.optString("plan").ifBlank { a.optString("description") }
+                agentSay("🧭 " + plan)
+                if (!approve(t("هل أبدأ التنفيذ حسب الخطة المعروضة في المحادثة؟\n\n", "Start building with the plan shown in the chat?\n\n") + plan.take(900))) {
+                    agentSay(t("لم أبدأ. اكتب ما تريد تغييره في الخطة.", "I have not started. Tell me what to change in the plan."))
+                    return
+                }
+            }
             if (editing && project == null) { agentSay(t("لا يوجد مشروع لتعديله.", "There is no project to edit.")); return }
             val type = if (editing) project!!.getString("type") else if (a.optString("type") == "app") "app" else "website"
             val name = (if (editing) project!!.getString("name") else a.optString("name")).ifBlank { request }.take(40)
@@ -346,7 +354,25 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             "cloudflare" -> "https://dash.cloudflare.com/sign-up" to t(
                 "فتح حساب Cloudflare:\n1) أدخل بريدك وكلمة مرور.\n2) حل اختبار التحقق.\n3) فعّل بريدك من رسالة التأكيد.",
                 "Create a Cloudflare account:\n1) Enter email and password.\n2) Solve the check.\n3) Confirm your email.")
-            else -> { agentSay(t("أعرف GitHub وNetlify وCloudflare.", "I know GitHub, Netlify and Cloudflare.")); return }
+            "supabase" -> "https://supabase.com/dashboard/sign-up" to t(
+                "فتح حساب Supabase:\n1) سجّل بالبريد أو GitHub.\n2) فعّل بريدك.\n3) أنشئ مشروعاً جديداً.\n4) فعّل RLS على كل جدول قبل ربطه بالموقع.",
+                "Create a Supabase account:\n1) Sign up with email or GitHub.\n2) Confirm your email.\n3) Create a project.\n4) Enable RLS on every table before linking the site.")
+            "firebase" -> "https://console.firebase.google.com/" to t(
+                "Firebase:\n1) سجّل بحساب Google.\n2) أنشئ مشروعاً.\n3) أضف تطبيق ويب.\n4) اضبط قواعد الأمان قبل الاستعمال.",
+                "Firebase:\n1) Sign in with Google.\n2) Create a project.\n3) Add a web app.\n4) Set the security rules before use.")
+            "google" -> "https://search.google.com/search-console" to t(
+                "إظهار موقعك في Google:\n1) سجّل بحساب Google.\n2) أضف رابط موقعك (URL prefix).\n3) أثبت الملكية.\n4) اطلب الفهرسة من URL Inspection.",
+                "Get your site on Google:\n1) Sign in with Google.\n2) Add your site URL (URL prefix).\n3) Verify ownership.\n4) Request indexing in URL Inspection.")
+            "bing" -> "https://www.bing.com/webmasters" to t(
+                "إظهار موقعك في Bing:\n1) سجّل الدخول.\n2) أضف رابط موقعك أو استورده من Search Console.\n3) أثبت الملكية.\n4) أرسل الرابط من URL Submission.",
+                "Get your site on Bing:\n1) Sign in.\n2) Add your site or import it from Search Console.\n3) Verify ownership.\n4) Send the link in URL Submission.")
+            else -> { agentSay(t("أعرف GitHub وNetlify وCloudflare وSupabase وFirebase وGoogle وBing.", "I know GitHub, Netlify, Cloudflare, Supabase, Firebase, Google and Bing.")); return }
+        }
+        if (service == "firebase" || service == "google") {
+            try { startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))) }
+            catch (e: Exception) { newTab(url) }
+            agentSay(steps)
+            return
         }
         newTab(url)
         agentSay(steps + "\n" + t("اكتب كلمة المرور والرمز بنفسك. زر «Google» لا يعمل داخل المتصفح، فاستخدم البريد.",
@@ -548,7 +574,7 @@ def patch_activity():
     s = swap(s, '"{\\"action\\":\\"back\\"} | ',
              '"{\\"action\\":\\"create\\",\\"type\\":\\"website or app\\",\\"name\\":\\"short name\\",\\"description\\":\\"full details\\"} (the user wants a new website or app made) | " +\n'
              '                "{\\"action\\":\\"edit\\",\\"description\\":\\"the change\\"} (change the project made earlier) | {\\"action\\":\\"publish\\"} (publish the website or build the app made earlier) | " +\n'
-             '                "{\\"action\\":\\"account\\",\\"service\\":\\"github or netlify or cloudflare\\"} (the user wants to open or needs one of these accounts) | " +\n'
+             '                "{\\"action\\":\\"account\\",\\"service\\":\\"github or netlify or cloudflare or supabase or firebase or google or bing\\"} (the user wants to open or needs one of these accounts) | " +\n'
              '                "{\\"action\\":\\"upload\\"} (put the made project into the upload area of this page) | " +\n'
              '                "{\\"action\\":\\"back\\"} | ')
     s = swap(s, '            val result = if (secret && a.optString("action")',
@@ -564,6 +590,14 @@ def patch_activity():
              '            val result = if (secret && a.optString("action")')
     s = s.replace("open a site, search, fill a form.", "open a site, or describe a website or app to make.")
     s = s.replace("افتح موقعاً، ابحث، املأ نموذجاً.", "افتح موقعاً، أو صف موقعاً أو تطبيقاً لأصنعه.")
+
+    plan_rules = ("When the user wants a NEW website or app, the create action must also carry a \\\"plan\\\" field, written in the user's language: "
+                  "what kind of project it is, which services you suggest and why (only those it needs), and numbered steps the user will follow. "
+                  "Android app: built on the user's GitHub; the app made here works offline. Public website: publish on Netlify or Cloudflare, then list it on Google Search Console and Bing Webmaster Tools. "
+                  "A site that must save data or have accounts: suggest Supabase or Firebase, and say that linking the database and login is not automatic yet. "
+                  "If the request is too vague to plan, use done to ask one question. Use the account action with supabase, firebase, google or bing when the user reaches that step. ")
+    s = swap(s, '"Use done when the task is finished',
+             '(if (com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotBlank()) "' + plan_rules + '" else "") +\n                "Use done when the task is finished')
 
     anchor = "    private fun askAgent() {\n"
     s = swap(s, anchor, MEMBERS + anchor)
