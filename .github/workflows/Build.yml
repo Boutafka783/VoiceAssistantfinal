@@ -1154,6 +1154,7 @@ jobs:
           python live_bubble_patch.py
           [ -f phone_control_patch.py ] || { echo "❌ ERROR: phone_control_patch.py not found in repo root!"; exit 1; }
           python phone_control_patch.py
+          python chat_bubble_patch.py
 
       - name: Build Release APK + AAB
         run: |
