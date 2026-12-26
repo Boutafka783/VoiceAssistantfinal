@@ -1892,7 +1892,7 @@ private val STYLES = listOf(
 
 private fun shotPrompt(story: Story, shot: Shot, used: List<Ingredient>): String {
     val look = story.heroLook.trim()
-    val extra = (used.joinToString("") { ". " + it.name + ": " + it.note } + if (look.isEmpty()) "" else ". Main character: " + look) +
+    val extra = ((used.joinToString("") { ". " + it.name + ": " + it.note } + if (look.isEmpty()) "" else ". Main character: " + look) +
         (if (shot.camera.isEmpty()) "" else ". " + shot.camera) +
         (if (story.style.isEmpty()) "" else ". " + story.style)).take(300)
     return shot.prompt.trim().replace("@", "").take(440 - extra.length) + extra
@@ -2371,15 +2371,6 @@ private fun StoryboardDialog(
         }
     }
 
-    if (browsing) MediaLibrary(onUse = { item ->
-        browsing = false
-        scope.launch {
-            val uri = withContext(Dispatchers.IO) { keep(context, Uri.fromFile(item.file)) }
-            shots.add(Shot(if (item.video) null else uri).apply { if (item.video) video = uri })
-        }
-    }, onDismiss = { browsing = false })
-    if (tooling) ToolsDialog(story.idea, onRun = { tooling = false; direct(it) }, onDismiss = { tooling = false })
-
     editing?.let { shot ->
         var price by remember(shot) { mutableStateOf<Int?>(null) }
         LaunchedEffect(shot) { price = fetchVideoQuote(quality, seconds, "edit") }
@@ -2425,6 +2416,15 @@ private fun StoryboardDialog(
             working = false
         }
     }
+
+    if (browsing) MediaLibrary(onUse = { item ->
+        browsing = false
+        scope.launch {
+            val uri = withContext(Dispatchers.IO) { keep(context, Uri.fromFile(item.file)) }
+            shots.add(Shot(if (item.video) null else uri).apply { if (item.video) video = uri })
+        }
+    }, onDismiss = { browsing = false })
+    if (tooling) ToolsDialog(story.idea, onRun = { tooling = false; direct(it) }, onDismiss = { tooling = false })
 
     fun generateAll() {
         working = true
