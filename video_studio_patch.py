@@ -1422,6 +1422,7 @@ private class Shot(startImage: Uri? = null) {
     var trimStart by mutableFloatStateOf(0f)
     var trimEnd by mutableFloatStateOf(1f)
     var camera by mutableStateOf("")
+    var jobId by mutableStateOf("")
     var endImage by mutableStateOf<Uri?>(null)
 }
 
@@ -1459,7 +1460,7 @@ private fun storyJson(story: Story): String {
     fun name(uri: Uri?) = uri?.lastPathSegment.orEmpty()
     val shots = org.json.JSONArray()
     story.shots.forEach {
-        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera)
+        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("job", it.jobId)
             .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
@@ -1500,6 +1501,7 @@ private fun loadStory(context: Context): Story {
             story.shots.add(Shot(uri(s.optString("image"))).apply {
                 prompt = s.optString("prompt")
                 camera = s.optString("camera")
+                jobId = s.optString("job")
                 endImage = uri(s.optString("end"))
                 video = uri(s.optString("video"))
                 trimStart = s.optDouble("in", 0.0).toFloat()
@@ -1758,14 +1760,23 @@ private fun StoryboardDialog(
         val prompt = shotPrompt(story, shot)
         // A start frame wins over the references: providers do not reliably accept both.
         val refs = if (shot.image == null) story.refs.toList() else emptyList()
-        if (shot.endImage != null && shot.image == null) {
+        val onJob: (String) -> Unit = { shot.jobId = it }
+        if (shot.jobId.isNotEmpty()) {
+            try {
+                val (uri, message) = awaitJob(context, shot.jobId, onJob)
+                if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" }
+                else error = message
+            } catch (e: java.io.IOException) {
+                error = "تعذر تنزيل الفيديو، أعد المحاولة"
+            }
+        } else if (shot.endImage != null && shot.image == null) {
             error = "أضف صورة البداية مع صورة النهاية"
         } else if (shot.image != null || refs.isNotEmpty()) {
-            val (uri, message) = createFromRefs(context, prompt, shot.image, null, quality, seconds, story.aspect, refs, shot.endImage)
-            if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f } else error = message
+            val (uri, message) = createFromRefs(context, prompt, shot.image, null, quality, seconds, story.aspect, refs, shot.endImage, onJob)
+            if (uri != null) { shot.video = keep(context, uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" } else error = message
         } else {
-            when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect)) {
-                is AiVideoResult.Ready -> { shot.video = keep(context, result.uri); shot.trimStart = 0f; shot.trimEnd = 1f }
+            when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect, onJob)) {
+                is AiVideoResult.Ready -> { shot.video = keep(context, result.uri); shot.trimStart = 0f; shot.trimEnd = 1f; shot.jobId = "" }
                 is AiVideoResult.Failed -> error = result.message
             }
         }
@@ -1802,6 +1813,16 @@ private fun StoryboardDialog(
             working = false
             val done = shots.filter { it.video != null }
             if (ok && done.size >= 2) onMerge(done)
+        }
+    }
+
+    // Collect videos that finished while the app was closed.
+    LaunchedEffect(Unit) {
+        val pending = shots.filter { it.jobId.isNotEmpty() }
+        if (pending.isNotEmpty()) {
+            working = true
+            for (shot in pending) make(shot)
+            working = false
         }
     }
 
@@ -2074,8 +2095,40 @@ private fun AiCreateDialog(onStoryboard: () -> Unit, onDismiss: () -> Unit, onVi
 }
 
 /** Sends the request; returns null when the job started, otherwise an error message. */
-private fun startJob(request: Request): String? =
-    studioHttp.newCall(request).execute().use { if (it.isSuccessful) null else httpErrorMessage(it.code) }
+private fun startJob(request: Request, onJob: (String) -> Unit = {}): String? =
+    studioHttp.newCall(request).execute().use { resp ->
+        if (!resp.isSuccessful) return@use httpErrorMessage(resp.code)
+        // Free jobs have no id; they can only arrive as a notification.
+        val json = try { JSONObject(resp.body?.string().orEmpty()) } catch (e: org.json.JSONException) { JSONObject() }
+        if (!json.isNull("jobId")) onJob(json.optString("jobId"))
+        null
+    }
+
+/** Waits for a paid job. onJob("") forgets it once the server says it can never deliver. */
+private suspend fun awaitJob(context: Context, jobId: String, onJob: (String) -> Unit): Pair<Uri?, String> = withContext(Dispatchers.IO) {
+    val url = videoApiUrl("video-job") + "?jobId=" + jobId + "&deviceId=" + Uri.encode(studioDeviceId(context))
+    repeat(60) {
+        try {
+            val answer = studioHttp.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                if (resp.code == 404) JSONObject().put("status", "failed")
+                else if (resp.isSuccessful) JSONObject(resp.body?.string().orEmpty()) else JSONObject()
+            }
+            when (answer.optString("status")) {
+                "completed" -> return@withContext download(context, answer.getString("url"), ".mp4") to ""
+                "failed" -> {
+                    onJob("")
+                    return@withContext null to "فشل توليد هذا المشهد"
+                }
+            }
+        } catch (e: java.io.IOException) {
+            android.util.Log.w("Storyboard", "job check failed", e)
+        } catch (e: org.json.JSONException) {
+            android.util.Log.w("Storyboard", "bad job answer", e)
+        }
+        delay(10_000L)
+    }
+    null to "الفيديو ما زال قيد التوليد. اضغط «ولّد» لاحقاً لاستلامه دون دفع جديد."
+}
 
 private fun download(context: Context, url: String, suffix: String): Uri {
     val out = File(context.cacheDir, "ai_" + System.currentTimeMillis() + suffix)
@@ -2084,9 +2137,11 @@ private fun download(context: Context, url: String, suffix: String): Uri {
 }
 
 private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?, audio: Uri?, quality: String = "", seconds: Int = 0,
-    aspect: String = "", refs: List<Uri> = emptyList(), lastFrame: Uri? = null): Pair<Uri?, String> {
+    aspect: String = "", refs: List<Uri> = emptyList(), lastFrame: Uri? = null,
+    onJob: (String) -> Unit = {}): Pair<Uri?, String> {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
     val device = studioDeviceId(context)
+    var job = ""
     return try {
         withContext(Dispatchers.IO) {
             val temps = mutableListOf<File>()
@@ -2111,11 +2166,12 @@ private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?
                 attach("lastFrame", lastFrame, "image/jpeg")
                 refs.forEach { attach("ref", it, "image/jpeg") }
                 if (aspect.isNotEmpty()) form.addFormDataPart("aspectRatio", aspect)
-                val failed = startJob(Request.Builder().url(videoApiUrl("generate-video-ref")).post(form.build()).build())
+                val failed = startJob(Request.Builder().url(videoApiUrl("generate-video-ref")).post(form.build()).build()) { job = it; onJob(it) }
                 if (failed != null) return@withContext null to failed
             } finally {
                 temps.forEach { it.delete() }
             }
+            if (job.isNotEmpty()) return@withContext awaitJob(context, job, onJob)
             val event = withTimeoutOrNull(600_000L) { VideoReadyBus.events.first { it.url !in seen } }
                 ?: return@withContext null to "انتهت مهلة الانتظار. سيصلك إشعار إن نجح الطلب."
             download(context, event.url, ".mp4") to ""
@@ -2240,7 +2296,8 @@ private suspend fun startAiVideoJob(
     quality: String,
     seconds: Int,
     sourceUri: Uri?,
-    aspect: String = ""
+    aspect: String = "",
+    onJob: (String) -> Unit = {}
 ): String? {
     val deviceId = studioDeviceId(context)
     val license = studioLicenseKey()
@@ -2274,9 +2331,7 @@ private suspend fun startAiVideoJob(
                 .build()
             Request.Builder().url(videoApiUrl("edit-video")).post(form).build()
         }
-        studioHttp.newCall(request).execute().use { resp ->
-            if (resp.isSuccessful) null else httpErrorMessage(resp.code)
-        }
+        startJob(request, onJob)
     } catch (e: Exception) {
         "تعذر الاتصال بالخادم: " + (e.message ?: "")
     } finally {
@@ -2294,13 +2349,23 @@ private suspend fun requestAiVideo(
     quality: String,
     seconds: Int,
     sourceUri: Uri?,
-    aspect: String = ""
+    aspect: String = "",
+    onJob: (String) -> Unit = {}
 ): AiVideoResult {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
+    var job = ""
     val error = withContext(Dispatchers.IO) {
-        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri, aspect)
+        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri, aspect) { job = it; onJob(it) }
     }
     if (error != null) return AiVideoResult.Failed(error)
+    if (job.isNotEmpty()) {
+        return try {
+            val (uri, message) = awaitJob(context, job, onJob)
+            if (uri != null) AiVideoResult.Ready(uri) else AiVideoResult.Failed(message)
+        } catch (e: java.io.IOException) {
+            AiVideoResult.Failed("تعذر تنزيل الفيديو")
+        }
+    }
 
     val event = withTimeoutOrNull(600_000L) {
         VideoReadyBus.events.first { it.url !in seen }
