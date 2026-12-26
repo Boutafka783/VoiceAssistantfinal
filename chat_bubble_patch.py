@@ -326,3 +326,13 @@ for folder, extra in (("values", " It can also send a screenshot when you ask fr
     x = open(p, encoding="utf-8").read()
     open(p, "w", encoding="utf-8").write(swap(x, "</string>", extra + "</string>"))
 print(">> %s text-chat bubble applied" % MARK)
+
+# ---- الاستماع: بلا مانع ضجيج ثانٍ فوق معالجة VOICE_COMMUNICATION ----
+SESSION = BASE + "speech/GeminiLiveSession.kt"
+session = open(SESSION, encoding="utf-8").read()
+session = swap(session, """            if (NoiseSuppressor.isAvailable()) {
+                noise = NoiseSuppressor.create(record.audioSessionId)?.also { it.enabled = true }
+            }
+""", "")
+open(SESSION, "w", encoding="utf-8").write(session)
+print(">> %s microphone fix applied" % MARK)

@@ -10516,7 +10516,7 @@ const PHONE_TOOLS = [
 
 function buildSetup({ model, voice, persona, control, lang }) {
   const sens = (v, d) => (String(process.env[v] || d).toUpperCase() === 'HIGH' ? 'HIGH' : 'LOW');
-  const silence = Math.max(300, Math.min(4000, parseInt(process.env.LIVE_SILENCE_MS || '500', 10) || 500));
+  const silence = Math.max(300, Math.min(4000, parseInt(process.env.LIVE_SILENCE_MS || '600', 10) || 600));
   let prompt = BASE_PROMPT;
   if (persona && typeof persona === 'string') {
     prompt += '\nPERSONA (keep it, but the rules above still apply):\n' + persona.slice(0, 3000);
@@ -10541,9 +10541,9 @@ function buildSetup({ model, voice, persona, control, lang }) {
       systemInstruction: { parts: [{ text: prompt }] },
       realtimeInputConfig: {
         automaticActivityDetection: {
-          startOfSpeechSensitivity: 'START_SENSITIVITY_' + sens('LIVE_START_SENS', 'LOW'),
+          startOfSpeechSensitivity: 'START_SENSITIVITY_' + sens('LIVE_START_SENS', 'HIGH'),
           endOfSpeechSensitivity: 'END_SENSITIVITY_' + sens('LIVE_END_SENS', 'HIGH'),
-          prefixPaddingMs: 80,
+          prefixPaddingMs: 300,
           silenceDurationMs: silence,
         },
         activityHandling:
