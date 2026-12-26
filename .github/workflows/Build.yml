@@ -1148,6 +1148,10 @@ jobs:
           python live_bargein_patch.py
           [ -f live_gemini_patch.py ] || { echo "❌ ERROR: live_gemini_patch.py not found in repo root!"; exit 1; }
           python live_gemini_patch.py
+          [ -f failover_502_patch.py ] || { echo "❌ ERROR: failover_502_patch.py not found in repo root!"; exit 1; }
+          python failover_502_patch.py
+          [ -f live_bubble_patch.py ] || { echo "❌ ERROR: live_bubble_patch.py not found in repo root!"; exit 1; }
+          python live_bubble_patch.py
 
       - name: Build Release APK + AAB
         run: |
