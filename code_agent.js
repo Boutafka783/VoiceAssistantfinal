@@ -44,8 +44,8 @@ async function exec(sbx, name, a) {
 async function runAgent({ sbx, task, ask, charge, maxSteps, log }) {
     const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: task }];
     for (let step = 0; step < maxSteps; step++) {
-        const { message, usage } = await ask(messages, TOOLS);
-        const paid = await charge(usage);
+        const { message, usage, generationId } = await ask(messages, TOOLS);
+        const paid = await charge(usage, generationId);
         messages.push(message);
         const calls = message.tool_calls || [];
         if (!calls.length) return { report: message.content || '', stopped: null };
@@ -91,13 +91,13 @@ function attach(app, d) {
                     body: JSON.stringify({ model, messages, tools, max_tokens: 16000 }) });
                 if (!r.ok) throw new Error(`model ${r.status}`);
                 const j = await r.json();
-                return { message: j.choices[0].message, usage: j.usage };
+                return { message: j.choices[0].message, usage: j.usage, generationId: j.id };
             };
-            const charge = async usage => {
-                const left = (await license(job.key, job.deviceId))?.credits || 0;
-                const cost = Math.min(left, 2000, Math.max(1, Math.ceil(d.usageCredits('claude-sonnet-5-5', { input: usage?.prompt_tokens, output: usage?.completion_tokens }) || 1)));
-                if (cost > 0) { await d.deductCredits(job.key, job.deviceId, cost, 'code_agent', task.slice(0, 200)); job.spent += cost; }
-                return left - cost > 0;
+            const charge = async (usage, generationId) => {
+                const r = await d.chargeAgentStep({ licenseKey: job.key, deviceId: job.deviceId, model,
+                    usage, generationId, prompt: task.slice(0, 200) });
+                job.spent += r.points;
+                return r.more;
             };
             const result = await d.withPaidKey(() => runAgent({ sbx, task, ask, charge, maxSteps, log: l => job.log.push(l) }));
             await sbx.commands.run(`cd ${DIR} && python3 -m zipfile -c /home/user/out.zip .`);
