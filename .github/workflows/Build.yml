@@ -1137,6 +1137,11 @@ jobs:
       - name: Add license restore (reinstall + Google account)
         run: python license_restore_patch.py
 
+      - name: Server failover for every OkHttp client (Enzonic -> Render)
+        run: |
+          [ -f failover_all_patch.py ] || { echo "❌ ERROR: failover_all_patch.py not found in repo root!"; exit 1; }
+          python failover_all_patch.py
+
       - name: Build Release APK + AAB
         run: |
           set -o pipefail
