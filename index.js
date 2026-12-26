@@ -10035,6 +10035,7 @@ const AGENT_PHONE_TOOLS = {
     type_text: { free: true, confirm: false, en: 'Writes into a text field from the last read_screen.', args: { element: { type: 'text', required: true, max: 4 }, text: { type: 'text', required: true, max: 500 } } },
     scroll: { free: true, confirm: false, en: 'Scrolls the screen.', args: { direction: { type: 'enum', required: true, values: ['up', 'down'] } } },
     tap_point: { free: true, confirm: false, en: 'Taps a point of the attached screenshot. Only when the target is not in read_screen. x and y are 0-1000 from the left and top.', args: { x: { type: 'text', required: true, max: 4 }, y: { type: 'text', required: true, max: 4 }, label: { type: 'text', required: true, max: 60 } } },
+    device_info: { free: true, confirm: false, en: 'Reads this phone: model, Android version, processor, RAM, storage, battery and charging, sensor list and live sensor readings, screen, network.', args: {} },
     go_back: { free: true, confirm: false, en: 'Presses back.', args: {} },
     go_home: { free: true, confirm: false, en: 'Goes to the home screen.', args: {} }
 };
