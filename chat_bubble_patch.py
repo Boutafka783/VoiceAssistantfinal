@@ -72,19 +72,29 @@ bubble = swap(bubble, "    private fun openApp() {\n", """    private var chat: 
         }
         val send = android.widget.Button(ui).apply { text = "➤" }
         val close = android.widget.Button(ui).apply { text = "✕" }
+        val status = TextView(ui).apply { textSize = 12f; setTextColor(Color.YELLOW) }
         send.setOnClickListener {
-            val msg = input.text.toString().trim()
+            val msg = input.text.toString().trim().take(2000)
             if (msg.isNotEmpty()) {
-                if (!engine.isInstant() || engine.state.value.status == LiveStatus.THINKING) {
-                    Toast.makeText(context, t("انتظر حتى تصير الدائرة زرقاء ثم أرسل.",
-                        "Wait until the button turns blue, then send."), Toast.LENGTH_SHORT).show()
-                } else {
-                    // Close first: the agent must see the app underneath, not this window (our own app is off limits).
+                val agent = ZvControlService.chatSend
+                if (ZvControlService.agentOn && agent != null) {
+                    // Typed request -> phone agent. Close first so it reads the app underneath.
                     hideChat()
                     main.postDelayed({
-                        if (!engine.sendTyped(msg.take(2000))) Toast.makeText(context,
-                            t("لم تُرسل الرسالة.", "The message wasn't sent."), Toast.LENGTH_SHORT).show()
+                        if (!agent(msg, null)) Toast.makeText(context,
+                            t("الوكيل مشغول، أعد المحاولة.", "The agent is busy, try again."), Toast.LENGTH_LONG).show()
                     }, 600L)
+                } else if (!engine.isInstant() || engine.state.value.status == LiveStatus.THINKING) {
+                    status.text = t("لا توجد محادثة فورية متصلة. للكتابة مع الوكيل فعّل «تحكم الوكيل بالهاتف» من إعدادات التطبيق.",
+                        "No instant conversation. To type to the agent, turn on Agent phone control in the app settings.")
+                } else if (ZvControlService.allowed) {
+                    hideChat()
+                    main.postDelayed({ engine.sendTyped(msg) }, 600L)
+                } else if (engine.sendTyped(msg)) {
+                    input.setText("")
+                    status.text = t("✓ أُرسلت", "✓ Sent")
+                } else {
+                    status.text = t("لم تُرسل الرسالة.", "The message wasn't sent.")
                 }
             }
         }
@@ -99,6 +109,7 @@ bubble = swap(bubble, "    private fun openApp() {\n", """    private var chat: 
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = GradientDrawable().apply { setColor(Color.parseColor("#F21B1A3D")); cornerRadius = dp(16).toFloat() }
             addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(130)))
+            addView(status)
             addView(row)
         }
         val lp = WindowManager.LayoutParams(
