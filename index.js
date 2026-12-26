@@ -1884,9 +1884,29 @@ async function orFetch(path, body, timeoutMs, extraHeaders = {}) {
     if (!r.ok) throw new Error(`openrouter ${path.split('/')[0]} ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return r;
 }
+// OR_MEDIA_CHAIN_V1: tried in order; each list can be replaced from the environment (comma-separated).
+const orList = (name, def) => (process.env[name] || def).split(',').map(x => x.trim()).filter(Boolean);
+const OR_IMAGE_EXTRA = orList('OR_IMAGE_MODELS', 'google/gemini-nano-banana-3,bytedance-seed/seedream-5-5,openai/gpt-image-2.5-flare');
+const OR_VIDEO_EXTRA = orList('OR_VIDEO_MODELS', 'bytedance/seedance-2.5,alibaba/wan-3.0,kwaivgi/kling-v3.0-std,google/veo-3.1-lite');
+const orImageId = async (m) => m.includes('/') ? m : orModelId('gemini', m);
+const orModalities = (m) => m.includes('/') && !m.startsWith('google/') ? ['image'] : ['image', 'text'];
+
+// Next model only when OpenRouter rejected the submission: nothing was generated, so nothing is billed twice.
+async function orVideoChain(models, body, submitTimeoutMs) {
+    let last;
+    for (const [i, model] of [...new Set(models)].entries()) {
+        try { return await orVideoJob({ ...body, model }, submitTimeoutMs, i); }
+        catch (e) {
+            last = e;
+            if (!e.rejected) throw e;
+            console.warn(`[video] ${model} rejected, trying next:`, e.message.slice(0, 160));
+        }
+    }
+    throw last;
+}
 async function orGenerateImage(model, prompt, timeoutMs) {
     const json = await (await orFetch('chat/completions', {
-        model: await orModelId('gemini', model), modalities: ['image', 'text'],
+        model: await orImageId(model), modalities: orModalities(model),
         messages: [{ role: 'user', content: prompt }]
     }, timeoutMs)).json();
     const m = /^data:([^;]+);base64,(.+)$/s.exec(json.choices?.[0]?.message?.images?.[0]?.image_url?.url || '');
@@ -1895,7 +1915,7 @@ async function orGenerateImage(model, prompt, timeoutMs) {
 }
 async function orEditImage(model, prompt, mime, image, timeoutMs) {
     const json = await (await orFetch('chat/completions', {
-        model: await orModelId('gemini', model), modalities: ['image', 'text'],
+        model: await orImageId(model), modalities: orModalities(model),
         messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: `data:${mime};base64,${image}` } }] }]
     }, timeoutMs)).json();
     const msg = json.choices?.[0]?.message;
@@ -1911,7 +1931,7 @@ async function orVideo(prompt, image) {
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
     // Paid video from an image uses Wan; text-to-video stays on Gemini Omni.
     const model = image ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
-    return orVideoJob({ model, prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
+    return orVideoChain([model, ...OR_VIDEO_EXTRA], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
         ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: orDataUrl(image) }, frame_type: 'first_frame' }] } : {}) });
 }
 const orResolution = vp => vp.quality === '1080p' ? '1080p' : '720p';
@@ -1921,7 +1941,7 @@ const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.b
 async function orEditVideo(file, prompt) {
     const vp = orVideoOpts.getStore() || { quality: VIDEO_DEFAULT_QUALITY };
     const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
-    return orVideoJob({ model: await orModelId('gemini', GEMINI_VIDEO_MODEL), prompt, resolution: orResolution(vp),
+    return orVideoChain([await orModelId('gemini', GEMINI_VIDEO_MODEL), 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp),
         input_references: [{ type: 'video_url', video_url: { url: orDataUrl(file, mime) } }] }, 180_000);
 }
 
@@ -1943,7 +1963,7 @@ async function orAudioVideo(prompt, image, audio, publicBase) {
     const expire = setTimeout(() => tempMedia.delete(id), OMNI_TIMEOUT_MS + 60_000);
     if (expire.unref) expire.unref();
     try {
-        return await orVideoJob({ model: OR_AUDIO_VIDEO_MODEL, prompt, resolution: orResolution(vp), duration: Math.max(2, vp.seconds),
+        return await orVideoChain([OR_AUDIO_VIDEO_MODEL, 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp), duration: Math.max(2, vp.seconds),
             input_references: [
                 ...(image ? [{ type: 'image_url', image_url: { url: orDataUrl(image) } }] : []),
                 { type: 'audio_url', audio_url: { url: `${publicBase}/tmp-media/${id}` } }
@@ -1953,8 +1973,21 @@ async function orAudioVideo(prompt, image, audio, publicBase) {
 
 // Music through OpenRouter (Lyria). The audio arrives as base64 pieces in a stream.
 const OR_MUSIC_MODEL = (process.env.OR_MUSIC_MODEL || 'google/lyria-3-pro-preview').trim();
+const OR_MUSIC_MODELS = [...new Set([OR_MUSIC_MODEL, ...orList('OR_MUSIC_FALLBACKS', 'google/lyria-3-clip-preview')])];
 async function orMusic(prompt) {
-    const r = await orFetch('chat/completions', { model: OR_MUSIC_MODEL, modalities: ['text', 'audio'], stream: true,
+    let last;
+    for (const model of OR_MUSIC_MODELS) {
+        try { return { ...await orMusicOne(model, prompt), model }; }
+        catch (e) {
+            last = e;
+            if (/ 40[12]:/.test(e.message)) break;
+            console.warn(`[music] ${model} failed:`, e.message.slice(0, 160));
+        }
+    }
+    throw last;
+}
+async function orMusicOne(model, prompt) {
+    const r = await orFetch('chat/completions', { model, modalities: ['text', 'audio'], stream: true,
         messages: [{ role: 'user', content: prompt }] }, OMNI_TIMEOUT_MS);
     const chunks = [];
     let b64 = '', done = false, usage = null, generationId = null;
@@ -1979,11 +2012,13 @@ async function orMusic(prompt) {
     return { buffer, ext: wav ? 'wav' : 'mp3', mime: wav ? 'audio/wav' : 'audio/mpeg', usage, generationId, billingProvider: 'openrouter', billingApiKey: OR_PAID };
 }
 
-async function orVideoJob(body, submitTimeoutMs = 60_000) {
+async function orVideoJob(body, submitTimeoutMs = 60_000, attempt = 0) {
     const videoContext = orVideoOpts.getStore() || {};
     const internalJobId = videoContext.requestId || null;
-    const submitHeaders = internalJobId ? { 'Idempotency-Key': String(internalJobId).slice(0, 255) } : {};
-    let job = await (await orFetch('videos', body, submitTimeoutMs, submitHeaders)).json();
+    const submitHeaders = internalJobId ? { 'Idempotency-Key': (attempt ? `${internalJobId}-${attempt}` : String(internalJobId)).slice(0, 255) } : {};
+    let job;
+    try { job = await (await orFetch('videos', body, submitTimeoutMs, submitHeaders)).json(); }
+    catch (e) { e.rejected = /^openrouter videos (?!401|402)4\d\d:/.test(e.message); throw e; }
     const openRouterJobId = String(job.id || '');
     if (!openRouterJobId) throw new Error('openrouter video: missing job id');
     const id = encodeURIComponent(openRouterJobId), deadline = Date.now() + OMNI_TIMEOUT_MS;
@@ -3368,7 +3403,7 @@ app.post('/api/ai/image', async (req, res) => {
                 }
             }
         }
-        if (!b64) for (const model of chain) {
+        if (!b64) for (const model of (orOnly() ? [...chain, ...OR_IMAGE_EXTRA] : chain)) {
             try {
                 if (orOnly()) {   // licensed only; free requests use the direct keys: direct Gemini keys have no image quota unless billed
                     const out = await orGenerateImage(model, prompt, 90_000);
@@ -3509,7 +3544,7 @@ async function editImageWithGemini(prompt, mime, image) {
             return null;
         }
     };
-    for (const model of GEMINI_EDIT_MODELS) {
+    for (const model of (orOnly() ? [...GEMINI_EDIT_MODELS, ...OR_IMAGE_EXTRA] : GEMINI_EDIT_MODELS)) {
         const out = await attempt(model);
         if (out) return out;
         if (deadline - Date.now() < 5_000) break;
@@ -6267,10 +6302,10 @@ async function generateMusicPaidChain(prompt, deviceId, jobId) {
         const audio = await orLicense.run(true, () => orMusic(prompt));
         const jobSnap = await db.collection('jobs').doc(jobId).get();
         const jobLicense = jobSnap.exists ? jobSnap.data().licenseKey : null;
-        await settleOpenRouterUsageForJob({ jobId, licenseKey: jobLicense, provider: 'openrouter', model: OR_MUSIC_MODEL,
+        await settleOpenRouterUsageForJob({ jobId, licenseKey: jobLicense, provider: 'openrouter', model: audio.model,
             usage: audio.usage, generationId: audio.generationId, apiKey: audio.billingApiKey });
         await musicSaveAndNotify(audio, deviceId, jobId, prompt);
-        console.log(`🎵 ${OR_MUSIC_MODEL} music ready for ${deviceId}`);
+        console.log(`🎵 ${audio.model} music ready for ${deviceId}`);
         return;
     }
     const replicateOk = REPLICATE_TOKEN && BASE_URL && REPLICATE_MUSIC_VERSION;
@@ -10334,12 +10369,10 @@ function attachLiveVoice(httpServer) {
         const fail = (reason) => { sendJson({ type: 'error', reason }); closeAll(1011, reason); };
         const startTimer = setTimeout(() => { if (!started) closeAll(4408, 'no_start'); }, 10_000);
 
-        const begin = async (msg) => {
+        const begin = (msg) => {
             const licenseKey = msg.licenseKey, deviceId = msg.deviceId;
             if (!isValidDeviceId(deviceId)) return fail('invalid_device');
             if (!isAcceptedKey(licenseKey)) return fail('invalid_license');
-            if (OR_PAID && await hasPaidLicense(licenseKey, deviceId)) return fail('not_configured');
-            if (closed) return;
             if (GEMINI_API_KEYS.length === 0) return fail('not_configured');
             const rl = limitCheck(liveStartLimiter, licenseKey, deviceId, ip);
             if (!rl.allowed) return fail('rate_limit');
@@ -10478,83 +10511,6 @@ const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 Trust proxy: enabled (req.ip is real client IP)`);
     console.log('💳 Zevorix payments: fixed (no Firebase switch) — free: Gemini 3.1/3.5 chat + web search + link browsing + Agnes/HF images; paid: other models, Gemini images, video, music');
 });
-
-// OR_LIVE_V1
-const OR_LIVE_MODEL = process.env.OR_LIVE_MODEL || 'google/gemini-3.8-live';
-const lowerTypes = (o) => Array.isArray(o) ? o.map(lowerTypes) : (o && typeof o === 'object')
-    ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === 'type' && typeof v === 'string' ? v.toLowerCase() : lowerTypes(v)])) : o;
-
-function openRouterLive(ctx) {
-    const { EventEmitter } = require('events');
-    const link = new EventEmitter();
-    const ws = new WSLib('wss://openrouter.ai/api/alpha/realtime?model=' + encodeURIComponent(OR_LIVE_MODEL),
-        { headers: { Authorization: `Bearer ${OR_PAID}` } });
-    const out = (o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
-    const emit = (o) => link.emit('message', JSON.stringify(o));
-    let charged = 0, billing = Promise.resolve();
-    // cost is cumulative; charge only the difference, with the normal margin
-    const bill = (points) => {
-        billing = billing.then(async () => {
-            if (points <= charged) return;
-            await deductCredits(ctx.licenseKey, ctx.deviceId, points - charged, 'chat', 'live voice');
-            charged = points;
-        }).catch((e) => { console.warn('[live] charge failed:', e.message); ws.close(); });
-    };
-    Object.defineProperty(link, 'readyState', { get: () => ws.readyState });
-    link.close = () => { try { ws.close(); } catch (_) {} };
-    link.send = (raw) => {
-        const m = JSON.parse(raw);
-        if (m.setup) {
-            const st = m.setup;
-            const tools = (st.tools || []).flatMap(t => (t.functionDeclarations || []).map(f => ({ type: 'function', name: f.name,
-                description: f.description, parameters: lowerTypes(f.parameters || { type: 'object', properties: {} }) })));
-            out({ type: 'session.update', session: {
-                type: 'realtime',
-                instructions: ((st.systemInstruction || {}).parts || []).map(p => p.text).join('\n'),
-                ...(tools.length ? { tools } : {}),
-                audio: { input: { format: { type: 'audio/pcm', rate: 16000 }, transcription: {} },
-                    output: { voice: st.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName } }
-            } });
-        } else if (m.realtimeInput) {
-            const r = m.realtimeInput;
-            if (r.audio) out({ type: 'input_audio_buffer.append', audio: r.audio.data });
-            if (r.video) out({ type: 'input_video_buffer.append', video: r.video.data });
-            if (r.text) {
-                out({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: r.text }] } });
-                out({ type: 'response.create' });
-            }
-        } else if (m.toolResponse) {
-            for (const f of m.toolResponse.functionResponses) {
-                out({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: f.id, output: JSON.stringify(f.response) } });
-            }
-        }
-    };
-    ws.on('open', () => link.emit('open'));
-    ws.on('error', (e) => link.emit('error', e));
-    ws.on('close', (c, r) => link.emit('close', c, r));
-    ws.on('unexpected-response', (q, r) => { link.emit('unexpected-response', q, r); link.emit('error', new Error('HTTP ' + r.statusCode)); });
-    ws.on('message', (raw) => {
-        let e;
-        try { e = JSON.parse(raw.toString()); } catch (_) { return; }
-        switch (e.type) {
-            case 'session.updated': bill(1); emit({ setupComplete: {} }); break;
-            case 'response.output_audio.delta': emit({ serverContent: { modelTurn: { parts: [{ inlineData: { data: e.delta } }] } } }); break;
-            case 'response.output_audio_transcript.delta': emit({ serverContent: { outputTranscription: { text: e.delta } } }); break;
-            case 'conversation.item.input_audio_transcription.completed': emit({ serverContent: { inputTranscription: { text: e.transcript } } }); break;
-            case 'input_audio_buffer.speech_started': emit({ serverContent: { interrupted: true } }); break;
-            case 'response.done': emit({ serverContent: { generationComplete: true, turnComplete: true } }); break;
-            case 'response.function_call_arguments.done': {
-                let args = {};
-                try { args = JSON.parse(e.arguments || '{}'); } catch (_) {}
-                emit({ toolCall: { functionCalls: [{ id: e.call_id, name: e.name, args }] } });
-                break;
-            }
-            case 'openrouter.session.cost': bill(usageCredits(OR_LIVE_MODEL, { cost: e.cost_dollars })); break;
-            case 'error': console.warn('[live] openrouter:', JSON.stringify(e.error).slice(0, 250)); break;
-        }
-    });
-    return link;
-}
 
 // Live voice: relay used by the app (/api/live). Replaces the old attachLiveVoice (/api/ai/live).
 try {
@@ -10750,7 +10706,7 @@ function attachLiveRelay(server, opts = {}) {
       try { auth = await opts.authorize({ licenseKey, deviceId }); } catch (e) { auth = { ok: false, reason: 'auth_error' }; }
       if (!auth || !auth.ok) { log.warn('[live] REJECTED by authorize: ' + ((auth && auth.reason) || 'unauthorized') + ' (licenseKey=' + (licenseKey === 'FREE_MODE' ? 'FREE_MODE' : 'paid') + ')'); return fail((auth && auth.reason) || 'unauthorized', 'Not authorized.', 4401); }
       ctx = auth.ctx;
-      const key = ctx && ctx.paid ? 'openrouter' : opts.getGeminiKey();
+      const key = opts.getGeminiKey();
       if (!key) { log.warn('[live] no Gemini key available'); return fail('no_key', 'No Gemini key available.', 4500); }
 
       startedAt = Date.now();
@@ -10761,7 +10717,7 @@ function attachLiveRelay(server, opts = {}) {
         const mdl = models[idx];
         const t0 = Date.now();
         let setupDone = false;
-        const up = ctx && ctx.paid ? opts.paidUpstream(ctx) : new WebSocket(upstreamUrl + '?key=' + encodeURIComponent(apiKey));
+        const up = new WebSocket(upstreamUrl + '?key=' + encodeURIComponent(apiKey));
         upstream = up;
         const tag = '[live] upstream#' + idx + ' model=' + mdl + ' key=…' + String(apiKey).slice(-4);
         const nextModelOrFail = (why) => {
@@ -10905,14 +10861,9 @@ module.exports = { attachLiveRelay, buildSetup };
 })();
     attachLiveRelay(httpServer, {
         getGeminiKey: () => getNextGeminiKey(),
-        paidUpstream: openRouterLive,
         authorize: async ({ licenseKey, deviceId }) => {
             if (!isValidDeviceId(deviceId)) return { ok: false, reason: 'invalid_device' };
             if (!isAcceptedKey(licenseKey)) return { ok: false, reason: 'invalid_license' };
-            if (OR_PAID && await hasPaidLicense(licenseKey, deviceId)) {
-                if (!liveStartLimiter.check(licenseKey).allowed) return { ok: false, reason: 'rate_limit' };
-                return { ok: true, ctx: { licenseKey, deviceId, paid: true } };
-            }
             if (GEMINI_API_KEYS.length === 0) return { ok: false, reason: 'not_configured' };
             const rl = limitCheck(liveStartLimiter, licenseKey, deviceId, deviceId);
             if (!rl.allowed) return { ok: false, reason: 'rate_limit' };
