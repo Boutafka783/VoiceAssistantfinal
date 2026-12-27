@@ -475,6 +475,10 @@ fun VideoStudioScreen(
 
     LaunchedEffect(playbackSpeed) {
         exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+        if (extraAudioUri != null) {
+            val s = (trimRange.start * videoDurationMs).toLong()
+            audioPlayer.seekTo(((exoPlayer.currentPosition - s) / playbackSpeed).toLong().coerceAtLeast(0L))
+        }
     }
 
     LaunchedEffect(removeOriginalAudio) {
@@ -515,7 +519,8 @@ fun VideoStudioScreen(
                 if (extraAudioUri != null) {
                     if (playing) {
                         val s = (trimRange.start * videoDurationMs).toLong()
-                        audioPlayer.seekTo((exoPlayer.currentPosition - s).coerceAtLeast(0L))
+                        // Music runs at 1x in the export, so its position is measured in output time
+                        audioPlayer.seekTo(((exoPlayer.currentPosition - s) / playbackSpeed).toLong().coerceAtLeast(0L))
                         audioPlayer.play()
                     } else {
                         audioPlayer.pause()
@@ -3910,6 +3915,28 @@ private fun shortSide(context: Context, uri: Uri): Int {
     }
 }
 
+/** Text height for export: 72 px at a 1080 px short side, scaled to the real output frame. */
+private fun textSizePx(context: Context, uri: Uri, ratio: Float?, crop: Boolean): Int {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        fun read(key: Int) = retriever.extractMetadata(key)?.toIntOrNull() ?: 0
+        var w = read(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH).toFloat()
+        var h = read(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT).toFloat()
+        if (read(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0) w = h.also { h = w }
+        if (w <= 0f || h <= 0f) return 72
+        if (ratio != null) {
+            // Fit widens the short direction, crop cuts the long one
+            if ((ratio > w / h) != crop) w = h * ratio else h = w / ratio
+        }
+        (minOf(w, h) * 72f / 1080f).toInt().coerceAtLeast(12)
+    } catch (e: RuntimeException) {
+        72
+    } finally {
+        retriever.release()
+    }
+}
+
 private fun mergeVideos(
     context: Context,
     clips: List<MergeClip>,
@@ -4095,7 +4122,7 @@ private fun exportEditedVideo(
     if (o.text.isNotEmpty()) {
         val spannable = SpannableString(o.text).apply {
             setSpan(ForegroundColorSpan(o.textColor), 0, o.text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            setSpan(AbsoluteSizeSpan(72), 0, o.text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(AbsoluteSizeSpan(textSizePx(context, o.sourceUri, ratio, o.cropToFill)), 0, o.text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(StyleSpan(Typeface.BOLD), 0, o.text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         val anchorY = when (o.textPos) {
