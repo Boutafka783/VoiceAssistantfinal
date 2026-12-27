@@ -65,7 +65,12 @@ insert(CONTROL, r"^    fun run\(name: String", '''    // ZV-DEVICE-INFO V1
             if (android.os.Build.VERSION.SDK_INT >= 23) android.os.Build.VERSION.SECURITY_PATCH else "unavailable"
         }
         section("processor") {
-            "${android.os.Build.HARDWARE}, ${Runtime.getRuntime().availableProcessors()} cores, ${android.os.Build.SUPPORTED_ABIS.joinToString()}"
+            val soc = if (android.os.Build.VERSION.SDK_INT >= 31)
+                listOf(android.os.Build.SOC_MANUFACTURER, android.os.Build.SOC_MODEL)
+                    .filter { it.isNotBlank() && it != android.os.Build.UNKNOWN }.joinToString(" ")
+            else ""
+            val chip = soc.ifEmpty { android.os.Build.HARDWARE }
+            "$chip, ${Runtime.getRuntime().availableProcessors()} cores, ${android.os.Build.SUPPORTED_ABIS.joinToString()}"
         }
         section("ram") {
             val m = android.app.ActivityManager.MemoryInfo()
@@ -85,10 +90,13 @@ insert(CONTROL, r"^    fun run\(name: String", '''    // ZV-DEVICE-INFO V1
             "${n("level") * 100 / n("scale")}%, $status, $plug, ${n("temperature") / 10.0} C, ${n("voltage")} mV, health $health"
         }
         section("screen") {
-            val d = resources.displayMetrics
             @Suppress("DEPRECATION")
-            val hz = getSystemService(WindowManager::class.java).defaultDisplay.refreshRate
-            "${d.widthPixels}x${d.heightPixels}, ${d.densityDpi} dpi, ${hz.toInt()} Hz"
+            val display = getSystemService(WindowManager::class.java).defaultDisplay
+            val d = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(d)
+            val max = display.supportedModes.maxOf { it.refreshRate }
+            "${d.widthPixels}x${d.heightPixels}, ${d.densityDpi} dpi, now ${Math.round(display.refreshRate)} Hz, max ${Math.round(max)} Hz"
         }
         section("network") {
             val c = getSystemService(android.net.ConnectivityManager::class.java)
