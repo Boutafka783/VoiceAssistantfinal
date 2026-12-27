@@ -182,29 +182,97 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         }
     }
 
+    /** Unlimited files with a licensed points balance, 5 for free users. */
+    private fun maxFiles(): Int = if (com.zevorix.assistant.data.PremiumMode.active) Int.MAX_VALUE else 5
+
+    private val partTag = Regex("<(style|script) data-zv=\"([^\"]+)\">\\n([\\s\\S]*?)\\n</\\1>")
+
+    /** A saved page back into its files; index.html keeps a normal reference to each one. */
+    private fun splitFiles(page: String): LinkedHashMap<String, String> {
+        val files = LinkedHashMap<String, String>()
+        files["index.html"] = ""
+        files["index.html"] = partTag.replace(page) { m ->
+            val path = m.groupValues[2]
+            files[path] = m.groupValues[3]
+            if (path.endsWith(".css")) "<link rel=\"stylesheet\" href=\"$path\">" else "<script src=\"$path\"></script>"
+        }
+        return files
+    }
+
+    /** One self-contained page, so preview, publishing and the APK build work as before. */
+    private fun joinFiles(files: Map<String, String>): String {
+        var page = files["index.html"].orEmpty()
+        for ((path, code) in files) {
+            if (path == "index.html") continue
+            val css = path.endsWith(".css")
+            val name = Regex.escape(path)
+            val ref = Regex(if (css) "<link[^>]*href=[\"'](\\./)?$name[\"'][^>]*>" else "<script[^>]*src=[\"'](\\./)?$name[\"'][^>]*>\\s*</script>", RegexOption.IGNORE_CASE)
+            val tag = if (css) "style" else "script"
+            val block = "<$tag data-zv=\"$path\">\n" + code.replace("</$tag", "<\\/$tag") + "\n</$tag>"
+            val found = ref.find(page)
+            page = if (found != null) page.replaceRange(found.range, block) else {
+                val at = page.lastIndexOf(if (css) "</head>" else "</body>", ignoreCase = true)
+                if (at >= 0) page.substring(0, at) + block + "\n" + page.substring(at) else page + "\n" + block
+            }
+        }
+        return page
+    }
+
+    private suspend fun ask(system: String, user: String): String? = when (val r = AiChatService().askBuild(system, user)) {
+        is AiResult.Success -> r.text
+        is AiResult.Error -> {
+            agentSay(t("تعذّر التوليد: ", "Generation failed: ") + r.kind.name + " " + r.detail.take(120))
+            null
+        }
+    }
+
+    /** Paths from the planning reply: index.html or lowercase .css / .js files only. */
+    private fun planPaths(reply: String): List<String> = try {
+        val a = JSONArray(reply.substring(reply.indexOf('['), reply.lastIndexOf(']') + 1))
+        (0 until a.length()).map { a.getString(it).trim().removePrefix("./") }
+            .filter { it == "index.html" || Regex("[a-z0-9_\\-/]{1,60}\\.(css|js)").matches(it) }.distinct()
+    } catch (e: Exception) { emptyList() }
+
+    /** The model plans the files, then writes them one call at a time (each call is billed by its usage). */
     private suspend fun generatePage(type: String, name: String, description: String, old: String?): String? {
         val kind = if (type == "app") "an Android app that runs offline inside a WebView from a local file (no network requests)"
             else "a public website (add title and meta description; several pages become sections with in-page navigation; never use password fields)"
-        val system = "You are an expert front-end developer. Write $kind as ONE complete self-contained HTML file with inline CSS and JavaScript. " +
+        val rules = "You are an expert front-end developer building $kind. " +
             "No CDN, no external scripts, styles, fonts or images, no ES modules, no optional chaining. Responsive for phones, every button works, " +
-            "wrap localStorage in try/catch. Keep it under about 600 lines. Write visible text in the language of the description. " +
-            "Return ONLY the HTML from <!DOCTYPE html> to </html>."
-        val user = if (old == null) "Name: $name\n\n$description"
-            else "Change the page below as requested and return the COMPLETE new file.\nREQUEST: $description\n\nCURRENT FILE:\n$old"
-        return when (val r = AiChatService().askBuild(system, user)) {
-            is AiResult.Success -> {
-                val from = r.text.indexOf("<!doctype", ignoreCase = true).let { if (it >= 0) it else r.text.indexOf("<html", ignoreCase = true) }
-                val to = r.text.lastIndexOf("</html>", ignoreCase = true)
-                if (from >= 0 && to > from) r.text.substring(from, to + 7) else {
-                    agentSay(t("الرد غير مكتمل. بسّط الوصف وحاول مرة أخرى.", "The reply was cut off. Simplify the description and try again."))
-                    null
-                }
-            }
-            is AiResult.Error -> {
-                agentSay(t("تعذّر التوليد: ", "Generation failed: ") + r.kind.name + " " + r.detail.take(120))
-                null
-            }
+            "wrap localStorage in try/catch. Write visible text in the language of the description. " +
+            "index.html links each css file in head and each js file with a plain script tag at the end of body. "
+        val max = maxFiles()
+        val files = if (old == null) LinkedHashMap<String, String>() else splitFiles(old)
+        val request = "Name: $name\n\n$description"
+        val limit = if (max == Int.MAX_VALUE) "Use as many files as the project needs." else "Use at most $max files in total."
+        val task = if (old == null) "List the files to create, index.html first."
+            else "Existing files: ${files.keys.joinToString()}. List only the files to change or add."
+        val plan = ask(rules + limit + " " + task + " Reply with ONLY a JSON array of file paths.", request) ?: return null
+        var paths = planPaths(plan)
+        if (old == null) paths = (listOf("index.html") + paths).distinct()
+        var room = max - files.size
+        paths = paths.filter { it in files || room-- > 0 }
+        if (paths.isEmpty()) {
+            agentSay(t("لم تصل خطة واضحة. حاول مرة أخرى.", "No clear plan came back. Try again."))
+            return null
         }
+        val allNames = (files.keys + paths).distinct().joinToString()
+        for ((i, path) in paths.withIndex()) {
+            agentSay(t("📄 أكتب الملف ", "📄 Writing file ") + "${i + 1}/${paths.size}: $path")
+            val context = files.entries.joinToString("\n\n") { "=== ${it.key} ===\n${it.value}" }
+            val end = if (path.endsWith(".html")) "</html>" else "/*ZV-END*/"
+            val reply = ask(rules + "Project files: $allNames. Write ONLY the complete file $path, without markdown fences. " +
+                "Keep it under about 600 lines and end it with $end", request + "\n\nFILES SO FAR:\n" + context) ?: return null
+            val body = reply.trim().removePrefix("```html").removePrefix("```css").removePrefix("```javascript")
+                .removePrefix("```js").removePrefix("```").removeSuffix("```").trim()
+            val to = body.lastIndexOf(end, ignoreCase = true)
+            if (to < 0) {
+                agentSay(t("الرد غير مكتمل. بسّط الوصف وحاول مرة أخرى.", "The reply was cut off. Simplify the description and try again."))
+                return null
+            }
+            files[path] = if (path.endsWith(".html")) body.substring(0, to + end.length) else body.substring(0, to).trim()
+        }
+        return joinFiles(files)
     }
 
     private suspend fun previewErrors(): List<String> {
