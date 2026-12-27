@@ -18,3 +18,13 @@ test('the reserved point is returned when no full point has accrued', () => {
     assert.strictEqual(r.refund, 1);
     assert.strictEqual(r.balanceAfter, 10);
 });
+
+require('node:test')('debt and minimum balance block a new charge', (t) => {
+    const assert = require('node:assert');
+    const { planCharge } = require('./billing_core');
+    assert.equal(planCharge(1, 0, 1, 7).ok, false);
+    assert.equal(planCharge(7, 0, 1, 7).ok, true);
+    assert.equal(planCharge(10, 6, 1, 7).ok, false);
+    assert.equal(planCharge(13, 6, 1, 7).ok, true);
+    assert.equal(planCharge(1, 0, 1).ok, true);
+});

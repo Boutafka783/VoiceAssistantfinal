@@ -63,9 +63,14 @@ function accrueCharge(carryUsd, billedUsd, creditUsd) {
     return { points, carryUsd: (total - points * credit) / 1e9 };
 }
 
+// May a new charge start? The balance must cover the old debt plus the larger of the price and the minimum.
+function planCharge(balance, debt, cost, minBalance = 0) {
+    return { ok: balance >= debt + Math.max(cost, minBalance) };
+}
+
 function utcDayMonth(timestamp = Date.now()) {
     const d = new Date(timestamp);
     return { day: d.toISOString().slice(0, 10), month: d.toISOString().slice(0, 7) };
 }
 
-module.exports = { finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, accrueCharge, utcDayMonth };
+module.exports = { finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, accrueCharge, utcDayMonth, planCharge };
