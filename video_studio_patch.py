@@ -230,6 +230,43 @@ private class Fade(private val durationUs: Long) : androidx.media3.effect.RgbMat
     }
 }
 
+/** Opening title: slides up while fading in, then fades out, within the first 3 seconds of the film. */
+private class IntroTitle(private val text: android.text.SpannableString, private val durationUs: Long) : TextOverlay() {
+    private var firstUs = Long.MIN_VALUE
+
+    override fun getText(presentationTimeUs: Long) = text
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+        if (firstUs == Long.MIN_VALUE) firstUs = presentationTimeUs
+        val t = presentationTimeUs - firstUs
+        val alpha = (minOf(t, durationUs - t) / 500_000f).coerceIn(0f, 1f)
+        val rise = 1f - (t / 500_000f).coerceIn(0f, 1f)
+        return OverlaySettings.Builder().setAlphaScale(alpha).setBackgroundFrameAnchor(0f, -0.45f - 0.15f * rise).build()
+    }
+}
+
+/** Logo in the top right corner of every shot, and the title on the first one. Null when there is neither. */
+private fun brandEffect(logo: android.graphics.Bitmap?, title: String, w: Int, h: Int, clipMs: Long): Effect? {
+    val overlays = mutableListOf<TextureOverlay>()
+    if (logo != null) {
+        val k = minOf(w * 0.18f / logo.width, h * 0.12f / logo.height)
+        val small = android.graphics.Bitmap.createScaledBitmap(logo,
+            maxOf(1, (logo.width * k).toInt()), maxOf(1, (logo.height * k).toInt()), true)
+        overlays.add(androidx.media3.effect.BitmapOverlay.createStaticBitmapOverlay(small,
+            OverlaySettings.Builder().setBackgroundFrameAnchor(0.92f, 0.92f).setOverlayFrameAnchor(1f, 1f).build()))
+    }
+    if (title.isNotBlank()) {
+        val text = android.text.SpannableString(" " + title.trim() + " ")
+        val size = minOf(minOf(w, h) * 0.07f, w * 1.5f / text.length).toInt()
+        val all = android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE
+        text.setSpan(android.text.style.AbsoluteSizeSpan(size), 0, text.length, all)
+        text.setSpan(android.text.style.ForegroundColorSpan(android.graphics.Color.WHITE), 0, text.length, all)
+        text.setSpan(android.text.style.BackgroundColorSpan(0x99000000.toInt()), 0, text.length, all)
+        overlays.add(IntroTitle(text, minOf(3_000_000L, maxOf(1_000_000L, clipMs * 1000))))
+    }
+    return if (overlays.isEmpty()) null else OverlayEffect(ImmutableList.copyOf(overlays))
+}
+
 private val MERGE_SIZES = listOf("16:9", "9:16", "1:1")
 
 // ── Translate / Dub model ──
@@ -796,6 +833,8 @@ fun VideoStudioScreen(
                     size = story.aspect,
                     voice = if (story.voiceOver) voiceTrack(context, done, clips) else null,
                     fade = filmFade,
+                    logo = story.logo,
+                    title = story.title,
                     onSuccess = { file ->
                         isMerging = false
                         selectedVideoUri = Uri.fromFile(file)
@@ -1539,6 +1578,8 @@ private class Story {
     var heroLook by mutableStateOf("")
     var music by mutableStateOf("")
     var voiceOver by mutableStateOf(true)
+    var logo by mutableStateOf<Uri?>(null)
+    var title by mutableStateOf("") // animated opening title of the film
     var style by mutableStateOf("")
     var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
@@ -1608,7 +1649,7 @@ private fun storyJson(story: Story): String {
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
     return JSONObject().put("idea", story.idea).put("look", story.heroLook)
-        .put("music", story.music).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
+        .put("music", story.music).put("logo", name(story.logo)).put("title", story.title).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
         .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots)
         .put("removed", org.json.JSONArray(story.removed.map { name(it) })).toString()
 }
@@ -1635,6 +1676,8 @@ private fun loadStory(context: Context): Story {
         story.heroLook = json.optString("look")
         story.music = json.optString("music")
         story.voiceOver = json.optBoolean("voiceOver", true)
+        story.logo = uri(json.optString("logo"))
+        story.title = json.optString("title")
         story.style = json.optString("style")
         story.musicFile = uri(json.optString("musicFile"))
         story.aspect = json.optString("aspect", "9:16")
@@ -2765,6 +2808,19 @@ private fun StoryboardDialog(
                 FilterChip(selected = filmFade, enabled = idle, onClick = { filmFade = !filmFade }, label = { Text("انتقال تلاشي") })
                 FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
                     label = { Text("تعليق صوتي") })
+                val pickLogo = androidx.activity.compose.rememberLauncherForActivityResult(
+                    androidx.activity.result.contract.ActivityResultContracts.GetContent()
+                ) { picked ->
+                    if (picked != null) scope.launch { story.logo = withContext(Dispatchers.IO) { keep(context, picked) } }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(enabled = idle, onClick = { pickLogo.launch("image/*") }) {
+                        Text(if (story.logo == null) "أضف شعاراً" else "غيّر الشعار")
+                    }
+                    if (story.logo != null) TextButton(enabled = idle, onClick = { story.logo = null }) { Text("أزل الشعار") }
+                }
+                OutlinedTextField(value = story.title, onValueChange = { story.title = it.take(40) }, enabled = idle,
+                    label = { Text("عنوان افتتاحي (اختياري)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (shots.any { it.prompt.isNotBlank() }) {
                     var request by remember { mutableStateOf("") }
                     OutlinedTextField(value = request, onValueChange = { request = it.take(300) }, enabled = idle,
@@ -3365,6 +3421,8 @@ private fun mergeVideos(
     size: String,
     voice: Uri? = null,
     fade: Boolean = false,
+    logo: Uri? = null,
+    title: String = "",
     onSuccess: (File) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -3382,10 +3440,12 @@ private fun mergeVideos(
     }
 
     // Every clip is scaled to the same canvas so clips of different sizes/orientations can be joined.
-    val items = clips.map { clip ->
+    val mark = logo?.let { readPicture(context, it) }
+    val items = clips.mapIndexed { index, clip ->
         val fit = Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
         EditedMediaItem.Builder(clipped(clip.uri, clip.startMs, clip.endMs))
-            .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), if (fade && clips.size > 1 && clip.durationMs > 0) listOf<Effect>(fit, Fade(clip.durationMs * 1000)) else listOf<Effect>(fit)))
+            .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), listOfNotNull<Effect>(fit, if (fade && clips.size > 1 && clip.durationMs > 0) Fade(clip.durationMs * 1000) else null,
+                brandEffect(mark, if (index == 0) title else "", w, h, clip.durationMs))))
             .build()
     }
     val sequences = mutableListOf(EditedMediaItemSequence(items))
