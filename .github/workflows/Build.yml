@@ -1077,6 +1077,9 @@ jobs:
           PKG="app/src/main/java/com/zevorix/assistant"
           grep -q "ZV-BROWSER-BUILDER V1" "$PKG/BrowserActivity.kt" || { echo "❌ ERROR: browser builder missing"; exit 1; }
 
+      - name: Apply Browser Fix patch (desktop site, downloads cleanup)
+        run: python browser_fix_patch.py
+
       - name: Apply Voice Agents patch (talk to every agent by voice)
         run: |
           [ -f voice_agents_patch.py ] || { echo "❌ ERROR: voice_agents_patch.py not found in repo root!"; exit 1; }
