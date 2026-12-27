@@ -1872,7 +1872,7 @@ genBtn.addEventListener('click',function(){
     pending={desc:desc,o:o,edit:editMode};
     setLoading(true,editMode?'جاري تعديل المخطط...':'جاري توزيع الغرف...');
     clearTimeout(aiTimer);
-    aiTimer=setTimeout(function(){if(pending)window.onAiResult('architecture_gen',false,'انتهت المهلة')},60000);
+    aiTimer=setTimeout(function(){if(pending)window.onAiResult('architecture_gen',false,'انتهت المهلة')},120000);
     try{window.Android.askAi('architecture_gen','architecture',zxPrompt(aiPrompt(desc,o,editMode)))}
     catch(e){window.onAiResult('architecture_gen',false,String(e))}
   } catch(err) {

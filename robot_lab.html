@@ -2448,7 +2448,7 @@ html[dir=ltr] #bar{inset:0 auto 0 0;background:linear-gradient(90deg,#35d0ff,#2e
     var t = $('aiq').value.trim(); if (!t) return;
     if (!hasAi) { aiLocal(t); return; }
     AIP = t; $('aiBox').style.display = 'none'; toast('✨ جاري التفكير...'); clearTimeout(AIT);
-    AIT = setTimeout(function () { var q0 = AIP; AIP = null; if (q0) aiLocal(q0); }, 30000);
+    AIT = setTimeout(function () { var q0 = AIP; AIP = null; if (q0) aiLocal(q0); }, 90000);
     try { window.Android.askAi('ai_build', 'robot_builder', t); } catch (e) { clearTimeout(AIT); AIP = null; aiLocal(t); }
   });
   Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (c) { c.addEventListener('click', function () { $('aiq').value = c.textContent; }); });

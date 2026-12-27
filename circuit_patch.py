@@ -11849,9 +11849,9 @@ window.onAiResult = function (id, ok, text) {
 function askAi(mode, payload) {
   return new Promise(function (res, rej) {
     if (!(window.Android && Android.askAi)) { rej(new Error(t("الذكاء الاصطناعي متاح داخل التطبيق فقط.", "AI is only available inside the app."))); return; }
-    var id = "r" + (++reqN);
+    var id = "r" + (++reqN) + (window.__zvTask || "");
     aiPending[id] = { res: res, rej: rej };
-    setTimeout(function () { if (aiPending[id]) { delete aiPending[id]; rej(new Error(t("انتهت المهلة.", "Timed out."))); } }, 135000);
+    setTimeout(function () { if (aiPending[id]) { delete aiPending[id]; rej(new Error(t("انتهت المهلة.", "Timed out."))); } }, 195000);
     try { Android.askAi(id, mode, payload); } catch (e) { delete aiPending[id]; rej(e); }
   });
 }

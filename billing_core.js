@@ -73,4 +73,26 @@ function utcDayMonth(timestamp = Date.now()) {
     return { day: d.toISOString().slice(0, 10), month: d.toISOString().slice(0, 7) };
 }
 
-module.exports = { finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, accrueCharge, utcDayMonth, planCharge };
+// ZV-ESTIMATE V1: rough price shown to the user BEFORE a task. The real charge still follows the provider's usage.
+// Token guesses per request: [low output, high output, fixed system-prompt input].
+const ESTIMATE_PROFILES = {
+    chat: [300, 1500, 600],
+    lab: [1000, 4000, 900],
+    agent: [500, 3000, 900],
+    agent_step: [200, 1000, 2500]
+};
+
+function estimatePoints({ price, inputChars, kind, rounds, creditUsd, marginPercent }) {
+    const [outLow, outHigh, system] = ESTIMATE_PROFILES[kind] || ESTIMATE_PROFILES.chat;
+    const n = Math.min(10, Math.max(1, Math.floor(Number(rounds) || 1)));
+    const input = system + Math.ceil((finiteNonNegative(inputChars) || 0) / 3); // ~3 characters per token (Arabic + code)
+    const points = (output, times) => {
+        const usd = (input * price.in + output * price.out) / 1e6 * times;
+        const raw = calculateBilling(usd, creditUsd, marginPercent).billedCostUsd / creditUsd;
+        return Math.ceil(raw * 10 - 1e-9) / 10; // one decimal, rounded up
+    };
+    // A multi-round agent may finish after one round (low) or use all of them (high).
+    return { low: points(outLow, 1), high: points(outHigh, n), rounds: n };
+}
+
+module.exports = { estimatePoints, finiteNonNegative, normalizeUsage, calculateBilling, reconcilePoints, accrueCharge, utcDayMonth, planCharge };

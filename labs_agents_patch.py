@@ -31,8 +31,8 @@ if (!window.ZVAgentCore) (function () {
     return new Promise(function (res, rej) {
       if (!(window.Android && Android.askAi)) { rej(new Error(L("الذكاء الاصطناعي متاح داخل التطبيق فقط.", "AI is only available inside the app."))); return; }
       hook();
-      var id = "zv_agent_" + (++seq);
-      pend[id] = { res: res, rej: rej, t: setTimeout(function () { delete pend[id]; rej(new Error(L("انتهت المهلة.", "Timed out."))); }, 130000) };
+      var id = "zv_agent_" + (++seq) + (cfg._task || "");
+      pend[id] = { res: res, rej: rej, t: setTimeout(function () { delete pend[id]; rej(new Error(L("انتهت المهلة.", "Timed out."))); }, 190000) };
       try { cfg.transport(id, prompt); } catch (e) { delete pend[id]; rej(e); }
     }).catch(function (e) {
       if (tries > 0 && /قيد التنفيذ|already running|busy/i.test(String(e && e.message || e)))
@@ -77,7 +77,7 @@ if (!window.ZVAgentCore) (function () {
         if (running) { stop = true; return; }
         var g = goal.value.trim();
         if (!g) { say([L("اكتب الهدف أولاً.", "Write the goal first.")]); return; }
-        running = true; stop = false; label();
+        running = true; stop = false; label(); cfg._task = "~t" + Date.now() + "m" + MAX;
         var lines = [L("الهدف: ", "Goal: ") + g], readings = null, done = false, hist = [];
         try { before = cfg.snapshot(); } catch (e) { before = null; }
         try {
@@ -103,7 +103,7 @@ if (!window.ZVAgentCore) (function () {
             done ? L("✅ الوكيل يرى أن الهدف تحقق، فتأكد بنفسك.", "✅ The agent says the goal is met — please verify.") :
                    L("⚠ توقف دون تأكيد تحقق الهدف.", "⚠ Stopped without confirming the goal."));
         } catch (e) { lines.push("⚠ " + (e && e.message || e)); }
-        running = false; label();
+        running = false; label(); cfg._task = "";
         say(lines);
         if (before !== null) { bUndo.disabled = false; bUndo.style.opacity = "1"; }
       };

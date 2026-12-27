@@ -28,3 +28,15 @@ require('node:test')('debt and minimum balance block a new charge', (t) => {
     assert.equal(planCharge(13, 6, 1, 7).ok, true);
     assert.equal(planCharge(1, 0, 1).ok, true);
 });
+
+require('node:test')('task estimate: range in points, rounds only widen the high end', () => {
+    const assert = require('node:assert');
+    const { estimatePoints } = require('./billing_core');
+    const base = { price: { in: 2, out: 10 }, inputChars: 9000, creditUsd: 0.10, marginPercent: 40 };
+    const one = estimatePoints({ ...base, kind: 'lab', rounds: 1 });
+    const five = estimatePoints({ ...base, kind: 'lab', rounds: 5 });
+    assert.deepStrictEqual(one, { low: 0.3, high: 0.7, rounds: 1 });
+    assert.strictEqual(five.low, one.low);
+    assert.strictEqual(five.high, 3.4);
+    assert.strictEqual(estimatePoints({ ...base, kind: 'nope', rounds: 999, inputChars: -5 }).rounds, 10);
+});

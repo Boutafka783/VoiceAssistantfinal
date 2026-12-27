@@ -138,7 +138,7 @@ JS = r'''<script>
     if (running) { stop = true; return; }
     var goal = document.getElementById("aiText").value.trim();
     if (!goal) { setStatus("warn", t("اكتب الهدف أولاً.", "Write the goal first.")); return; }
-    running = true; stop = false; label(); setBusy(true); btn.disabled = false;
+    running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
     var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [];
     searches = [];
     try {
@@ -165,7 +165,7 @@ JS = r'''<script>
       log.push(done ? t("✅ الوكيل يرى أن الهدف تحقق. تأكد من النتيجة بنفسك.", "✅ The agent reports the goal is met. Please verify.")
                     : t("⚠ توقف دون تأكيد تحقق الهدف.", "⚠ Stopped without confirming the goal."));
     } catch (e) { log.push("⚠ " + (e.message || e)); }
-    running = false; label(); setBusy(false); recompute();
+    running = false; label(); setBusy(false); recompute(); window.__zvTask = "";
     show(log, before);
   };
 })();
