@@ -71,6 +71,7 @@ jobs:
       - name: Validate server tiers (free / licensed)
         run: |
           set -e
+          grep -q "IDEMPOTENCY_START" index.js || { echo "❌ ERROR: index.js has no duplicate-request protection"; exit 1; }
           grep -q "function dropToFreeTier" index.js || { echo "❌ ERROR: index.js is the old server (no free/licensed tiers)"; exit 1; }
           node --check license_restore.js
           grep -q "^COPY.*license_restore.js" Dockerfile || { echo "❌ ERROR: Dockerfile does not copy license_restore.js (the server would crash on start)"; exit 1; }
