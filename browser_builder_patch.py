@@ -191,7 +191,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             "No CDN, no external scripts, styles, fonts or images, no ES modules, no optional chaining. Responsive for phones, every button works, " +
             "wrap localStorage in try/catch. Write visible text in the language of the description. " +
             "index.html links each css file in head and each js file with a plain script tag at the end of body. "
-        val max = maxFiles()
+        val max = if (autoMode) minOf(maxFiles(), 8) else maxFiles()
         val server = if (old != null) activeProject()?.optString("server").orEmpty() else ""
         val files = if (old == null) LinkedHashMap<String, String>() else splitFiles(old)
         val request = "Name: $name\n\n$description" + if (server.isEmpty()) "" else
@@ -208,8 +208,12 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             agentSay(t("لم تصل خطة واضحة. حاول مرة أخرى.", "No clear plan came back. Try again."))
             return null
         }
+        val mark = (name + description + old.orEmpty()).hashCode()
+        val draft = savedProject("draft")?.takeIf { it.optInt("mark") == mark }?.getJSONObject("files") ?: JSONObject()
+        for (key in draft.keys()) files[key] = draft.getString(key)
         val allNames = (files.keys + paths).distinct().joinToString()
         for ((i, path) in paths.withIndex()) {
+            if (draft.has(path)) continue
             agentSay(t("📄 أكتب الملف ", "📄 Writing file ") + "${i + 1}/${paths.size}: $path")
             val context = files.entries.joinToString("\n\n") { "=== ${it.key} ===\n${it.value}" }
             val end = if (path.endsWith(".html")) "</html>" else "/*ZV-END*/"
@@ -223,6 +227,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
                 return null
             }
             files[path] = if (path.endsWith(".html")) body.substring(0, to + end.length) else body.substring(0, to).trim()
+            prefs().edit().putString("draft", JSONObject().put("mark", mark).put("files", draft.put(path, files[path])).toString()).apply()
         }
         return joinFiles(files)
     }
@@ -248,7 +253,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             if (errors.isEmpty() || cur()?.url != PREVIEW + id) return
             val list = errors.joinToString("\n")
             agentSay(t("⚠️ ظهرت أخطاء عند التشغيل:\n", "⚠️ Errors while running:\n") + list)
-            if (!approve(t("هل أصلحها؟ يُخصم من رصيدك.\n\n", "Fix them? This uses your credits.\n\n") + list.take(600))) return
+            if (!autoMode && !approve(t("هل أصلحها؟ يُخصم من رصيدك.\n\n", "Fix them? This uses your credits.\n\n") + list.take(600))) return
             val old = projectFile(id).readText()
             val fixed = generatePage(type, name, description + "\nFix these errors without changing features:\n" + list, old) ?: return
             projectFile(id).writeText(fixed)
@@ -257,7 +262,60 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         if (previewErrors().isNotEmpty()) agentSay(t("ما زالت هناك أخطاء بعد محاولتين.", "Errors remain after two attempts."))
     }
 
+    private fun beginner() = activeProject()?.optBoolean("auto") == true
+    private var autoMode = false
+    private var resumed = false
+
     private suspend fun buildAction(a: JSONObject, request: String) {
+        prefs().edit().putString("pending_action", JSONObject().put("a", a).put("request", request).toString()).apply()
+        autoMode = a.optString("action") != "create" && beginner()
+        if (a.optString("action") == "create") {
+            autoMode = a.optBoolean("auto") || choose(t("كيف نعمل؟", "How should we work?"), listOf(
+                t("وضع المبتدئ: موافقة واحدة (حتى 8 ملفات وإصلاحين وبناء APK خاص)", "Beginner: one approval (up to 8 files, 2 fixes, private APK build)"),
+                t("أوافق على كل خطوة", "Ask me at every step"))) == 0
+            a.put("auto", autoMode)
+            prefs().edit().putString("pending_action", JSONObject().put("a", a).put("request", request).toString()).apply()
+        }
+        runBuild(a, request)
+        prefs().edit().remove("pending_action").apply()
+    }
+
+    /** After the browser was closed: continue the unfinished step, then any unfinished APK build. */
+    private fun resumeWork() {
+        if (resumed) return
+        resumed = true
+        lifecycleScope.launch {
+            var step = savedProject("pending_action")
+            // the build is already on GitHub: follow it, do not upload again
+            if (savedProject("gh_build") != null && step?.getJSONObject("a")?.optString("action") == "publish") {
+                prefs().edit().remove("pending_action").apply()
+                step = null
+            }
+            if (step != null) {
+                if (approve(t("توقفنا قبل أن نكمل. أتابع من حيث وصلنا؟", "We stopped before finishing. Continue where we left off?")))
+                    buildAction(step!!.getJSONObject("a"), step!!.getString("request"))
+                else prefs().edit().remove("pending_action").remove("draft").apply()
+            }
+            watchBuild()
+        }
+    }
+
+    private var watching = false
+    private suspend fun watchBuild() {
+        val b = savedProject("gh_build") ?: return
+        val token = secure(applicationContext)?.getString("token", "").orEmpty()
+        if (watching || token.isBlank()) return
+        watching = true
+        try {
+            agentSay(t("📦 ", "📦 ") + ZvPublish.finish(applicationContext, token, b.getString("repo"), b.getString("commit")))
+            prefs().edit().remove("gh_build").apply()
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: java.io.IOException) { agentSay(t("انقطع الاتصال، أتابع عند فتح المتصفح.", "Connection lost, I will continue when you reopen the browser.")) }
+        catch (e: Exception) { prefs().edit().remove("gh_build").apply(); agentSay("❌ " + e.message.orEmpty().take(300)) }
+        finally { watching = false }
+    }
+
+    private suspend fun runBuild(a: JSONObject, request: String) {
         val action = a.optString("action")
         var project = activeProject()
         if (action != "publish") {
@@ -265,7 +323,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             if (action == "create" && com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotBlank()) {
                 val plan = a.optString("plan").ifBlank { a.optString("description") }
                 agentSay("🧭 " + plan)
-                if (!approve(t("هل أبدأ التنفيذ حسب الخطة المعروضة في المحادثة؟\n\n", "Start building with the plan shown in the chat?\n\n") + plan.take(900))) {
+                if (!autoMode && !approve(t("هل أبدأ التنفيذ حسب الخطة المعروضة في المحادثة؟\n\n", "Start building with the plan shown in the chat?\n\n") + plan.take(900))) {
                     agentSay(t("لم أبدأ. اكتب ما تريد تغييره في الخطة.", "I have not started. Tell me what to change in the plan."))
                     return
                 }
@@ -279,8 +337,10 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             val html = generatePage(type, name, description, old) ?: return
             val id = if (editing) project!!.getString("id") else "zv" + System.currentTimeMillis().toString(36)
             projectFile(id).writeText(html)
-            project = (if (editing) project!! else JSONObject()).put("id", id).put("type", type).put("name", name).put("description", description.take(500))
+            project = (if (editing) project!! else JSONObject()).put("auto", autoMode).put("id", id).put("type", type).put("name", name).put("description", description.take(500))
             storeProject(project)
+            prefs().edit().remove("draft").putString("pending_action",
+                JSONObject().put("a", JSONObject().put("action", "publish")).put("request", request).toString()).apply()
             val preview = tabs.indexOfFirst { it.url == PREVIEW + id }
             if (preview >= 0) { select(preview); tabs[preview].web.reload() } else newTab(PREVIEW + id)
             agentSay(t("✅ جاهز للمعاينة: ", "✅ Ready to preview: ") + name)
@@ -340,12 +400,13 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
     private suspend fun buildOnGithub(p: JSONObject) {
         val html = projectFile(p.getString("id"))
         if (!html.exists()) { agentSay(t("ملف المشروع مفقود.", "The project file is missing.")); return }
-        if (!approve(t("أرفع ملفات المعاينة إلى مستودع خاص في حسابك وأبني APK؟", "Upload the preview files to a private repository on your account and build the APK?"))) return
+        if (!autoMode && !approve(t("أرفع ملفات المعاينة إلى مستودع خاص في حسابك وأبني APK؟", "Upload the preview files to a private repository on your account and build the APK?"))) return
         val token = githubToken() ?: return
         agentSay(t("🔨 يُبنى على GitHub. أبقِ المتصفح مفتوحاً.", "🔨 Building on GitHub. Keep the browser open."))
         try {
-            val where = ZvPublish.apk(applicationContext, token, p.getString("id"), p.getString("name"), html.readText())
-            agentSay(t("📦 ", "📦 ") + where)
+            val made = ZvPublish.start(token, p.getString("id"), p.getString("name"), html.readText())
+            prefs().edit().putString("gh_build", JSONObject().put("repo", made.first).put("commit", made.second).toString()).apply()
+            watchBuild()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { agentSay(t("❌ ", "❌ ") + e.message.orEmpty().take(300)) }
     }
@@ -404,7 +465,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         // 2) then the approval
         val options = mutableListOf(t("موافق: ", "OK: ") + plan, t("دون خادم", "No server"))
         if (need == "server") options.add("Render")
-        return when (choose(t("هل نبدأ؟", "Shall we start?"), options)) {
+        return when (if (autoMode) 0 else choose(t("هل نبدأ؟", "Shall we start?"), options)) {
             0 -> createServer(p, if (need == "server") "enzonic" else "supabase", need == "both", about)
             1 -> { storeProject(p.put("server_checked", true)); false }
             2 -> createServer(p, "render", false, about)
@@ -738,7 +799,8 @@ def patch_activity():
         val restored = restoreTabs()
         if (external != null && (savedInstanceState == null || !restored)) newTab(toUrl(external))
         else if (!restored) newTab(HOME)
-        if (savedInstanceState == null) handleExtras(intent)''' + s[end:]
+        if (savedInstanceState == null) handleExtras(intent)
+        resumeWork()''' + s[end:]
 
     s = swap(s, '        tab.web.onResume()\n        showUrl(tab.url)\n',
              '        tab.web.onResume()\n        tab.pending?.let { tab.pending = null; tab.web.loadUrl(it) }\n        showUrl(tab.url)\n')
@@ -798,7 +860,7 @@ def patch_github():
 PUBLISH = r'''
 /* ZV-PUBLISH: builds the previewed files as they are, on the user's own GitHub. */
 internal object ZvPublish {
-    suspend fun apk(context: Context, token: String, id: String, name: String, page: String): String =
+    suspend fun start(token: String, id: String, name: String, page: String): Pair<String, String> =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             val app = "com.zevorix.generated." + id
             val label = name.replace(Regex("[<>&\"'@?\\\\]"), " ")
@@ -810,10 +872,14 @@ internal object ZvPublish {
                 "app/src/main/java/app/MainActivity.java" to "package $app;\npublic class MainActivity extends android.app.Activity {\n @Override protected void onCreate(android.os.Bundle b) {\n  super.onCreate(b);\n  android.webkit.WebView w = new android.webkit.WebView(this);\n  w.getSettings().setJavaScriptEnabled(true);\n  w.getSettings().setDomStorageEnabled(true);\n  w.setWebViewClient(new android.webkit.WebViewClient());\n  setContentView(w);\n  w.loadUrl(\"file:///android_asset/index.html\");\n }\n}\n",
                 "app/src/main/assets/index.html" to page)
             val target = prepare(token, "zv-app-" + id)
-            val commit = push(token, target, files, false)
-            val result = follow(token, target.repo, commit) { }
+            target.repo to push(token, target, files, false)
+        }
+
+    suspend fun finish(context: Context, token: String, repo: String, commit: String): String =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val result = follow(token, repo, commit) { }
             check(result.ok) { "Build failed: " + result.url }
-            downloadApk(context, token, target.repo, result.runId) ?: error("No APK: " + result.url)
+            downloadApk(context, token, repo, result.runId) ?: error("No APK: " + result.url)
         }
 
     suspend fun server(token: String, id: String, code: String): String =
