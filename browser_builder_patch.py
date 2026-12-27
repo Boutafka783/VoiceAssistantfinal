@@ -94,20 +94,32 @@ ASK_BUILD = r'''    /* ZV-BROWSER-BUILDER V1: one long generation call; a licens
             .put("keepAlive", true)
             .put("systemPrompt", system)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
-        try {
+        fun send(payload: String): Pair<Int, String> {
             val request = Request.Builder()
                 .url("$BACKEND_BASE/api/ai/chat")
-                .post(com.zevorix.assistant.data.PremiumMode.workshop(body).toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            longClient.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty().trim()
-                if (!response.isSuccessful) return@use parseErrorResult(response.code, raw)
-                val json = JSONObject(raw)
-                val text = json.optString("text", "").trim()
-                if (text.isNotEmpty()) AiResult.Success(text)
-                else if (json.has("error")) parseErrorResult(json.optInt("status", 500), raw)
-                else AiResult.Error(AiError.EMPTY)
+            return longClient.newCall(request).execute().use { it.code to it.body?.string().orEmpty().trim() }
+        }
+        try {
+            var (code, raw) = send(com.zevorix.assistant.data.PremiumMode.workshop(body).toString())
+            // A licence with no points left goes back to the free models (the server is the judge of the balance).
+            if (licensed && raw.contains("INSUFFICIENT_CREDITS")) {
+                body.remove("model")
+                body.put("provider", "gemini")
+                    .put("providers", JSONArray(listOf("gemini", "openrouter", "mistral", "cloudflare", "groq")))
+                    .put("models", JSONObject().put("gemini", "gemini-3.5-flash"))
+                    .put("fallback", true)
+                val free = send(body.toString())
+                code = free.first
+                raw = free.second
             }
+            if (code !in 200..299) return@withContext parseErrorResult(code, raw)
+            val json = JSONObject(raw)
+            val text = json.optString("text", "").trim()
+            if (text.isNotEmpty()) AiResult.Success(text)
+            else if (json.has("error")) parseErrorResult(json.optInt("status", 500), raw)
+            else AiResult.Error(AiError.EMPTY)
         } catch (e: IOException) {
             AiResult.Error(AiError.NETWORK, e.toString().take(160))
         } catch (e: CancellationException) {
@@ -445,7 +457,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             try {
                 val job = pending.getString("job")
                 val device = com.zevorix.assistant.data.CreditsManager.currentDeviceId()
-                val key = com.zevorix.assistant.data.LicenseManager.getRequestKey()
+                val key = com.zevorix.assistant.data.LicenseManager.getBackendKey().ifEmpty { "FREE_MODE" }
                 for (i in 1..240) {
                     val r = try { BrowserBuildClient.get("/api/appbuilder/status/$job", key, device) }
                         catch (e: java.io.IOException) { null }
