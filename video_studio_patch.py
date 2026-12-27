@@ -217,6 +217,7 @@ private class MergeClip(val uri: Uri, val name: String, val durationMs: Long,
 
 /** Fade-through-black between storyboard shots. Lengths stay unchanged, so the voice-over keeps its timing. */
 private var filmFade by mutableStateOf(false)
+private var beatCut by mutableStateOf(false)
 
 private class Fade(private val durationUs: Long) : androidx.media3.effect.RgbMatrix {
     private var firstUs = Long.MIN_VALUE
@@ -309,6 +310,7 @@ private class ExportOptions(
 private fun aspectValue(aspect: String): Float? = when (aspect) {
     "9:16" -> 9f / 16f
     "16:9" -> 16f / 9f
+    "1:1" -> 1f
     else -> null
 }
 
@@ -826,7 +828,9 @@ fun VideoStudioScreen(
                 statusMessage = "أدمج الفيلم..."
                 isMerging = true
                 scope.launch {
-                val clips = done.mapIndexed { i, shot -> shotClip(context, shot, i + 1) }
+                val whole = done.mapIndexed { i, shot -> shotClip(context, shot, i + 1) }
+                val clips = if (beatCut && music != null) cutOnBeats(context, music, done, whole) else whole
+                val synced = whole.indices.count { whole[it].durationMs != clips[it].durationMs }
                 mergeVideos(
                     context = context,
                     clips = clips,
@@ -846,7 +850,8 @@ fun VideoStudioScreen(
                             extraAudioName = "موسيقى AI"
                             extraAudioVolume = 0.25f
                         }
-                        statusMessage = "الفيلم جاهز. راجعه ثم صدّره."
+                        statusMessage = "الفيلم جاهز. راجعه ثم صدّره." +
+                            (if (beatCut && music != null) " قطعات على الإيقاع: " + synced else "")
                     },
                     onError = { err ->
                         isMerging = false
@@ -1328,6 +1333,11 @@ fun VideoStudioScreen(
                                         label = { Text("الأصلي") }
                                     )
                                     FilterChip(
+                                        selected = aspect == "1:1",
+                                        onClick = { aspect = "1:1" },
+                                        label = { Text("1:1") }
+                                    )
+                                    FilterChip(
                                         selected = aspect == "9:16",
                                         onClick = { aspect = "9:16" },
                                         label = { Text("9:16") }
@@ -1580,6 +1590,7 @@ private class Story {
     var voiceOver by mutableStateOf(true)
     var logo by mutableStateOf<Uri?>(null)
     var title by mutableStateOf("") // animated opening title of the film
+    val chat = mutableStateListOf<Pair<Boolean, String>>() // talk with the director; true = the user
     var style by mutableStateOf("")
     var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
@@ -1649,7 +1660,7 @@ private fun storyJson(story: Story): String {
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
     }
     return JSONObject().put("idea", story.idea).put("look", story.heroLook)
-        .put("music", story.music).put("logo", name(story.logo)).put("title", story.title).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
+        .put("music", story.music).put("logo", name(story.logo)).put("title", story.title).put("chat", org.json.JSONArray(story.chat.map { JSONObject().put("u", it.first).put("t", it.second) })).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
         .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots)
         .put("removed", org.json.JSONArray(story.removed.map { name(it) })).toString()
 }
@@ -1678,6 +1689,9 @@ private fun loadStory(context: Context): Story {
         story.voiceOver = json.optBoolean("voiceOver", true)
         story.logo = uri(json.optString("logo"))
         story.title = json.optString("title")
+        json.optJSONArray("chat")?.let { old ->
+            for (i in 0 until old.length()) old.getJSONObject(i).let { story.chat.add(it.optBoolean("u") to it.optString("t")) }
+        }
         story.style = json.optString("style")
         story.musicFile = uri(json.optString("musicFile"))
         story.aspect = json.optString("aspect", "9:16")
@@ -2239,6 +2253,98 @@ private suspend fun voiceTrack(context: Context, shots: List<Shot>, clips: List<
     }
 }
 
+/** Loudness of the music in 20 ms steps, for its first [limitMs]. Empty when it cannot be decoded. */
+private fun loudness(context: Context, music: Uri, limitMs: Long): List<Float> {
+    val levels = mutableListOf<Float>()
+    val extractor = android.media.MediaExtractor()
+    var codec: android.media.MediaCodec? = null
+    try {
+        extractor.setDataSource(context, music, null)
+        val track = (0 until extractor.trackCount).firstOrNull {
+            extractor.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")
+        } ?: return levels
+        extractor.selectTrack(track)
+        val format = extractor.getTrackFormat(track)
+        val decoder = android.media.MediaCodec.createDecoderByType(format.getString(android.media.MediaFormat.KEY_MIME)!!)
+        codec = decoder
+        decoder.configure(format, null, null, 0)
+        decoder.start()
+        val info = android.media.MediaCodec.BufferInfo()
+        var inputDone = false
+        var sum = 0.0
+        var samples = 0
+        var idle = 0
+        while (levels.size * 20L < limitMs && idle < 200) {
+            if (!inputDone) {
+                val slot = decoder.dequeueInputBuffer(10_000)
+                if (slot >= 0) {
+                    val size = extractor.readSampleData(decoder.getInputBuffer(slot)!!, 0)
+                    if (size < 0) {
+                        decoder.queueInputBuffer(slot, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        decoder.queueInputBuffer(slot, 0, size, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+            val out = decoder.dequeueOutputBuffer(info, 10_000)
+            if (out < 0) { idle++; continue }
+            idle = 0
+            val real = decoder.outputFormat
+            val window = real.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) *
+                real.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) / 50
+            val buffer = decoder.getOutputBuffer(out)!!
+            buffer.position(info.offset)
+            buffer.limit(info.offset + info.size)
+            val pcm = buffer.order(java.nio.ByteOrder.nativeOrder()).asShortBuffer()
+            while (pcm.hasRemaining()) {
+                val v = pcm.get().toDouble()
+                sum += v * v
+                if (++samples >= window) {
+                    levels.add(kotlin.math.sqrt(sum / samples).toFloat())
+                    sum = 0.0
+                    samples = 0
+                }
+            }
+            decoder.releaseOutputBuffer(out, false)
+            if (info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+        }
+    } catch (e: Exception) {
+        android.util.Log.w("Storyboard", "beat detection failed", e)
+        levels.clear()
+    } finally {
+        codec?.release()
+        extractor.release()
+    }
+    return levels
+}
+
+/**
+ * Shortens shots by up to 0.7 s so that each cut lands on a strong rise in the music.
+ * A shot never gets shorter than 1 s or than its narration; without a clear beat it is left as it is.
+ */
+private suspend fun cutOnBeats(context: Context, music: Uri, shots: List<Shot>,
+    clips: List<MergeClip>): List<MergeClip> = withContext(Dispatchers.IO) {
+    val levels = loudness(context, music, clips.sumOf { it.durationMs.coerceAtLeast(0L) })
+    if (levels.size < 2) return@withContext clips
+    val rise = FloatArray(levels.size) { if (it == 0) 0f else maxOf(0f, levels[it] - levels[it - 1]) }
+    val mean = rise.average()
+    val strong = mean + 1.5 * kotlin.math.sqrt(rise.map { (it - mean) * (it - mean) }.average())
+    var start = 0L
+    clips.mapIndexed { i, clip ->
+        val voiceMs = shots[i].voice?.path?.let { File(it).length() / 48 } ?: 0L // 24 kHz mono PCM
+        val end = start + clip.durationMs
+        val earliest = maxOf(end - 700, start + maxOf(1000L, voiceMs + 100))
+        val beat = if (i == clips.lastIndex) null else (earliest / 20..end / 20).map { it.toInt() }
+            .filter { it in rise.indices && rise[it] > strong }.maxByOrNull { rise[it] }
+        val length = if (beat == null) clip.durationMs else beat * 20L - start
+        start += length
+        if (beat == null || length <= 0L) clip
+        else MergeClip(clip.uri, clip.name, length, clip.startMs, clip.startMs + length)
+    }
+}
+
 // Plays the shots back to back with their trims, nothing is exported.
 @OptIn(UnstableApi::class)
 @Composable
@@ -2338,21 +2444,41 @@ private suspend fun reviseStory(context: Context, story: Story, request: String)
     story.shots.forEachIndexed { i, shot -> current.put(JSONObject().put("id", i + 1).put("prompt", shot.prompt).put("narration", shot.narration)) }
     return try {
         val answer = withContext(Dispatchers.IO) {
-            val system = "You edit a film storyboard. Apply the user's request to the JSON array of shots and reply with only " +
-                "the full array in final order, keys id, prompt, narration, in the same language. Keep the id of every shot you keep. " +
-                "A new shot has id 0. Omit deleted shots. Leave unaffected shots exactly as they are."
+            val system = "You are the director of a film and keep talking with the user about its storyboard. " +
+                "Film idea: " + story.idea.take(1000) + "\n" +
+                "The last message holds the current shots as JSON, then the user's request. Reply with only a JSON object " +
+                "{\"reply\": short answer in the user's language, \"shots\": the full array in final order, or null when " +
+                "nothing has to change, for example for a question or advice}. Keys of a shot: id, prompt, narration. " +
+                "Keep the id of every shot you keep. A new shot has id 0. Omit deleted shots. Leave unaffected shots exactly as they are."
+            val messages = org.json.JSONArray()
+            story.chat.forEach { (user, said) ->
+                messages.put(JSONObject().put("role", if (user) "user" else "assistant")
+                    .put("content", if (user) said else JSONObject().put("reply", said).toString()))
+            }
+            messages.put(JSONObject().put("role", "user").put("content", current.toString() + "\nRequest: " + request))
             val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
                 .put("systemPrompt", system)
-                .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user")
-                    .put("content", current.toString() + "\nRequest: " + request)))
+                .put("messages", messages)
                 .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
             studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
                 if (!resp.isSuccessful) throw java.io.IOException(httpErrorMessage(resp.code))
                 val text = JSONObject(resp.body?.string().orEmpty()).optString("text")
-                org.json.JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+                JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
             }
         }
-        val changes = (0 until answer.length()).map { answer.getJSONObject(it) }
+        val reply = answer.optString("reply").take(600).ifBlank { "تم." }
+        // Only the last six exchanges are kept and sent.
+        fun remember() {
+            story.chat.add(true to request)
+            story.chat.add(false to reply)
+            while (story.chat.size > 12) story.chat.removeAt(0)
+        }
+        val list = answer.optJSONArray("shots")
+        if (list == null) {
+            remember()
+            return ""
+        }
+        val changes = (0 until list.length()).map { list.getJSONObject(it) }
         val old = story.shots.toList()
         val ids = changes.map { it.optInt("id") }
         val kept = ids.filter { it != 0 }
@@ -2377,6 +2503,7 @@ private suspend fun reviseStory(context: Context, story: Story, request: String)
         dropped.forEach { shot -> story.removed.addAll(listOfNotNull(shot.video) + shot.takes) }
         story.shots.clear()
         story.shots.addAll(next)
+        remember()
         ""
     } catch (e: java.io.IOException) {
         e.message ?: "تعذر الاتصال بالخادم"
@@ -2806,6 +2933,7 @@ private fun StoryboardDialog(
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 FilterChip(selected = filmFade, enabled = idle, onClick = { filmFade = !filmFade }, label = { Text("انتقال تلاشي") })
+                FilterChip(selected = beatCut, enabled = idle, onClick = { beatCut = !beatCut }, label = { Text("قطع على إيقاع الموسيقى") })
                 FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
                     label = { Text("تعليق صوتي") })
                 val pickLogo = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -2823,20 +2951,34 @@ private fun StoryboardDialog(
                     label = { Text("عنوان افتتاحي (اختياري)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (shots.any { it.prompt.isNotBlank() }) {
                     var request by remember { mutableStateOf("") }
-                    OutlinedTextField(value = request, onValueChange = { request = it.take(300) }, enabled = idle,
-                        label = { Text("اطلب تعديلاً على الخطة، مثل: احذف المشهد 2 أو أضف لقطة ختامية") }, modifier = Modifier.fillMaxWidth())
+                    Text("المحادثة مع المخرج", fontWeight = FontWeight.SemiBold)
+                    story.chat.forEach { (user, said) ->
+                        Text((if (user) "أنت: " else "المخرج: ") + said, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (story.chat.isNotEmpty()) TextButton(enabled = idle, onClick = { story.chat.clear() }) { Text("محادثة جديدة") }
+                    OutlinedTextField(value = request, onValueChange = { request = it.take(500) }, enabled = idle,
+                        label = { Text("كلّم المخرج: اسأله أو اطلب تعديلاً") }, modifier = Modifier.fillMaxWidth())
                     var undo by remember(story) { mutableStateOf<(() -> Unit)?>(null) }
-                    undo?.let { back -> TextButton(enabled = idle, onClick = { back(); undo = null }) { Text("تراجع عن تعديل الخطة") } }
+                    undo?.let { back -> TextButton(enabled = idle, onClick = {
+                        back()
+                        undo = null
+                        // Tell the director too, so later answers do not assume the change is still there.
+                        story.chat.lastOrNull()?.let { story.chat[story.chat.lastIndex] = false to (it.second + " (تراجع المستخدم عن هذا التعديل)") }
+                    }) { Text("تراجع عن تعديل الخطة") } }
                     TextButton(enabled = idle && request.trim().length >= 3, onClick = {
                         working = true
                         error = ""
                         scope.launch {
                             val back = snapshotPlan(story)
+                            val before = story.shots.map { Triple(it, it.prompt, it.narration) }
                             error = reviseStory(context, story, request.trim())
-                            if (error.isEmpty()) { request = ""; undo = back }
+                            if (error.isEmpty()) {
+                                request = ""
+                                if (before != story.shots.map { Triple(it, it.prompt, it.narration) }) undo = back
+                            }
                             working = false
                         }
-                    }) { Text("عدّل الخطة") }
+                    }) { Text("أرسل") }
                 }
                 var selected by remember { mutableStateOf<Shot?>(null) }
                 var previewing by remember { mutableStateOf(false) }
