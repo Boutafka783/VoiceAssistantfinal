@@ -1169,6 +1169,7 @@ jobs:
           python agent_vision_patch.py
           python device_info_patch.py
           python agent_split_patch.py
+          python free_toggle_patch.py
 
       - name: Build Release APK + AAB
         run: |
