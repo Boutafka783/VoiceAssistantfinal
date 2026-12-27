@@ -3148,8 +3148,8 @@ private fun StoryboardDialog(
             },
             bottomBar = {
                 val done = shots.filter { it.video != null }
-                Button(
-                    enabled = idle && done.size >= 2, onClick = { onFilm(done, story.musicFile) },
+                if (done.size >= 2) Button(
+                    enabled = idle, onClick = { onFilm(done, story.musicFile) },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
                 ) { Text("دمج المشاهد (" + done.size + ")") }
             }
@@ -3159,39 +3159,47 @@ private fun StoryboardDialog(
                     .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    enabled = idle && (story.idea.trim().length >= 3 || shots.any { it.prompt.isNotBlank() }),
-                    onClick = { prepareAgent() }
-                ) { Text("✨ الوكيل: اصنع الفيلم") }
-                if (agentStep.isNotEmpty()) {
-                    Text(agentStep)
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                FilterChip(selected = filmFade, enabled = idle, onClick = { filmFade = !filmFade }, label = { Text("انتقال تلاشي") })
-                FilterChip(selected = beatCut, enabled = idle, onClick = { beatCut = !beatCut }, label = { Text("قطع على إيقاع الموسيقى") })
-                FilterChip(selected = squareFollow, enabled = idle, onClick = { squareFollow = !squareFollow },
-                    label = { Text("فيلم 1:1 يتتبع الشخصية") })
-                FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
-                    label = { Text("تعليق صوتي") })
+                var tab by remember { mutableIntStateOf(0) }
+                var more by remember { mutableStateOf(false) }
+                var request by remember { mutableStateOf("") }
+                var undo by remember(story) { mutableStateOf<(() -> Unit)?>(null) }
                 val pickLogo = androidx.activity.compose.rememberLauncherForActivityResult(
                     androidx.activity.result.contract.ActivityResultContracts.GetContent()
                 ) { picked ->
                     if (picked != null) scope.launch { story.logo = withContext(Dispatchers.IO) { keep(context, picked) } }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(enabled = idle, onClick = { pickLogo.launch("image/*") }) {
-                        Text(if (story.logo == null) "أضف شعاراً" else "غيّر الشعار")
-                    }
-                    if (story.logo != null) TextButton(enabled = idle, onClick = { story.logo = null }) { Text("أزل الشعار") }
+                if (agentStep.isNotEmpty()) {
+                    Text(agentStep)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                OutlinedTextField(value = story.title, onValueChange = { story.title = it.take(40) }, enabled = idle,
-                    label = { Text("عنوان افتتاحي (اختياري)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (working && busy != null) {
+                    TextButton(enabled = !stop, onClick = { stop = true }) { Text("أوقف بعد هذا المشهد") }
+                }
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                TabRow(selectedTabIndex = tab) {
+                    listOf("المخرج", "المشاهد (" + shots.size + ")", "الإعدادات").forEachIndexed { i, name ->
+                        Tab(selected = tab == i, onClick = { tab = i }, text = { Text(name) })
+                    }
+                }
+                if (tab == 0) {
+                OutlinedTextField(
+                    value = story.idea, onValueChange = { story.idea = it.take(1000) }, enabled = idle,
+                    label = { Text("فكرة الفيديو (للمخرج)") }, modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(3, 4, 6).forEach { n ->
+                        FilterChip(selected = count == n, enabled = idle, onClick = { count = n }, label = { Text("$n") })
+                    }
+                    TextButton(enabled = idle && story.idea.trim().length >= 3, onClick = { direct() }) { Text("قسّم") }
+                }
+                TextButton(enabled = idle, onClick = { tooling = true }) { Text("أدواتي") }
+                Button(
+                    enabled = idle && (story.idea.trim().length >= 3 || shots.any { it.prompt.isNotBlank() }),
+                    onClick = { prepareAgent() }
+                ) { Text("✨ الوكيل: اصنع الفيلم") }
+                if (shots.none { it.prompt.isNotBlank() }) Text("اكتب فكرتك ثم اضغط «قسّم» أو «الوكيل»، وبعدها تظهر المحادثة.",
+                    style = MaterialTheme.typography.bodySmall)
                 if (shots.any { it.prompt.isNotBlank() }) {
-                    var request by remember { mutableStateOf("") }
-                    FilterChip(selected = directorWatches, enabled = idle, onClick = { directorWatches = !directorWatches },
-                        label = { Text("المخرج يشاهد المشاهد المولّدة") })
-                    FilterChip(selected = directorListens, enabled = idle, onClick = { directorListens = !directorListens },
-                        label = { Text("المخرج يسمع الصوت") })
                     Text("المحادثة مع المخرج", fontWeight = FontWeight.SemiBold)
                     story.chat.forEach { (user, said) ->
                         Text((if (user) "أنت: " else "المخرج: ") + said, style = MaterialTheme.typography.bodySmall)
@@ -3199,7 +3207,6 @@ private fun StoryboardDialog(
                     if (story.chat.isNotEmpty()) TextButton(enabled = idle, onClick = { story.chat.clear(); story.asked = emptyList(); story.mergeAsked = false }) { Text("محادثة جديدة") }
                     OutlinedTextField(value = request, onValueChange = { request = it.take(500) }, enabled = idle,
                         label = { Text("كلّم المخرج: اسأله أو اطلب تعديلاً") }, modifier = Modifier.fillMaxWidth())
-                    var undo by remember(story) { mutableStateOf<(() -> Unit)?>(null) }
                     undo?.let { back -> TextButton(enabled = idle, onClick = {
                         back()
                         undo = null
@@ -3274,6 +3281,10 @@ private fun StoryboardDialog(
                         }) { Text("ادمج الفيلم (قد يُخصم للتعليق والموسيقى الناقصين)") }
                     }
                 }
+                Text("كل توليد قد يُخصم من رصيدك.", style = MaterialTheme.typography.bodySmall)
+                }
+                if (tab == 1) {
+                TextButton(enabled = idle, onClick = { browsing = true }) { Text("مكتبة الوسائط") }
                 var selected by remember { mutableStateOf<Shot?>(null) }
                 var previewing by remember { mutableStateOf(false) }
                 val ready = shots.filter { it.video != null }
@@ -3335,42 +3346,6 @@ private fun StoryboardDialog(
                         }
                     }
                 }
-                Row {
-                    TextButton(enabled = idle, onClick = { browsing = true }) { Text("مكتبة الوسائط") }
-                    TextButton(enabled = idle, onClick = { tooling = true }) { Text("أدواتي") }
-                }
-                OutlinedTextField(
-                    value = story.idea, onValueChange = { story.idea = it.take(1000) }, enabled = idle,
-                    label = { Text("فكرة الفيديو (للمخرج)") }, modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(3, 4, 6).forEach { n ->
-                        FilterChip(selected = count == n, enabled = idle, onClick = { count = n }, label = { Text("$n") })
-                    }
-                    TextButton(enabled = idle && story.idea.trim().length >= 3, onClick = { direct() }) { Text("قسّم") }
-                }
-                Text("الأسلوب")
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    STYLES.forEach { (label, words) ->
-                        FilterChip(selected = story.style == words, enabled = idle, onClick = { story.style = words }, label = { Text(label) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("9:16", "16:9").forEach { a ->
-                        FilterChip(selected = story.aspect == a, enabled = idle, onClick = { story.aspect = a }, label = { Text(a) })
-                    }
-                }
-                Row {
-                    TextButton(enabled = idle, onClick = { pickRefs.launch("image/*") }) {
-                        Text("صور مرجعية (" + story.refs.size + "/3)")
-                    }
-                    if (story.refs.isNotEmpty()) TextButton(enabled = idle, onClick = { story.refs.clear() }) { Text("مسح") }
-                }
-                IngredientLibrary(idle, library)
-                OutlinedTextField(
-                    value = story.heroLook, onValueChange = { story.heroLook = it.take(150) }, enabled = idle,
-                    label = { Text("وصف الشخصية (ثابت)") }, modifier = Modifier.fillMaxWidth()
-                )
                 shots.forEachIndexed { index, shot ->
                     Text("مشهد " + (index + 1) + if (shot.video != null) " ✓" else "", fontWeight = FontWeight.SemiBold)
                     OutlinedTextField(
@@ -3462,11 +3437,52 @@ private fun StoryboardDialog(
                         }
                     }
                 ) { Text("ولّد الكل وادمج") }
-                if (working && busy != null) {
-                    TextButton(enabled = !stop, onClick = { stop = true }) { Text("أوقف بعد هذا المشهد") }
                 }
-                Text("كل توليد قد يُخصم من رصيدك.", style = MaterialTheme.typography.bodySmall)
-                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                if (tab == 2) {
+                Text("الأسلوب")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    STYLES.forEach { (label, words) ->
+                        FilterChip(selected = story.style == words, enabled = idle, onClick = { story.style = words }, label = { Text(label) })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("9:16", "16:9").forEach { a ->
+                        FilterChip(selected = story.aspect == a, enabled = idle, onClick = { story.aspect = a }, label = { Text(a) })
+                    }
+                }
+                Row {
+                    TextButton(enabled = idle, onClick = { pickRefs.launch("image/*") }) {
+                        Text("صور مرجعية (" + story.refs.size + "/3)")
+                    }
+                    if (story.refs.isNotEmpty()) TextButton(enabled = idle, onClick = { story.refs.clear() }) { Text("مسح") }
+                }
+                IngredientLibrary(idle, library)
+                OutlinedTextField(
+                    value = story.heroLook, onValueChange = { story.heroLook = it.take(150) }, enabled = idle,
+                    label = { Text("وصف الشخصية (ثابت)") }, modifier = Modifier.fillMaxWidth()
+                )
+                FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
+                    label = { Text("تعليق صوتي") })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(enabled = idle, onClick = { pickLogo.launch("image/*") }) {
+                        Text(if (story.logo == null) "أضف شعاراً" else "غيّر الشعار")
+                    }
+                    if (story.logo != null) TextButton(enabled = idle, onClick = { story.logo = null }) { Text("أزل الشعار") }
+                }
+                OutlinedTextField(value = story.title, onValueChange = { story.title = it.take(40) }, enabled = idle,
+                    label = { Text("عنوان افتتاحي (اختياري)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                TextButton(onClick = { more = !more }) { Text(if (more) "خيارات متقدمة ▲" else "خيارات متقدمة ▼") }
+                if (more) {
+                FilterChip(selected = filmFade, enabled = idle, onClick = { filmFade = !filmFade }, label = { Text("انتقال تلاشي") })
+                FilterChip(selected = beatCut, enabled = idle, onClick = { beatCut = !beatCut }, label = { Text("قطع على إيقاع الموسيقى") })
+                FilterChip(selected = squareFollow, enabled = idle, onClick = { squareFollow = !squareFollow },
+                    label = { Text("فيلم 1:1 يتتبع الشخصية") })
+                    FilterChip(selected = directorWatches, enabled = idle, onClick = { directorWatches = !directorWatches },
+                        label = { Text("المخرج يشاهد المشاهد المولّدة") })
+                    FilterChip(selected = directorListens, enabled = idle, onClick = { directorListens = !directorListens },
+                        label = { Text("المخرج يسمع الصوت") })
+                }
+                }
             }
         }
         }
