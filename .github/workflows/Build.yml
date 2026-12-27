@@ -1176,6 +1176,11 @@ jobs:
           [ -f points_gate_patch.py ] || { echo "❌ ERROR: points_gate_patch.py not found in repo root!"; exit 1; }
           python points_gate_patch.py
 
+      - name: Payment guide + remove Google Play Billing (must be last)
+        run: |
+          [ -f payment_guide_patch.py ] || { echo "❌ ERROR: payment_guide_patch.py not found in repo root!"; exit 1; }
+          python payment_guide_patch.py
+
       - name: Build Release APK + AAB
         run: |
           set -o pipefail
