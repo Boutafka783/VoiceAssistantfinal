@@ -759,6 +759,20 @@ function registerRepoAgent(app, deps = {}) {
     };
     const account = out => { daily.tokens += out.usage.input + out.usage.output; log.log(`[repo-agent] ok rounds=${out.rounds} tools=${out.steps.length} tokens=${out.usage.input}+${out.usage.output}`); };
 
+    // CORS for the owner's web page only (the Bearer token is still required).
+    const origins = String(env.REPO_AGENT_WEB_ORIGIN || 'https://zevorixai.netlify.app').split(',').map(x => x.trim()).filter(Boolean);
+    if (app.use) app.use('/api/repo-agent', (req, res, next) => {
+        const origin = String(req.headers.origin || '');
+        if (origins.includes(origin)) {
+            res.set('Access-Control-Allow-Origin', origin);
+            res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+            res.set('Access-Control-Allow-Methods', 'GET, POST');
+            res.set('Vary', 'Origin');
+        }
+        if (req.method === 'OPTIONS') return res.status(204).end();
+        next();
+    });
+
     app.get('/api/repo-agent/status', async (req, res) => {
         if (!gate(req, res)) return;
         const chosen = pick(req.query && req.query.repo);
