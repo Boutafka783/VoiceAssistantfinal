@@ -32,6 +32,8 @@ const app = express();
 app.set('trust proxy', 1);
 app.get('/health', (req, res) => res.status(200).send('ok'));
 app.use(express.json({ limit: '25mb' }));
+// Browser builder is independent: apps and sites are built only on the user's own accounts.
+app.use(['/api/appbuilder', '/api/site/deploy'], (req, res) => res.status(410).json({ error: 'REMOVED' }));
 
 const upload = multer({
     storage: multer.memoryStorage(),

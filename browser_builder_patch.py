@@ -24,55 +24,6 @@ def swap(s, old, new):
     return s.replace(old, new)
 
 
-CLIENT = r'''package com.zevorix.assistant
-
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
-import java.util.concurrent.TimeUnit
-
-/** ZV-BROWSER-BUILDER V1: publish and APK build calls used by the browser agent. */
-object BrowserBuildClient {
-    private val base: String = BuildConfig.VIDEO_SERVER_URL.trim()
-        .ifBlank { "https://voiceassistantfinal.enzonic.dev" }
-        .removeSuffix("/").removeSuffix("/api/generate-video")
-
-    private val client = OkHttpClient.Builder().addInterceptor(ServerFailoverInterceptor())
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .callTimeout(300, TimeUnit.SECONDS)
-        .build()
-
-    private fun run(request: Request): Pair<Int, ByteArray> =
-        client.newCall(request).execute().use { it.code to (it.body?.bytes() ?: ByteArray(0)) }
-
-    private fun json(bytes: ByteArray): JSONObject =
-        try { JSONObject(String(bytes, Charsets.UTF_8).trim()) } catch (e: Exception) { JSONObject() }
-
-    suspend fun post(path: String, body: JSONObject): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
-        val r = run(Request.Builder().url(base + path)
-            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build())
-        r.first to json(r.second)
-    }
-
-    private fun authed(path: String, key: String, device: String) = Request.Builder().url(base + path)
-        .header("x-license-key", key).header("x-device-id", device).get().build()
-
-    suspend fun get(path: String, key: String, device: String): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
-        val r = run(authed(path, key, device))
-        r.first to json(r.second)
-    }
-
-    suspend fun download(path: String, key: String, device: String): ByteArray? = withContext(Dispatchers.IO) {
-        val r = run(authed(path, key, device))
-        if (r.first == 200 && r.second.isNotEmpty()) r.second else null
-    }
-}
-'''
 
 # توليد بمهلة طويلة، ومع الترخيص يُستخدم Claude
 ASK_BUILD = r'''    /* ZV-BROWSER-BUILDER V1: one long generation call; a licensed user gets Claude. */
@@ -132,7 +83,6 @@ ASK_BUILD = r'''    /* ZV-BROWSER-BUILDER V1: one long generation call; a licens
 '''
 
 MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
-    private var apkPolling = false
 
     private fun projectFile(id: String) = java.io.File(java.io.File(filesDir, "zv_projects").apply { mkdirs() }, "$id.html")
 
@@ -242,8 +192,10 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             "wrap localStorage in try/catch. Write visible text in the language of the description. " +
             "index.html links each css file in head and each js file with a plain script tag at the end of body. "
         val max = maxFiles()
+        val server = if (old != null) activeProject()?.optString("server").orEmpty() else ""
         val files = if (old == null) LinkedHashMap<String, String>() else splitFiles(old)
-        val request = "Name: $name\n\n$description"
+        val request = "Name: $name\n\n$description" + if (server.isEmpty()) "" else
+            "\nThe project has its own backend at $server. fetch() to it is allowed and overrides the offline rule."
         val limit = if (max == Int.MAX_VALUE) "Use as many files as the project needs." else "Use at most $max files in total."
         val task = if (old == null) "List the files to create, index.html first."
             else "Existing files: ${files.keys.joinToString()}. List only the files to change or add."
@@ -327,7 +279,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             val html = generatePage(type, name, description, old) ?: return
             val id = if (editing) project!!.getString("id") else "zv" + System.currentTimeMillis().toString(36)
             projectFile(id).writeText(html)
-            project = JSONObject().put("id", id).put("type", type).put("name", name).put("description", description.take(500))
+            project = (if (editing) project!! else JSONObject()).put("id", id).put("type", type).put("name", name).put("description", description.take(500))
             storeProject(project)
             val preview = tabs.indexOfFirst { it.url == PREVIEW + id }
             if (preview >= 0) { select(preview); tabs[preview].web.reload() } else newTab(PREVIEW + id)
@@ -341,65 +293,220 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
     private suspend fun deliver(p: JSONObject) {
         val app = p.getString("type") == "app"
         val name = p.getString("name")
+        if (serverStep(p)) return
+        if (app) {
+            buildOnGithub(p)
+            return
+        }
         if (openRecommended(p)) return
-        val options = if (app) listOf(t("ابنِ APK الآن (المجاني: مرة يومياً)", "Build the APK now (free: once a day)"),
-                t("على حسابي في GitHub", "On my GitHub account"))
-            else listOf(t("رابط عام فوري من زيفوركس (المجاني: مرة يومياً)", "Instant public link from Zevorix (free: once a day)"),
-                t("على حسابي في Netlify", "On my Netlify account"),
-                t("على Cloudflare (يبدأ دون حساب)", "On Cloudflare (no account needed to start)"))
-        val choice = choose(t("أين تريد «$name»؟", "Where should “$name” go?"), options)
+        val choice = choose(t("أين تريد «$name»؟", "Where should “$name” go?"), listOf(
+            t("على حسابي في Netlify", "On my Netlify account"),
+            t("على Cloudflare (يبدأ دون حساب)", "On Cloudflare (no account needed to start)")))
         if (choice < 0) {
             agentSay(t("لم يُنشر. اكتب «انشر» متى أردت.", "Not published. Say “publish” when you want."))
             return
         }
-        if (choice > 0) {
-            if (app) {
-                agentSay(t("تفتح الآن شاشة GitHub، وتكتب المشروع في مستودعك من الوصف. ليس لديك حساب؟ اكتب: افتح حساب جيتهاب",
-                    "The GitHub screen writes the project into your repository from the description. No account? Say: create a GitHub account"))
-                openGithubBuild(name + ": " + p.optString("description"))
-            } else publishOnOwnAccount(p, if (choice == 1) "netlify" else "cloudflare")
-            return
-        }
-        val file = projectFile(p.getString("id"))
-        if (!file.exists()) { agentSay(t("ملف المشروع مفقود.", "The project file is missing.")); return }
-        val device = com.zevorix.assistant.data.CreditsManager.currentDeviceId()
-        val key = com.zevorix.assistant.data.LicenseManager.getBackendKey().ifEmpty { "FREE_MODE" }
-        val body = JSONObject().put("licenseKey", key).put("deviceId", device)
-            .put("files", JSONObject().put("index.html", file.readText()))
-        if (app) {
-            if (apkPolling || prefs().contains("pending_build")) { agentSay(t("هناك بناء جارٍ.", "A build is already running.")); resumeBuild(); return }
-            body.put("appName", name).put("packageName", "com.zevorix.generated.app" + p.getString("id"))
-                .put("platform", "apk").put("versionName", "1.0.0").put("versionCode", 1)
-            val (status, j) = BrowserBuildClient.post("/api/appbuilder/build", body)
-            val job = j.optString("jobId")
-            if (job.isEmpty()) { agentSay(serverMessage(status, j)); return }
-            prefs().edit().putString("pending_build", JSONObject().put("job", job).put("name", name).toString()).apply()
-            agentSay(t("🔨 بدأ البناء. سأحفظ الملف في التنزيلات عند انتهائه.", "🔨 Building. The file will be saved to Downloads."))
-            resumeBuild()
-        } else {
-            body.put("provider", "auto").put("appId", p.getString("id")).put("title", name)
-            val (status, j) = BrowserBuildClient.post("/api/site/deploy", body)
-            val url = j.optString("url")
-            if (!url.startsWith("https://")) { agentSay(serverMessage(status, j)); return }
-            storeProject(p.put("url", url))
-            agentSay(t("🌐 نُشر الموقع: ", "🌐 Published: ") + url)
-            newTab(url)
-        }
+        publishOnOwnAccount(p, if (choice == 0) "netlify" else "cloudflare")
     }
 
-    private suspend fun choose(title: String, options: List<String>): Int =
+    private suspend fun input(title: String, secret: Boolean, plain: Boolean = false): String =
         kotlinx.coroutines.suspendCancellableCoroutine { c ->
-            fun answer(v: Int) { if (c.isActive) c.resumeWith(Result.success(v)) }
-            val dialog = AlertDialog.Builder(this)
-                .setTitle(title)
-                .setItems(options.toTypedArray()) { _, i -> answer(i) }
-                .setNegativeButton(t("إلغاء", "Cancel")) { _, _ -> answer(-1) }
-                .setOnCancelListener { answer(-1) }
-                .show()
+            fun answer(v: String) { if (c.isActive) c.resumeWith(Result.success(v)) }
+            val box = android.widget.EditText(this).apply {
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    (if (secret) android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD else if (plain) 0 else android.text.InputType.TYPE_TEXT_VARIATION_URI)
+            }
+            val dialog = AlertDialog.Builder(this).setTitle(title).setView(box)
+                .setPositiveButton("OK") { _, _ -> answer(box.text.toString().trim()) }
+                .setNegativeButton(t("لاحقاً", "Later")) { _, _ -> answer("") }
+                .setOnCancelListener { answer("") }.show()
             c.invokeOnCancellation { runOnUiThread { dialog.dismiss() } }
         }
 
-    /** Picks the service the project needs and opens it after one approval. Deny shows the other options. */
+    /** The user's own GitHub token, kept encrypted on the phone; never sent to the AI or our server. */
+    private suspend fun githubToken(): String? {
+        val store = secure(applicationContext)
+        store?.getString("token", "")?.takeIf { it.isNotBlank() }?.let { return it }
+        newTab("https://github.com/settings/personal-access-tokens/new")
+        agentSay(t("أنشئ رمزاً (All repositories) بصلاحيات Contents وWorkflows وAdministration (كتابة) وActions (قراءة)، وانسخه ثم اكتب: انشر",
+            "Create a token (All repositories) with Contents, Workflows, Administration (write) and Actions (read), copy it, then say: publish"))
+        if (!prefs().getBoolean("token_asked", false)) { prefs().edit().putBoolean("token_asked", true).apply(); return null }
+        val token = input(t("الصق رمز GitHub", "Paste the GitHub token"), true)
+        if (token.isBlank()) return null
+        store?.edit()?.putString("token", token)?.apply()
+        return token
+    }
+
+    private suspend fun buildOnGithub(p: JSONObject) {
+        val html = projectFile(p.getString("id"))
+        if (!html.exists()) { agentSay(t("ملف المشروع مفقود.", "The project file is missing.")); return }
+        if (!approve(t("أرفع ملفات المعاينة إلى مستودع خاص في حسابك وأبني APK؟", "Upload the preview files to a private repository on your account and build the APK?"))) return
+        val token = githubToken() ?: return
+        agentSay(t("🔨 يُبنى على GitHub. أبقِ المتصفح مفتوحاً.", "🔨 Building on GitHub. Keep the browser open."))
+        try {
+            val where = ZvPublish.apk(applicationContext, token, p.getString("id"), p.getString("name"), html.readText())
+            agentSay(t("📦 ", "📦 ") + where)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { agentSay(t("❌ ", "❌ ") + e.message.orEmpty().take(300)) }
+    }
+
+    private val nl = "\n"
+
+    private fun clean(reply: String): String? {
+        val end = reply.lastIndexOf("/*ZV-END*/")
+        if (end < 0) { agentSay(t("الرد غير مكتمل، أعد المحاولة.", "The reply was cut off, try again.")); return null }
+        return reply.substring(0, end).trim().removePrefix("```javascript").removePrefix("```js").removePrefix("```sql").removePrefix("```").trim()
+    }
+
+    /** True when publishing must wait because of the project's own server (Enzonic, Render or Supabase). */
+    private suspend fun serverStep(p: JSONObject): Boolean {
+        if (p.optString("server").isNotEmpty()) return false
+        val about = p.getString("name") + nl + p.optString("description")
+        if (p.optString("server_type").isEmpty()) {
+            if (p.optBoolean("server_checked")) return false
+            return adviseServer(p, about)
+        }
+        return connectServer(p)
+    }
+
+    /** The model decides what the project needs, explains why, and answers questions before anything is created. */
+    private suspend fun adviseServer(p: JSONObject, about: String): Boolean {
+        val reply = ask("Decide what backend this project truly needs. none: works on one device alone. database: saved or shared data only. " +
+            "server: secret keys, webhooks or server logic without permanent data. both: server logic or secrets AND permanent data. " +
+            "Reply with ONLY JSON {\"need\":\"none|database|server|both\",\"why\":\"short simple explanation in the language of the description\"}", about) ?: return true
+        val advice = try { JSONObject(reply.substring(reply.indexOf('{'), reply.lastIndexOf('}') + 1)) }
+            catch (e: Exception) { agentSay(t("لم أفهم التحليل، أعد المحاولة.", "The analysis was unclear, try again.")); return true }
+        val need = advice.optString("need")
+        if (need !in listOf("database", "server", "both")) { storeProject(p.put("server_checked", true)); return false }
+        val plan = when (need) {
+            "database" -> "Supabase"
+            "server" -> "Enzonic"
+            else -> "Supabase + Enzonic"
+        }
+        val why = advice.optString("why")
+        agentSay("💡 " + plan + nl + why)
+        var talk = ""
+        // 1) questions first: nothing is offered for approval until the user says there are none
+        while (true) {
+            val asked = choose(t("هل عندك سؤال قبل البدء؟", "Any question before we start?"),
+                listOf(t("نعم، عندي سؤال", "Yes, I have a question"), t("لا، تابع", "No, continue")))
+            if (asked == 1) break
+            if (asked != 0) return true
+            val question = input(t("اكتب سؤالك", "Type your question"), false, true)
+            if (question.isBlank()) continue
+            agentSay("❓ " + question)
+            val answer = ask("You guide a beginner. Answer briefly and honestly in their language about the recommended backend: $plan. " +
+                "Services: Supabase (database), Enzonic and Render (Node servers). The user creates accounts themselves. Reason given: $why",
+                about + nl + talk + nl + "Question: " + question) ?: return true
+            agentSay(answer)
+            talk = (talk + nl + question + nl + answer).takeLast(3000)
+        }
+        // 2) then the approval
+        val options = mutableListOf(t("موافق: ", "OK: ") + plan, t("دون خادم", "No server"))
+        if (need == "server") options.add("Render")
+        return when (choose(t("هل نبدأ؟", "Shall we start?"), options)) {
+            0 -> createServer(p, if (need == "server") "enzonic" else "supabase", need == "both", about)
+            1 -> { storeProject(p.put("server_checked", true)); false }
+            2 -> createServer(p, "render", false, about)
+            else -> true
+        }
+    }
+
+    private suspend fun createServer(p: JSONObject, type: String, both: Boolean, about: String): Boolean {
+        val id = p.getString("id")
+        val prompt = if (both)
+            "Write ONLY Postgres SQL for Supabase, no fences: the tables this project needs, row level security enabled on EVERY table " +
+            "and NO policies for anon (only our server, with the service role, reaches the data). End with /*ZV-END*/"
+        else if (type == "supabase")
+            "Write ONLY Postgres SQL for Supabase, no fences: the tables this project needs, row level security enabled on EVERY table, " +
+            "and the narrowest policies for the anon role that let the app work. End with /*ZV-END*/"
+        else "Write ONLY server.js, no fences: a Node 22 HTTP server using built-in modules only, listening on host 0.0.0.0 and port " +
+            "process.env.PORT || process.env.SERVER_PORT || 3000, a small JSON API for this project, CORS for all origins, " +
+            "input validation, a body size limit, data in memory, no secrets in code. End with /*ZV-END*/"
+        val code = clean(ask(prompt, about) ?: return true) ?: return true
+        if (type == "render") {
+            val token = githubToken() ?: return true
+            try {
+                p.put("server_repo", ZvPublish.server(token, id, code))
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { agentSay("❌ " + e.message.orEmpty().take(300)); return true }
+        }
+        storeProject(p.put("server_type", type).put("server_code", code).put("both", both))
+        openServerPage(p)
+        return true
+    }
+
+    private fun openServerPage(p: JSONObject) {
+        val code = p.optString("server_code")
+        when (p.optString("server_type")) {
+            "enzonic" -> {
+                val bytes = java.io.ByteArrayOutputStream()
+                java.util.zip.ZipOutputStream(bytes).use { z ->
+                    val pack = "{\"name\":\"zv-server\",\"private\":true,\"scripts\":{\"start\":\"node server.js\"}}"
+                    for ((path, text) in listOf("server.js" to code, "package.json" to pack)) {
+                        z.putNextEntry(java.util.zip.ZipEntry(path)); z.write(text.toByteArray()); z.closeEntry()
+                    }
+                }
+                val where = saveDownload("server-" + p.getString("name"), "zip", "application/zip", bytes.toByteArray())
+                newTab("https://enzonic.com/nodejs")
+                agentSay(t("📁 ", "📁 ") + where + nl + t("سجّل في Enzonic، أنشئ مشروع Node.js، ارفع ملف ZIP ثم انشر. بعدها انسخ رابط الخادم واكتب: انشر",
+                    "Sign in to Enzonic, create a Node.js project, upload the ZIP and deploy. Then copy the server URL and say: publish"))
+                if (p.optString("db_url").isNotEmpty()) agentSay(t("مهم: قبل النشر أضف في إعدادات Enzonic (Environment) المتغير SUPABASE_URL بقيمة ",
+                    "Important: before deploying add in Enzonic environment settings SUPABASE_URL = ") + p.optString("db_url") + nl +
+                    t("و SUPABASE_SERVICE_KEY بالمفتاح السري من Supabase ← Settings ← API Keys. لا تلصقه هنا ولا في المحادثة.",
+                        "and SUPABASE_SERVICE_KEY with the secret key from Supabase → Settings → API Keys. Never paste it here or in the chat."))
+            }
+            "render" -> {
+                newTab("https://render.com/deploy?repo=" + p.optString("server_repo"))
+                agentSay(t("سجّل في Render بحساب GitHub، واسمح له بالوصول إلى المستودع، ثم اضغط Apply. بعدها انسخ رابط الخادم واكتب: انشر",
+                    "Sign in to Render with GitHub, allow access to the repository, tap Apply. Then copy the server URL and say: publish"))
+            }
+            else -> {
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("sql", code))
+                newTab("https://supabase.com/dashboard/project/_/sql/new")
+                agentSay(t("نسخت كود SQL. سجّل في Supabase وأنشئ مشروعاً، الصق الكود في SQL Editor واضغط Run. بعدها اكتب: انشر",
+                    "SQL copied. Sign in to Supabase, create a project, paste it in the SQL Editor and tap Run. Then say: publish"))
+            }
+        }
+    }
+
+    /** Second stage of "both": the database exists, now the server that alone holds its secret key. */
+    private suspend fun addServerToDatabase(p: JSONObject): Boolean {
+        val db = input(t("هل شغّلت SQL؟ الصق Project URL", "Did you run the SQL? Paste the Project URL"), false).trimEnd('/')
+        if (!db.startsWith("https://")) { openServerPage(p); return true }
+        val code = clean(ask("Write ONLY server.js, no fences: a Node 22 HTTP server using built-in modules and fetch only, listening on host 0.0.0.0 and port " +
+            "process.env.PORT || process.env.SERVER_PORT || 3000. It reads process.env.SUPABASE_URL and process.env.SUPABASE_SERVICE_KEY and uses the Supabase REST API. " +
+            "Expose only the narrow routes this project needs, never a generic proxy, never return the key, validate input, limit body size and request rate, CORS for all origins. End with /*ZV-END*/",
+            p.getString("name") + nl + p.optString("description") + nl + "Schema:" + nl + p.optString("server_code").take(6000)) ?: return true) ?: return true
+        storeProject(p.put("server_type", "enzonic").put("server_code", code).put("both", false).put("db_url", db))
+        openServerPage(p)
+        return true
+    }
+
+    private suspend fun connectServer(p: JSONObject): Boolean {
+        val supabase = p.optString("server_type") == "supabase"
+        if (p.optBoolean("both")) return addServerToDatabase(p)
+        val url = input(if (supabase) t("الصق Project URL", "Paste the Project URL") else t("الصق رابط خادمك", "Paste your server URL"), false).trimEnd('/')
+        if (!url.startsWith("https://")) { openServerPage(p); return true }
+        var how = "Connect the app to its server using this API:" + nl + p.optString("server_code").take(6000)
+        if (supabase) {
+            val key = input(t("الصق المفتاح العام anon (ليس service_role)", "Paste the public anon key (NOT service_role)"), true)
+            if (key.isBlank()) return true
+            if (key.startsWith("sb_secret_")) { agentSay(t("هذا مفتاح سري. استعمل العام فقط.", "That is a secret key. Use the public one only.")); return true }
+            how = "Store data through the Supabase REST API at $url/rest/v1 with headers apikey and Authorization Bearer using this public key: $key" +
+                nl + "Database schema:" + nl + p.optString("server_code").take(6000)
+        }
+        val file = projectFile(p.getString("id"))
+        storeProject(p.put("server", url))
+        val fixed = generatePage(p.getString("type"), p.getString("name"), how, file.readText())
+        if (fixed == null) { p.remove("server"); storeProject(p); return true }
+        file.writeText(fixed)
+        cur()?.web?.reload()
+        agentSay(t("✅ رُبط المشروع بخادمك. جرّب المعاينة ثم اكتب: انشر", "✅ Connected to your server. Try the preview, then say: publish"))
+        return true
+    }
+
     private suspend fun openRecommended(p: JSONObject): Boolean {
         val app = p.getString("type") == "app"
         val netlify = !app && listOf("netlify", "نتلفي", "نتليفاي").any { p.optString("description").contains(it, ignoreCase = true) }
@@ -514,51 +621,6 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         // الوكيل يتابع بنفسه بعد تحميل الصفحة
         waitThenAsk(t("ارفع مشروعي في هذه الصفحة بأمر upload ثم أعطني الرابط. إن طُلب تسجيل الدخول فاطلب مني ذلك.",
             "Upload my project on this page with the upload action, then give me the link. If sign-in is needed, ask me."), 0)
-    }
-
-    /** Waits for a started APK build; survives leaving the browser because the job id is stored. */
-    private fun resumeBuild() {
-        val pending = savedProject("pending_build") ?: return
-        if (apkPolling) return
-        apkPolling = true
-        lifecycleScope.launch {
-            try {
-                val job = pending.getString("job")
-                val device = com.zevorix.assistant.data.CreditsManager.currentDeviceId()
-                val key = com.zevorix.assistant.data.LicenseManager.getBackendKey().ifEmpty { "FREE_MODE" }
-                for (i in 1..240) {
-                    val r = try { BrowserBuildClient.get("/api/appbuilder/status/$job", key, device) }
-                        catch (e: java.io.IOException) { null }
-                    if (r != null) {
-                        val state = r.second.optString("status")
-                        if (r.first == 404 || state == "failed") {
-                            prefs().edit().remove("pending_build").apply()
-                            agentSay(t("❌ فشل البناء: ", "❌ Build failed: ") + r.second.optString("error").takeLast(300))
-                            return@launch
-                        }
-                        if (state == "ok") {
-                            val bytes = try { BrowserBuildClient.download("/api/appbuilder/download/$job", key, device) }
-                                catch (e: java.io.IOException) { null }
-                            if (bytes != null) {
-                                val where = saveDownload(pending.getString("name"), "apk", "application/vnd.android.package-archive", bytes)
-                                prefs().edit().remove("pending_build").apply()
-                                agentSay(t("📦 حُفظ التطبيق: ", "📦 App saved: ") + where)
-                                Toast.makeText(this@BrowserActivity, where, Toast.LENGTH_LONG).show()
-                                return@launch
-                            }
-                        }
-                    }
-                    kotlinx.coroutines.delay(5000)
-                }
-                agentSay(t("البناء لم ينته بعد. افتح المتصفح لاحقاً.", "Still building. Open the browser later."))
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                agentSay(t("تعذّر حفظ التطبيق. أعد فتح المتصفح.", "Couldn't save the app. Reopen the browser."))
-            } finally {
-                apkPolling = false
-            }
-        }
     }
 
     private fun saveDownload(name: String, ext: String, mime: String, bytes: ByteArray): String {
@@ -676,8 +738,7 @@ def patch_activity():
         val restored = restoreTabs()
         if (external != null && (savedInstanceState == null || !restored)) newTab(toUrl(external))
         else if (!restored) newTab(HOME)
-        if (savedInstanceState == null) handleExtras(intent)
-        resumeBuild()''' + s[end:]
+        if (savedInstanceState == null) handleExtras(intent)''' + s[end:]
 
     s = swap(s, '        tab.web.onResume()\n        showUrl(tab.url)\n',
              '        tab.web.onResume()\n        tab.pending?.let { tab.pending = null; tab.web.loadUrl(it) }\n        showUrl(tab.url)\n')
@@ -734,6 +795,40 @@ def patch_github():
         p.write_text(swap(s, "private fun secure(", "internal fun secure("), encoding="utf-8")
 
 
+PUBLISH = r'''
+/* ZV-PUBLISH: builds the previewed files as they are, on the user's own GitHub. */
+internal object ZvPublish {
+    suspend fun apk(context: Context, token: String, id: String, name: String, page: String): String =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val app = "com.zevorix.generated." + id
+            val label = name.replace(Regex("[<>&\"'@?\\\\]"), " ")
+            val files = mapOf(
+                "settings.gradle" to "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositories { google(); mavenCentral() } }\ninclude ':app'\n",
+                "build.gradle" to "plugins { id 'com.android.application' version '8.5.2' apply false }\n",
+                "app/build.gradle" to "plugins { id 'com.android.application' }\nandroid {\n namespace '$app'\n compileSdk 34\n defaultConfig { applicationId '$app'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }\n}\n",
+                "app/src/main/AndroidManifest.xml" to "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"><uses-permission android:name=\"android.permission.INTERNET\"/><application android:label=\"$label\"><activity android:name=\".MainActivity\" android:exported=\"true\" android:configChanges=\"orientation|screenSize\"><intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter></activity></application></manifest>\n",
+                "app/src/main/java/app/MainActivity.java" to "package $app;\npublic class MainActivity extends android.app.Activity {\n @Override protected void onCreate(android.os.Bundle b) {\n  super.onCreate(b);\n  android.webkit.WebView w = new android.webkit.WebView(this);\n  w.getSettings().setJavaScriptEnabled(true);\n  w.getSettings().setDomStorageEnabled(true);\n  w.setWebViewClient(new android.webkit.WebViewClient());\n  setContentView(w);\n  w.loadUrl(\"file:///android_asset/index.html\");\n }\n}\n",
+                "app/src/main/assets/index.html" to page)
+            val target = prepare(token, "zv-app-" + id)
+            val commit = push(token, target, files, false)
+            val result = follow(token, target.repo, commit) { }
+            check(result.ok) { "Build failed: " + result.url }
+            downloadApk(context, token, target.repo, result.runId) ?: error("No APK: " + result.url)
+        }
+
+    suspend fun server(token: String, id: String, code: String): String =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val start = prepare(token, "zv-server-" + id)
+            val target = Target(start.repo, "zv-server-" + System.currentTimeMillis() / 1000, start.head, true)
+            push(token, target, mapOf(
+                "server.js" to code,
+                "package.json" to "{\"name\":\"zv-server\",\"private\":true,\"engines\":{\"node\":\"20.x\"},\"scripts\":{\"start\":\"node server.js\"}}\n",
+                "render.yaml" to "services:\n  - type: web\n    name: zv-$id\n    runtime: node\n    plan: free\n    buildCommand: npm install\n    startCommand: node server.js\n    autoDeployTrigger: off\n"), false)
+            "https://github.com/" + target.repo + "/tree/" + target.branch
+        }
+}
+'''
+
 def patch_ai():
     s = AI.read_text(encoding="utf-8")
     if MARK in s:
@@ -779,5 +874,7 @@ patch_github()
 patch_ai()
 patch_runner()
 patch_manifest()
-(PKG / "BrowserBuildClient.kt").write_text(CLIENT, encoding="utf-8")
+gh = PKG.parent / "assistant" / "GitHubBuildActivity.kt"
+if "ZV-PUBLISH" not in gh.read_text(encoding="utf-8"):
+    gh.write_text(gh.read_text(encoding="utf-8") + PUBLISH, encoding="utf-8")
 print(">> " + MARK + " applied")
