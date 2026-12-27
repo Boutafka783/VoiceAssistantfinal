@@ -1542,6 +1542,7 @@ private class Story {
     var style by mutableStateOf("")
     var musicFile by mutableStateOf<Uri?>(null)
     val shots = mutableStateListOf(Shot())
+    val removed = mutableStateListOf<Uri>() // videos of shots deleted by a plan edit; kept in the media library
 }
 
 // ── Project persistence: media lives in filesDir (cacheDir can be wiped), text in project.json ──
@@ -1608,7 +1609,8 @@ private fun storyJson(story: Story): String {
     }
     return JSONObject().put("idea", story.idea).put("look", story.heroLook)
         .put("music", story.music).put("voiceOver", story.voiceOver).put("style", story.style).put("musicFile", name(story.musicFile)).put("aspect", story.aspect)
-        .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots).toString()
+        .put("refs", org.json.JSONArray(story.refs.map { name(it) })).put("shots", shots)
+        .put("removed", org.json.JSONArray(story.removed.map { name(it) })).toString()
 }
 
 private fun saveStory(context: Context, project: String, json: String) {
@@ -1638,6 +1640,7 @@ private fun loadStory(context: Context): Story {
         story.aspect = json.optString("aspect", "9:16")
         val refs = json.getJSONArray("refs")
         for (i in 0 until refs.length()) uri(refs.getString(i))?.let { story.refs.add(it) }
+        json.optJSONArray("removed")?.let { old -> for (i in 0 until old.length()) uri(old.getString(i))?.let { story.removed.add(it) } }
         val shots = json.getJSONArray("shots")
         if (shots.length() > 0) story.shots.clear()
         for (i in 0 until shots.length()) {
@@ -1797,8 +1800,12 @@ private fun writeMap(context: Context, name: String, map: Map<String, String>) {
 private fun allMedia(context: Context): List<Media> = listProjects(context).flatMap { (id, title) ->
     val dir = projectDir(context, id)
     try {
-        val shots = JSONObject(File(dir, "project.json").readText()).getJSONArray("shots")
-        (0 until shots.length()).flatMap { i ->
+        val json = JSONObject(File(dir, "project.json").readText())
+        val shots = json.getJSONArray("shots")
+        val removed = json.optJSONArray("removed")
+        val deleted = (0 until (removed?.length() ?: 0)).map { File(dir, removed!!.getString(it)) }
+            .filter { it.isFile }.map { Media(it, true, title) }
+        deleted + (0 until shots.length()).flatMap { i ->
             val shot = shots.getJSONObject(i)
             val takes = shot.optJSONArray("takes")
             val videos = listOf(shot.optString("video")) +
@@ -1914,18 +1921,45 @@ private fun shotPrompt(story: Story, shot: Shot, used: List<Ingredient>): String
     return shot.prompt.trim().replace("@", "").take(440 - extra.length) + extra
 }
 
+/** Pictures the director should see: ingredients named in the idea first, then project references, at most 3. */
+private fun directorImages(context: Context, story: Story): List<Pair<String, Uri>> =
+    (mentioned(story.idea, loadIngredients(context)).map { ("@" + it.name) to Uri.fromFile(File(ingredientDir(context), it.file)) } +
+        story.refs.map { "reference" to it }).take(3)
+
+/** Shrinks each picture to 1024 px JPEG; unreadable ones are skipped. Returns the attachments and their labels. */
+private fun directorAttachments(context: Context, images: List<Pair<String, Uri>>): Pair<org.json.JSONArray, String> {
+    val files = org.json.JSONArray()
+    val labels = mutableListOf<String>()
+    for ((label, uri) in images) {
+        val picture = readPicture(context, uri) ?: continue
+        val scale = minOf(1f, 1024f / maxOf(picture.width, picture.height))
+        val small = android.graphics.Bitmap.createScaledBitmap(picture,
+            maxOf(1, (picture.width * scale).toInt()), maxOf(1, (picture.height * scale).toInt()), true)
+        val bytes = java.io.ByteArrayOutputStream()
+        small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bytes)
+        labels.add("image " + (files.length() + 1) + " = " + label)
+        files.put(JSONObject().put("name", "ref" + files.length() + ".jpg").put("mime", "image/jpeg")
+            .put("data", android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP)))
+    }
+    val note = if (labels.isEmpty()) "" else " Attached pictures: " + labels.joinToString(", ") +
+        ". Base characters, products and places on what they show. When a shot uses a picture labelled @name, write that @name in the shot text."
+    return files to note
+}
+
 /** The director: asks the chat model to cut an idea into shot descriptions. */
-private suspend fun planShots(context: Context, idea: String, count: Int): Pair<List<String>, String> {
+private suspend fun planShots(context: Context, idea: String, count: Int,
+    images: List<Pair<String, Uri>>): Pair<List<String>, String> {
     val device = studioDeviceId(context)
     return try {
         withContext(Dispatchers.IO) {
+            val (files, note) = directorAttachments(context, images)
             val system = "You are a film director. Cut the user's idea into exactly " + count +
                 " consecutive video shots. Reply with only a JSON array of strings, each under 250 characters, " +
                 "in the user's language, describing what is seen."
             val json = JSONObject()
                 .put("deviceId", device)
                 .put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
-                .put("systemPrompt", system)
+                .put("systemPrompt", system + note).put("attachments", files)
                 .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", idea)))
             val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
             studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
@@ -2041,15 +2075,17 @@ private fun ClipEditor(shot: Shot) {
 private suspend fun planFilm(context: Context, story: Story, count: Int, seconds: Int): String {
     val device = studioDeviceId(context)
     val idea = story.idea.trim()
+    val images = directorImages(context, story)
     return try {
         val plan = withContext(Dispatchers.IO) {
+            val (files, note) = directorAttachments(context, images)
             val system = "You are a film director. Plan the user's idea as exactly " + count + " consecutive shots. " +
                 "Reply with only a JSON object: {\"character\": fixed look of the main character (under 140 characters, empty if none), " +
                 "\"music\": background music description in English (under 200 characters), " +
                 "\"shots\": array of strings, each under 250 characters, in the user's language, with action and camera movement, " +
                 "\"narration\": array of " + count + " narrator lines in the user's language, one per shot, each at most " + (seconds * 2) + " words}."
             val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
-                .put("systemPrompt", system)
+                .put("systemPrompt", system + note).put("attachments", files)
                 .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", idea)))
                 .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
             studioHttp.newCall(Request.Builder().url(videoApiUrl("ai/chat")).post(body).build()).execute().use { resp ->
@@ -2220,15 +2256,48 @@ private fun FilmPreview(shots: List<Shot>, music: Uri?, voiceOver: Boolean, onDi
     )
 }
 
+/** Remembers the plan as it is now; the returned function brings it back without losing videos made since. */
+private fun snapshotPlan(story: Story): () -> Unit {
+    val order = story.shots.toList()
+    val removed = story.removed.toList()
+    val restore = order.map { shot ->
+        val prompt = shot.prompt
+        val narration = shot.narration
+        val voice = shot.voice
+        val video = shot.video
+        val takes = shot.takes.toList()
+        val back: () -> Unit = {
+            val extra = (listOfNotNull(shot.video) + shot.takes).filter { it != video && it !in takes }
+            shot.prompt = prompt
+            shot.narration = narration
+            shot.voice = voice
+            shot.video = video
+            shot.takes.clear()
+            shot.takes.addAll(takes + extra)
+        }
+        back
+    }
+    return {
+        restore.forEach { it() }
+        // Shots added since then stay only if they hold a video or a running job.
+        val added = story.shots.filter { it !in order && (it.video != null || it.jobId.isNotEmpty()) }
+        story.shots.clear()
+        story.shots.addAll(order + added)
+        story.removed.clear()
+        story.removed.addAll(removed)
+    }
+}
+
 // Changes the plan from a plain request. A changed shot keeps its old video as a previous take.
 private suspend fun reviseStory(context: Context, story: Story, request: String): String {
     val device = studioDeviceId(context)
     val current = org.json.JSONArray()
-    story.shots.forEach { current.put(JSONObject().put("prompt", it.prompt).put("narration", it.narration)) }
+    story.shots.forEachIndexed { i, shot -> current.put(JSONObject().put("id", i + 1).put("prompt", shot.prompt).put("narration", shot.narration)) }
     return try {
         val answer = withContext(Dispatchers.IO) {
-            val system = "You edit a film storyboard. Apply the user's request to the JSON array and reply with only the full array, " +
-                "same length and order, same keys, same language. Leave unaffected shots exactly as they are."
+            val system = "You edit a film storyboard. Apply the user's request to the JSON array of shots and reply with only " +
+                "the full array in final order, keys id, prompt, narration, in the same language. Keep the id of every shot you keep. " +
+                "A new shot has id 0. Omit deleted shots. Leave unaffected shots exactly as they are."
             val body = JSONObject().put("deviceId", device).put("licenseKey", studioLicenseKey().ifBlank { "FREE_MODE" })
                 .put("systemPrompt", system)
                 .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user")
@@ -2240,18 +2309,31 @@ private suspend fun reviseStory(context: Context, story: Story, request: String)
                 org.json.JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
             }
         }
-        if (answer.length() != story.shots.size) return "لم يُطبَّق التعديل، أعد صياغته"
         val changes = (0 until answer.length()).map { answer.getJSONObject(it) }
-        story.shots.forEachIndexed { i, shot ->
-            val prompt = changes[i].optString("prompt").take(500)
-            val narration = changes[i].optString("narration").take(300)
+        val old = story.shots.toList()
+        val ids = changes.map { it.optInt("id") }
+        val kept = ids.filter { it != 0 }
+        if (kept.isEmpty() || kept.any { it !in 1..old.size } || kept.size != kept.toSet().size ||
+            changes.size > maxOf(12, old.size) || changes.any { it.optInt("id") == 0 && it.optString("prompt").isBlank() })
+            return "لم يُطبَّق التعديل، أعد صياغته"
+        val dropped = old.filterIndexed { i, _ -> (i + 1) !in kept }
+        if (dropped.any { it.jobId.isNotEmpty() }) return "لا يمكن حذف مشهد ما زال قيد التوليد"
+        val next = changes.map { change ->
+            val id = change.optInt("id")
+            val shot = if (id == 0) Shot() else old[id - 1]
+            val prompt = change.optString("prompt").take(500)
+            val narration = change.optString("narration", shot.narration).take(300)
             if (narration != shot.narration) { shot.narration = narration; shot.voice = null }
             if (prompt.isNotBlank() && prompt != shot.prompt) {
                 shot.prompt = prompt
                 shot.video?.let { shot.takes.add(it) }
                 shot.video = null
             }
+            shot
         }
+        dropped.forEach { shot -> story.removed.addAll(listOfNotNull(shot.video) + shot.takes) }
+        story.shots.clear()
+        story.shots.addAll(next)
         ""
     } catch (e: java.io.IOException) {
         e.message ?: "تعذر الاتصال بالخادم"
@@ -2488,7 +2570,7 @@ private fun StoryboardDialog(
         working = true
         error = ""
         scope.launch {
-            val (plan, message) = planShots(context, (rule + "\n" + story.idea).trim(), count)
+            val (plan, message) = planShots(context, (rule + "\n" + story.idea).trim(), count, directorImages(context, story))
             if (plan.isEmpty()) error = message.ifEmpty { "لم تصل أي لقطات" }
             else {
                 shots.removeAll { it.video == null }
@@ -2686,13 +2768,16 @@ private fun StoryboardDialog(
                 if (shots.any { it.prompt.isNotBlank() }) {
                     var request by remember { mutableStateOf("") }
                     OutlinedTextField(value = request, onValueChange = { request = it.take(300) }, enabled = idle,
-                        label = { Text("اطلب تعديلاً على الخطة، مثل: اجعل المشهد 2 ليلاً") }, modifier = Modifier.fillMaxWidth())
+                        label = { Text("اطلب تعديلاً على الخطة، مثل: احذف المشهد 2 أو أضف لقطة ختامية") }, modifier = Modifier.fillMaxWidth())
+                    var undo by remember(story) { mutableStateOf<(() -> Unit)?>(null) }
+                    undo?.let { back -> TextButton(enabled = idle, onClick = { back(); undo = null }) { Text("تراجع عن تعديل الخطة") } }
                     TextButton(enabled = idle && request.trim().length >= 3, onClick = {
                         working = true
                         error = ""
                         scope.launch {
+                            val back = snapshotPlan(story)
                             error = reviseStory(context, story, request.trim())
-                            if (error.isEmpty()) request = ""
+                            if (error.isEmpty()) { request = ""; undo = back }
                             working = false
                         }
                     }) { Text("عدّل الخطة") }
@@ -3259,6 +3344,21 @@ private fun quieter(volume: Float) = ChannelMixingAudioProcessor().apply {
     putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(volume))
 }
 
+/** Smaller side of the video in pixels (rotation does not change it), or 0 when it cannot be read. */
+private fun shortSide(context: Context, uri: Uri): Int {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        minOf(w, h)
+    } catch (e: RuntimeException) {
+        0
+    } finally {
+        retriever.release()
+    }
+}
+
 private fun mergeVideos(
     context: Context,
     clips: List<MergeClip>,
@@ -3269,12 +3369,16 @@ private fun mergeVideos(
     onError: (String) -> Unit
 ) {
     val outFile = File(context.cacheDir, "zevorix_merge_" + System.currentTimeMillis() + ".mp4")
+    // 1080p output when any source clip is 1080p or larger, so paid HD shots are not scaled down to 720p.
+    val fullHd = clips.any { shortSide(context, it.uri) >= 1080 }
+    val long = if (fullHd) 1920 else 1280
+    val short = if (fullHd) 1080 else 720
     val w: Int
     val h: Int
     when (size) {
-        "9:16" -> { w = 720; h = 1280 }
+        "9:16" -> { w = short; h = long }
         "1:1" -> { w = 1080; h = 1080 }
-        else -> { w = 1280; h = 720 }
+        else -> { w = long; h = short }
     }
 
     // Every clip is scaled to the same canvas so clips of different sizes/orientations can be joined.
