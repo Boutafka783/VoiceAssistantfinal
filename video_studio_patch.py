@@ -553,7 +553,7 @@ fun VideoStudioScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("الجودة:")
-                        listOf("720p", "1080p").forEach { q ->
+                        listOf("360p", "720p", "1080p").forEach { q ->
                             FilterChip(
                                 selected = aiQuality == q,
                                 onClick = { aiQuality = q },
@@ -2329,7 +2329,7 @@ private fun StoryboardDialog(
             val (uri, message) = createFromRefs(context, prompt, start, null, quality, seconds, story.aspect, refs, shot.endImage, onJob)
             if (uri != null) shot.accept(keep(context, uri)) else error = message
         } else {
-            when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect, onJob)) {
+            when (val result = requestAiVideo(context, prompt, quality, seconds, null, story.aspect, onJob = onJob)) {
                 is AiVideoResult.Ready -> shot.accept(keep(context, result.uri))
                 is AiVideoResult.Failed -> error = result.message
             }
@@ -2365,6 +2365,71 @@ private fun StoryboardDialog(
             busy = null
             working = false
         }
+    }
+
+    var extending by remember { mutableStateOf<Shot?>(null) }
+    var nextAction by remember { mutableStateOf("") }
+    var addSeconds by remember { mutableIntStateOf(5) }
+
+    /** Continues the clip itself, so motion and sound carry on. */
+    fun extendShot(shot: Shot, order: String) {
+        val source = shot.video ?: return
+        val added = addSeconds
+        working = true
+        busy = shot
+        error = ""
+        scope.launch {
+            when (val r = requestAiVideo(context, order, quality, seconds, source, story.aspect, added) { shot.jobId = it }) {
+                is AiVideoResult.Ready -> {
+                    val result = keep(context, r.uri)
+                    // The provider may return the whole longer clip, or only the new part.
+                    if (mediaDurationMs(context, result) >= mediaDurationMs(context, source) + 2000L) shot.accept(result)
+                    else {
+                        shot.jobId = ""
+                        shots.add(shots.indexOf(shot) + 1, Shot().apply { prompt = order; video = result })
+                    }
+                }
+                is AiVideoResult.Failed -> error = r.message
+            }
+            busy = null
+            working = false
+        }
+    }
+
+    extending?.let { shot ->
+        var price by remember(shot) { mutableStateOf<Int?>(null) }
+        LaunchedEffect(shot, addSeconds) { price = fetchVideoQuote(quality, addSeconds, "generate") }
+        AlertDialog(
+            onDismissRequest = { extending = null },
+            title = { Text("مدّد المشهد") },
+            text = {
+                Column {
+                    OutlinedTextField(value = nextAction, onValueChange = { nextAction = it.take(500) },
+                        label = { Text("ماذا يحدث بعدها؟") })
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(3, 5, 8, 10).forEach { n ->
+                            FilterChip(selected = addSeconds == n, onClick = { addSeconds = n }, label = { Text("$n ث") })
+                        }
+                    }
+                    Text(if (price != null) "يُحجز نحو " + price + " نقطة" else "سيُخصم من رصيدك")
+                    Text("يبدأ التمديد من نهاية الفيديو الأصلية، لا من نهاية القص.")
+                    TextButton(onClick = {
+                        extending = null
+                        scope.launch {
+                            val frame = lastFrame(context, shot.video!!)
+                            if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(keep(context, frame)).apply { continuation = true })
+                            else error = "تعذر أخذ آخر إطار"
+                        }
+                    }) { Text("بدلاً من ذلك: مشهد جديد من آخر إطار") }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = nextAction.trim().length >= 3, onClick = {
+                    extending = null; extendShot(shot, nextAction.trim())
+                }) { Text("مدّد") }
+            },
+            dismissButton = { TextButton(onClick = { extending = null }) { Text("إلغاء") } }
+        )
     }
 
     fun askCopies(shot: Shot) {
@@ -2777,13 +2842,7 @@ private fun StoryboardDialog(
                         TextButton(enabled = idle && shot.prompt.trim().length >= 3, onClick = { generate(shot) }) {
                             Text(if (shot.video == null) "ولّد" else "أعد التوليد")
                         }
-                        TextButton(enabled = idle && shot.video != null, onClick = {
-                            scope.launch {
-                                val frame = lastFrame(context, shot.video!!)
-                                if (frame != null) shots.add(shots.indexOf(shot) + 1, Shot(keep(context, frame)).apply { continuation = true })
-                                else error = "تعذر أخذ آخر إطار"
-                            }
-                        }) { Text("مدّد") }
+                        TextButton(enabled = idle && shot.video != null, onClick = { nextAction = ""; extending = shot }) { Text("مدّد") }
                         TextButton(enabled = idle && index > 0, onClick = { shots.add(index - 1, shots.removeAt(index)) }) {
                             Text("↑")
                         }
@@ -3097,6 +3156,7 @@ private suspend fun startAiVideoJob(
     seconds: Int,
     sourceUri: Uri?,
     aspect: String = "",
+    extendSeconds: Int = 0,
     onJob: (String) -> Unit = {}
 ): String? {
     val deviceId = studioDeviceId(context)
@@ -3126,7 +3186,9 @@ private suspend fun startAiVideoJob(
                 .addFormDataPart("deviceId", deviceId)
                 .addFormDataPart("licenseKey", license)
                 .addFormDataPart("quality", quality)
-                .addFormDataPart("duration", seconds.toString())
+                .addFormDataPart("duration", (if (extendSeconds > 0) extendSeconds else seconds).toString())
+                .addFormDataPart("sourceSeconds", ((mediaDurationMs(context, sourceUri) + 999) / 1000).toString())
+                .apply { if (extendSeconds > 0) addFormDataPart("task", "extend") }
                 .addFormDataPart("video", "video.mp4", src.asRequestBody("video/mp4".toMediaType()))
                 .build()
             Request.Builder().url(videoApiUrl("edit-video")).post(form).build()
@@ -3150,12 +3212,13 @@ private suspend fun requestAiVideo(
     seconds: Int,
     sourceUri: Uri?,
     aspect: String = "",
+    extendSeconds: Int = 0,
     onJob: (String) -> Unit = {}
 ): AiVideoResult {
     val seen = VideoReadyBus.events.replayCache.map { it.url }.toSet()
     var job = ""
     val error = withContext(Dispatchers.IO) {
-        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri, aspect) { job = it; onJob(it) }
+        startAiVideoJob(context, prompt.take(500), quality, seconds, sourceUri, aspect, extendSeconds) { job = it; onJob(it) }
     }
     if (error != null) return AiVideoResult.Failed(error)
     if (job.isNotEmpty()) {

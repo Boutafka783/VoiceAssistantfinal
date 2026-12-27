@@ -2049,15 +2049,21 @@ const orVideoOpts = new AsyncLocalStorage();   // seconds + quality the user pai
 async function orVideo(prompt, image) {
     const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
-    // Paid video from an image uses Wan; text-to-video stays on Gemini Omni.
-    const model = (image || vp.refs?.length) ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
-    return orVideoChain([model, ...OR_VIDEO_EXTRA], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
+    // Gemini Omni is first for text, frames and references, so shots keep the same look and native sound.
+    // Omni stops at 10 s with references or an end frame: longer ones go to Wan as before.
+    const omniFits = !(vp.seconds > 10 && (vp.refs?.length || vp.last));
+    const draft = vp.quality === '360p';
+    if (draft && !omniFits) throw new Error('360p draft with references or an end frame: max 10 seconds');
+    const omni = omniFits ? [await orModelId('gemini', GEMINI_VIDEO_MODEL)] : [];
+    const backups = [...((image || vp.refs?.length) ? [OR_AUDIO_VIDEO_MODEL] : []), ...OR_VIDEO_EXTRA];
+    // A 360p draft never falls back: the other models would render (and bill) a more expensive clip.
+    return orVideoChain(draft ? omni : [...omni, ...backups], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
         ...(vp.aspect ? { aspect_ratio: vp.aspect } : {}),
         ...(image ? { frame_images: [{ ...orImagePart(image), frame_type: 'first_frame' },
             ...(vp.last ? [{ ...orImagePart(vp.last), frame_type: 'last_frame' }] : [])] }
             : vp.refs?.length ? { input_references: vp.refs.map(orImagePart) } : {}) });
 }
-const orResolution = vp => vp.quality === '1080p' ? '1080p' : '720p';
+const orResolution = vp => ['360p', '1080p'].includes(vp.quality) ? vp.quality : '720p';
 const videoAspect = v => ['16:9', '9:16'].includes(v) ? v : undefined;
 const orImagePart = file => ({ type: 'image_url', image_url: { url: orDataUrl(file) } });
 const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.buffer.toString('base64')}`;
@@ -2066,7 +2072,11 @@ const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.b
 async function orEditVideo(file, prompt) {
     const vp = orVideoOpts.getStore() || { quality: VIDEO_DEFAULT_QUALITY };
     const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
-    return orVideoChain([await orModelId('gemini', GEMINI_VIDEO_MODEL), 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp),
+    const omni = await orModelId('gemini', GEMINI_VIDEO_MODEL);
+    const duration = vp.extend ? vp.seconds : vp.sourceSeconds;
+    // Extension has no backup: another model would edit the clip instead of continuing it.
+    return orVideoChain([omni, ...(vp.extend || vp.quality === '360p' ? [] : ['bytedance/seedance-2.5'])], { prompt, resolution: orResolution(vp),
+        ...(vp.extend ? { task: 'extend' } : {}), ...(duration ? { duration } : {}),
         input_references: [{ type: 'video_url', video_url: { url: orDataUrl(file, mime) } }] }, 180_000);
 }
 
@@ -2088,7 +2098,7 @@ async function orAudioVideo(prompt, image, audio, publicBase) {
     const expire = setTimeout(() => tempMedia.delete(id), OMNI_TIMEOUT_MS + 60_000);
     if (expire.unref) expire.unref();
     try {
-        return await orVideoChain([OR_AUDIO_VIDEO_MODEL, 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp), duration: Math.max(2, vp.seconds),
+        return await orVideoChain([OR_AUDIO_VIDEO_MODEL, 'bytedance/seedance-2.5'], { prompt, resolution: vp.quality === '1080p' ? '1080p' : '720p', duration: Math.max(2, vp.seconds),
             input_references: [
                 ...(image ? [{ type: 'image_url', image_url: { url: orDataUrl(image) } }] : []),
                 { type: 'audio_url', audio_url: { url: `${publicBase}/tmp-media/${id}` } }
@@ -4426,9 +4436,10 @@ try {
         for (const [k, v] of Object.entries(o)) VIDEO_BASE_PER_SEC[String(k).toLowerCase()] = Number(v);
     }
 } catch (_) {}
-delete VIDEO_BASE_PER_SEC['480p'];   // Omni renders 720p at minimum
+delete VIDEO_BASE_PER_SEC['480p'];   // Omni has 360p (draft), 720p, 1080p
 if (!Object.keys(VIDEO_BASE_PER_SEC).length) VIDEO_BASE_PER_SEC = { '720p': 9, '1080p': 14 };
-const VIDEO_QUALITY_ALIASES = { low: '720p', sd: '720p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '720p', '480p': '720p' };
+if (!VIDEO_BASE_PER_SEC['360p']) VIDEO_BASE_PER_SEC['360p'] = 3;   // cheap draft
+const VIDEO_QUALITY_ALIASES = { draft: '360p', '360': '360p', low: '720p', sd: '720p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '720p', '480p': '720p' };
 const VIDEO_MARGIN_PERCENT = process.env.VIDEO_MARGIN_PERCENT === undefined ? 15 : Math.max(0, Number(process.env.VIDEO_MARGIN_PERCENT) || 0);
 const VIDEO_MIN_SECONDS = Math.min(15, Math.max(1, parseInt(process.env.VIDEO_MIN_SECONDS || '', 10) || 2));
 const VIDEO_MAX_SECONDS = Math.min(15, Math.max(VIDEO_MIN_SECONDS, parseInt(process.env.VIDEO_MAX_SECONDS || '', 10) || 15));
@@ -4533,8 +4544,15 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
     if (!file) return res.status(400).json({ error: 'No video file uploaded' });
     if (prompt.length < 3 || prompt.length > 500) return res.status(400).json({ error: 'Invalid prompt' });
 
-    const vp = videoEditPricing(body);
+    // task=extend: "duration" is the added part (3-10 s) and only that is reserved. A plain edit keeps its full price,
+    // and sends the clip's own length because Omni requires a duration for an uploaded video.
+    const extend = body.task === 'extend';
+    const sourceSeconds = Math.ceil(Number(body.sourceSeconds)) || 0;
+    const vp = extend
+        ? { ...videoPricing({ quality: body.quality, duration: Math.min(10, Math.max(3, parseInt(body.duration, 10) || 5)) }), extend }
+        : { ...videoEditPricing(body), ...(sourceSeconds ? { sourceSeconds: Math.min(15, Math.max(3, sourceSeconds)) } : {}) };
     const cost = vp.cost;
+    if (extend && !OR_PAID) return res.status(503).json({ error: 'Video extension is not configured' });
     try {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
