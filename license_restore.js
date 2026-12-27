@@ -1,5 +1,11 @@
 // LICENSE_RESTORE_V1: bring a paid license back after reinstall (device id) or factory reset / new phone (Google account).
 const MOVE_COOLDOWN_MS = 24 * 3600 * 1000;
+const MAX_DEVICES = 3;
+
+// LICENSE_DEVICES_V1: the primary deviceId plus the devices the account owner added.
+const allows = (data, deviceId) => !data.deviceId || data.deviceId === deviceId
+    || (Array.isArray(data.authorizedDeviceIds) && data.authorizedDeviceIds.includes(deviceId));
+const devicesOf = data => [...new Set([data.deviceId, ...(data.authorizedDeviceIds || [])].filter(Boolean))];
 
 module.exports = function registerLicenseRestore(app, d) {
     const limiter = new d.RateLimiter(20, 60_000, 'license-restore');
@@ -28,7 +34,8 @@ module.exports = function registerLicenseRestore(app, d) {
     // Same phone, app reinstalled.
     route('/api/license/restore', async (req, res, deviceId) => {
         const snap = await licenses().where('deviceId', '==', deviceId).limit(20).get();
-        const lic = best(snap.docs);
+        const extra = await licenses().where('authorizedDeviceIds', 'array-contains', deviceId).limit(20).get();
+        const lic = best([...snap.docs, ...extra.docs]);
         if (!lic) return res.status(404).json({ error: 'NO_LICENSE' });
         res.json({ licenseKey: lic.id, credits: lic.data().credits || 0 });
     });
@@ -58,12 +65,54 @@ module.exports = function registerLicenseRestore(app, d) {
             const lic = best((await tx.get(licenses().where('uid', '==', uid).limit(20))).docs);
             if (!lic) return { status: 404, body: { error: 'NO_LICENSE' } };
             const x = lic.data();
-            if (x.deviceId !== deviceId) {
+            if (!allows(x, deviceId)) {
                 if (x.movedAt && d.now() - x.movedAt < MOVE_COOLDOWN_MS) return { status: 429, body: { error: 'MOVED_RECENTLY' } };
-                tx.update(licenses().doc(lic.id), { deviceId, movedAt: d.now() });
+                const others = devicesOf(x).filter(id => id !== x.deviceId);
+                tx.update(licenses().doc(lic.id), { deviceId, authorizedDeviceIds: [deviceId, ...others], movedAt: d.now() });
             }
             return { status: 200, body: { licenseKey: lic.id, credits: x.credits || 0 } };
         });
         res.status(out.status).json(out.body);
     });
+
+    // List, add and remove devices. Only the account the license is linked to may do this.
+    function deviceRoute(action, change) {
+        route(`/api/license/devices/${action}`, async (req, res, deviceId) => {
+            const uid = await account(req);
+            if (!uid) return res.status(401).json({ error: 'SIGN_IN_REQUIRED' });
+            const key = req.body.licenseKey;
+            if (!d.isValidLicenseKey(key)) return res.status(400).json({ error: 'Invalid request' });
+            const out = await d.db().runTransaction(async tx => {
+                const ref = licenses().doc(key);
+                const snap = await tx.get(ref);
+                if (!snap.exists || snap.data().uid !== uid) return { status: 404, body: { error: 'NO_LICENSE' } };
+                return change(tx, ref, snap.data(), deviceId, req.body);
+            });
+            res.status(out.status).json(out.body);
+        });
+    }
+
+    deviceRoute('list', (tx, ref, x, deviceId) => ({ status: 200, body: {
+        maxDevices: MAX_DEVICES,
+        devices: devicesOf(x).map(id => ({ deviceId: id, current: id === deviceId })),
+    } }));
+
+    deviceRoute('add', (tx, ref, x, deviceId) => {
+        const list = devicesOf(x);
+        if (list.includes(deviceId)) return { status: 200, body: { status: 'already_linked' } };
+        if (list.length >= MAX_DEVICES) return { status: 409, body: { error: 'DEVICE_LIMIT' } };
+        tx.update(ref, { authorizedDeviceIds: [...list, deviceId] });
+        return { status: 200, body: { status: 'added' } };
+    });
+
+    deviceRoute('remove', (tx, ref, x, deviceId, body) => {
+        const target = body.removeDeviceId;
+        if (!d.isValidDeviceId(target)) return { status: 400, body: { error: 'Invalid request' } };
+        if (target === x.deviceId) return { status: 409, body: { error: 'CANNOT_REMOVE_PRIMARY' } };
+        // Only a device that is already on the license may remove another one.
+        if (!devicesOf(x).includes(deviceId)) return { status: 403, body: { error: 'DEVICE_NOT_AUTHORIZED' } };
+        tx.update(ref, { authorizedDeviceIds: devicesOf(x).filter(id => id !== target) });
+        return { status: 200, body: { status: 'removed' } };
+    });
 };
+module.exports.allows = allows;

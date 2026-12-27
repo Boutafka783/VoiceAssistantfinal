@@ -5,7 +5,7 @@ const register = require('./license_restore');
 function setup(store) {
     let clock = 1e12;
     const snap = id => ({ id, exists: !!store[id], data: () => store[id] });
-    const query = (f, v) => ({ limit: () => ({ get: async () => ({ docs: Object.keys(store).filter(k => store[k][f] === v).map(snap) }) }) });
+    const query = (f, v) => ({ limit: () => ({ get: async () => ({ docs: Object.keys(store).filter(k => store[k][f] === v || (Array.isArray(store[k][f]) && store[k][f].includes(v))).map(snap) }) }) });
     const db = {
         collection: () => ({ where: (f, _, v) => query(f, v), doc: id => ({ id }) }),
         runTransaction: fn => fn({ get: async r => r.get ? r.get() : snap(r.id), update: (r, p) => Object.assign(store[r.id], p) }),
@@ -56,4 +56,21 @@ test('owner license is never restored without the admin token', async () => {
     const { call } = setup({ KEY1: { deviceId: 'phone1', credits: 100000, owner: true, uid: 'a' } });
     assert.equal((await call('/api/license/restore', { deviceId: 'phone1' })).code, 404);
     assert.equal((await call('/api/license/account-restore', { deviceId: 'phone1' }, 'ok-a')).code, 404);
+});
+
+test('the owner adds up to three devices and the phone keeps working', async () => {
+    const t = setup({ KEY1: { deviceId: 'phone1', credits: 5, uid: 'a' } });
+    const add = (deviceId, token = 'ok-a') => t.call('/api/license/devices/add', { deviceId, licenseKey: 'KEY1' }, token);
+    assert.equal((await add('web001', '')).code, 401);
+    assert.equal((await add('web001', 'ok-b')).code, 404);
+    assert.equal((await add('web001')).code, 200);
+    assert.equal((await add('web002')).code, 200);
+    assert.equal((await add('web003')).code, 409);
+    assert.equal(t.store.KEY1.deviceId, 'phone1');
+    assert.ok(register.allows(t.store.KEY1, 'phone1') && register.allows(t.store.KEY1, 'web001'));
+    const remove = (deviceId, removeDeviceId) => t.call('/api/license/devices/remove', { deviceId, licenseKey: 'KEY1', removeDeviceId }, 'ok-a');
+    assert.equal((await remove('web001', 'phone1')).code, 409);
+    assert.equal((await remove('stranger', 'web001')).code, 403);
+    assert.equal((await remove('phone1', 'web001')).code, 200);
+    assert.ok(!register.allows(t.store.KEY1, 'web001'));
 });

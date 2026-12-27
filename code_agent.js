@@ -73,7 +73,7 @@ function attach(app, d) {
         if (!d.isValidLicenseKey(key) || !d.isValidDeviceId(deviceId)) return null;
         const doc = await d.db().collection('licenses').doc(key).get();
         const x = doc.exists ? doc.data() : null;
-        return x && (!x.deviceId || x.deviceId === deviceId) ? { credits: x.credits || 0 } : null;
+        return x && require('./license_restore').allows(x, deviceId) ? { credits: x.credits || 0 } : null;
     }
 
     async function work(job, zip, task) {
