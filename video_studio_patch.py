@@ -213,10 +213,13 @@ private val SPEED_OPTIONS = listOf(0.5f, 1.0f, 1.5f, 2.0f)
 
 // ── Merge model ──
 private class MergeClip(val uri: Uri, val name: String, val durationMs: Long,
-    val startMs: Long = 0L, val endMs: Long = androidx.media3.common.C.TIME_END_OF_SOURCE)
+    val startMs: Long = 0L, val endMs: Long = androidx.media3.common.C.TIME_END_OF_SOURCE) {
+    var caption = ""
+}
 
 /** Fade-through-black between storyboard shots. Lengths stay unchanged, so the voice-over keeps its timing. */
 private var filmFade by mutableStateOf(false)
+private var videoTier by mutableStateOf("") // "", "fast" or "high"
 private var beatCut by mutableStateOf(false)
 private var directorWatches by mutableStateOf(true)
 private var directorListens by mutableStateOf(false) // needs a server that forwards audio
@@ -235,7 +238,7 @@ private class Fade(private val durationUs: Long) : androidx.media3.effect.RgbMat
 }
 
 /** Opening title: slides up while fading in, then fades out, within the first 3 seconds of the film. */
-private class IntroTitle(private val text: android.text.SpannableString, private val durationUs: Long) : TextOverlay() {
+private class IntroTitle(private val text: android.text.SpannableString, private val durationUs: Long, private val baseY: Float = -0.45f) : TextOverlay() {
     private var firstUs = Long.MIN_VALUE
 
     override fun getText(presentationTimeUs: Long) = text
@@ -245,12 +248,12 @@ private class IntroTitle(private val text: android.text.SpannableString, private
         val t = presentationTimeUs - firstUs
         val alpha = (minOf(t, durationUs - t) / 500_000f).coerceIn(0f, 1f)
         val rise = 1f - (t / 500_000f).coerceIn(0f, 1f)
-        return OverlaySettings.Builder().setAlphaScale(alpha).setBackgroundFrameAnchor(0f, -0.45f - 0.15f * rise).build()
+        return OverlaySettings.Builder().setAlphaScale(alpha).setBackgroundFrameAnchor(0f, baseY - 0.15f * rise).build()
     }
 }
 
 /** Logo in the top right corner of every shot, and the title on the first one. Null when there is neither. */
-private fun brandEffect(logo: android.graphics.Bitmap?, title: String, w: Int, h: Int, clipMs: Long): Effect? {
+private fun brandEffect(logo: android.graphics.Bitmap?, title: String, w: Int, h: Int, clipMs: Long, caption: String = ""): Effect? {
     val overlays = mutableListOf<TextureOverlay>()
     if (logo != null) {
         val k = minOf(w * 0.18f / logo.width, h * 0.12f / logo.height)
@@ -267,6 +270,15 @@ private fun brandEffect(logo: android.graphics.Bitmap?, title: String, w: Int, h
         text.setSpan(android.text.style.ForegroundColorSpan(android.graphics.Color.WHITE), 0, text.length, all)
         text.setSpan(android.text.style.BackgroundColorSpan(0x99000000.toInt()), 0, text.length, all)
         overlays.add(IntroTitle(text, minOf(3_000_000L, maxOf(1_000_000L, clipMs * 1000))))
+    }
+    if (caption.isNotBlank()) {
+        val text = android.text.SpannableString(" " + caption.trim() + " ")
+        val size = minOf(minOf(w, h) * 0.05f, w * 1.5f / text.length).toInt()
+        val all = android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE
+        text.setSpan(android.text.style.AbsoluteSizeSpan(size), 0, text.length, all)
+        text.setSpan(android.text.style.ForegroundColorSpan(android.graphics.Color.WHITE), 0, text.length, all)
+        text.setSpan(android.text.style.BackgroundColorSpan(0x99000000.toInt()), 0, text.length, all)
+        overlays.add(IntroTitle(text, if (clipMs > 0) clipMs * 1000 else 3_000_000L, -0.75f))
     }
     return if (overlays.isEmpty()) null else OverlayEffect(ImmutableList.copyOf(overlays))
 }
@@ -384,7 +396,7 @@ fun VideoStudioScreen(
     var cropToFill by remember { mutableStateOf(false) }
 
     var showCreate by remember { mutableStateOf(false) }
-    var showStoryboard by remember { mutableStateOf(false) }
+    var showStoryboard by remember { mutableStateOf(initialVideoUri == null && initialPrompt.isNullOrBlank()) }
     var story by remember { mutableStateOf(loadStory(context)) }
     LaunchedEffect(story) {
         val shown = story
@@ -609,6 +621,7 @@ fun VideoStudioScreen(
                             FilterChip(selected = aiAspect == a, onClick = { aiAspect = a }, label = { Text(a) })
                         }
                     }
+                    if (aiMode != "edit") ModelChips(!isGeneratingAi)
                     if (aiMode == "edit") Text("التعديل يُحسب بسعر ثابت (15 ثانية) مهما كان طول المقطع", style = MaterialTheme.typography.bodySmall)
                     else Text("المدة: " + aiSeconds.toInt() + " ثانية", style = MaterialTheme.typography.bodySmall)
                     if (aiMode != "edit") Slider(
@@ -844,6 +857,7 @@ fun VideoStudioScreen(
                     fade = filmFade,
                     logo = story.logo,
                     title = story.title,
+                    captions = done.map { it.caption },
                     onSuccess = { file ->
                         isMerging = false
                         selectedVideoUri = Uri.fromFile(file)
@@ -1513,6 +1527,7 @@ private class Shot(startImage: Uri? = null) {
     var trimStart by mutableFloatStateOf(0f)
     var trimEnd by mutableFloatStateOf(1f)
     var camera by mutableStateOf("")
+    var caption by mutableStateOf("")
     var jobId by mutableStateOf("")
     val takes = mutableStateListOf<Uri>()
 
@@ -1662,7 +1677,7 @@ private fun storyJson(story: Story): String {
     fun name(uri: Uri?) = uri?.lastPathSegment.orEmpty()
     val shots = org.json.JSONArray()
     story.shots.forEach {
-        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("cont", it.continuation).put("job", it.jobId).put("narration", it.narration).put("voice", name(it.voice))
+        shots.put(JSONObject().put("prompt", it.prompt).put("camera", it.camera).put("caption", it.caption).put("cont", it.continuation).put("job", it.jobId).put("narration", it.narration).put("voice", name(it.voice))
             .put("takes", org.json.JSONArray(it.takes.map { t -> name(t) }))
             .put("image", name(it.image)).put("end", name(it.endImage)).put("video", name(it.video))
             .put("in", it.trimStart.toDouble()).put("out", it.trimEnd.toDouble()))
@@ -1713,6 +1728,7 @@ private fun loadStory(context: Context): Story {
             story.shots.add(Shot(uri(s.optString("image"))).apply {
                 prompt = s.optString("prompt")
                 camera = s.optString("camera")
+                caption = s.optString("caption")
                 jobId = s.optString("job")
                 narration = s.optString("narration")
                 voice = uri(s.optString("voice"))
@@ -2073,7 +2089,7 @@ private fun shotClip(context: Context, shot: Shot, number: Int): MergeClip {
     val start = (total * shot.trimStart).toLong()
     val end = if (shot.trimEnd >= 1f || total <= 0L) androidx.media3.common.C.TIME_END_OF_SOURCE else (total * shot.trimEnd).toLong()
     val length = (if (end == androidx.media3.common.C.TIME_END_OF_SOURCE) total else end) - start
-    return MergeClip(uri, "مشهد " + number, length, start, end)
+    return MergeClip(uri, "مشهد " + number, length, start, end).also { it.caption = shot.caption }
 }
 
 @Composable
@@ -3111,7 +3127,7 @@ private fun StoryboardDialog(
                 TopAppBar(
                     title = { Text("لوحة المشاهد") },
                     navigationIcon = {
-                        IconButton(enabled = idle, onClick = onDismiss) { Icon(Icons.Filled.Close, "إغلاق") }
+                        TextButton(enabled = idle, onClick = onDismiss) { Text("المحرر") }
                     },
                     actions = {
                         var open by remember { mutableStateOf(false) }
@@ -3289,12 +3305,12 @@ private fun StoryboardDialog(
                 var previewing by remember { mutableStateOf(false) }
                 val ready = shots.filter { it.video != null }
                 if (previewing) FilmPreview(ready, story.musicFile, story.voiceOver) { previewing = false }
-                if (ready.isNotEmpty()) {
+                if (shots.isNotEmpty()) {
                     Text("الخط الزمني (اضغط مطولاً واسحب لإعادة الترتيب)", fontWeight = FontWeight.SemiBold)
-                    OutlinedButton(enabled = idle, onClick = { selected = null; previewing = true }) { Text("▶ معاينة الفيلم") }
+                    OutlinedButton(enabled = idle && ready.isNotEmpty(), onClick = { selected = null; previewing = true }) { Text("▶ معاينة الفيلم") }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-                        ready.forEach { s ->
+                        shots.toList().forEach { s ->
                             key(s) {
                                 var moved by remember { mutableFloatStateOf(0f) }
                                 var wide by remember { mutableIntStateOf(1) }
@@ -3303,8 +3319,7 @@ private fun StoryboardDialog(
                                         change.consume()
                                         moved += if (rtl) -drag.x else drag.x
                                         if (kotlin.math.abs(moved) > wide * 0.7f) {
-                                            val done = shots.filter { it.video != null }
-                                            val other = done.getOrNull(done.indexOf(s) + if (moved > 0) 1 else -1)
+                                            val other = shots.getOrNull(shots.indexOf(s) + if (moved > 0) 1 else -1)
                                             if (other != null) {
                                                 val from = shots.indexOf(s)
                                                 val to = shots.indexOf(other)
@@ -3314,7 +3329,15 @@ private fun StoryboardDialog(
                                         }
                                     }
                                 }) {
-                                    Thumbnail(s.video!!, selected === s, "مشهد " + (shots.indexOf(s) + 1)) { selected = if (selected === s) null else s }
+                                    val clip = s.video
+                                    val label = "مشهد " + (shots.indexOf(s) + 1)
+                                    val tap = { selected = if (selected === s) null else s }
+                                    if (clip != null) Thumbnail(clip, selected === s, label, tap)
+                                    else Surface(onClick = tap, shape = RoundedCornerShape(8.dp),
+                                        color = if (selected === s) MaterialTheme.colorScheme.primaryContainer
+                                                else MaterialTheme.colorScheme.surfaceVariant) {
+                                        Text(label + "\nلم يولّد", Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
+                                    }
                                 }
                             }
                         }
@@ -3346,11 +3369,19 @@ private fun StoryboardDialog(
                         }
                     }
                 }
-                shots.forEachIndexed { index, shot ->
+                ModelChips(idle)
+                // A tapped shot shows alone; otherwise all shots are listed
+                val only = selected?.takeIf { it in shots }
+                if (only != null) TextButton(onClick = { selected = null }) { Text("عرض كل المشاهد") }
+                shots.withIndex().filter { only == null || it.value === only }.forEach { (index, shot) ->
                     Text("مشهد " + (index + 1) + if (shot.video != null) " ✓" else "", fontWeight = FontWeight.SemiBold)
                     OutlinedTextField(
                         value = shot.prompt, onValueChange = { shot.prompt = it.take(500) }, enabled = idle,
                         label = { Text("وصف المشهد") }, modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = shot.caption, onValueChange = { shot.caption = it.take(60) }, enabled = idle,
+                        label = { Text("نص متحرك على المشهد (مجاني)") }, modifier = Modifier.fillMaxWidth()
                     )
                     if (story.voiceOver) {
                         OutlinedTextField(
@@ -3599,6 +3630,7 @@ private suspend fun createFromRefs(context: Context, prompt: String, image: Uri?
             val temps = mutableListOf<File>()
             try {
                 val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+                    .addFormDataPart("tier", videoTier)
                     .addFormDataPart("prompt", prompt)
                     .addFormDataPart("deviceId", device)
                     .addFormDataPart("licenseKey", studioLicenseKey())
@@ -3648,6 +3680,16 @@ private suspend fun createMusic(context: Context, prompt: String): Pair<Uri?, St
         }
     } catch (e: java.io.IOException) {
         null to ("تعذر الاتصال بالخادم: " + (e.message ?: ""))
+    }
+}
+
+@Composable
+private fun ModelChips(enabled: Boolean) {
+    Text("نموذج التوليد (الخصم حسب الاستهلاك الفعلي، والسعر المعروض تقديري)", style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("" to "تلقائي", "fast" to "سريع (Veo Lite)", "high" to "جودة عالية (Seedance)").forEach { (id, label) ->
+            FilterChip(selected = videoTier == id, enabled = enabled, onClick = { videoTier = id }, label = { Text(label) })
+        }
     }
 }
 
@@ -3764,6 +3806,7 @@ private suspend fun startAiVideoJob(
                 .put("quality", quality)
                 .put("duration", seconds)
                 .put("aspectRatio", aspect)
+                .put("tier", videoTier)
             Request.Builder()
                 .url(videoApiUrl("generate-video"))
                 .post(json.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -3875,6 +3918,7 @@ private fun mergeVideos(
     fade: Boolean = false,
     logo: Uri? = null,
     title: String = "",
+    captions: List<String> = emptyList(),
     follow: List<List<Spot>> = emptyList(),
     onSuccess: (File) -> Unit,
     onError: (String) -> Unit
@@ -3900,7 +3944,7 @@ private fun mergeVideos(
         val track = follow.getOrNull(index).orEmpty().takeIf { it.isNotEmpty() }?.let { Follow(it, clip.startMs) }
         EditedMediaItem.Builder(clipped(clip.uri, clip.startMs, clip.endMs))
             .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), listOfNotNull<Effect>(track, fit, if (fade && clips.size > 1 && clip.durationMs > 0) Fade(clip.durationMs * 1000) else null,
-                brandEffect(mark, if (index == 0) title else "", w, h, clip.durationMs))))
+                brandEffect(mark, if (index == 0) title else "", w, h, clip.durationMs, captions.getOrNull(index) ?: clip.caption))))
             .build()
     }
     val sequences = mutableListOf(EditedMediaItemSequence(items))
@@ -4110,14 +4154,22 @@ private fun exportEditedVideo(
         sequences.add(EditedMediaItemSequence(listOf(audioItem)))
     }
 
-    val composition = Composition.Builder(sequences).build()
+    val composition = Composition.Builder(sequences)
+        // Keeps the added music when the video itself has no audio (muted or silent source)
+        .experimentalSetForceAudioTrack(extraAudio != null)
+        .build()
 
     val transformer = Transformer.Builder(context)
         .addListener(object : Transformer.Listener {
             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                val saved = saveTempFileToGallery(context, tempFile)
-                tempFile.delete()
-                if (saved != null) onSuccess(saved.first, saved.second) else onError("تعذر حفظ الملف في المعرض")
+                // Copy to the gallery off the UI thread, then report back on it
+                Thread {
+                    val saved = saveTempFileToGallery(context, tempFile)
+                    tempFile.delete()
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (saved != null) onSuccess(saved.first, saved.second) else onError("تعذر حفظ الملف في المعرض")
+                    }
+                }.start()
             }
 
             override fun onError(
