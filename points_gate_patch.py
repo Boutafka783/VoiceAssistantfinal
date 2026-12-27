@@ -193,6 +193,49 @@ def insert(path, signature, lines):
     print("   + gated %s: %s" % (path.name, signature.split("(")[0]))
 
 
+def swap(path, old, new):
+    s = path.read_text(encoding="utf-8")
+    if new in s:
+        return
+    if s.count(old) != 1:
+        die("%s: anchor found %d times: %s" % (path.name, s.count(old), old.strip()[:60]))
+    path.write_text(s.replace(old, new), encoding="utf-8")
+
+
+def expect_design():
+    """Design requests of the architecture, flight and robot labs carry expectJson=true, so that the server
+    does not charge for a reply that is not a readable design."""
+    chat = PKG / "data" / "AiChatService.kt"
+    swap(chat, "suspend fun ask(text: String, lang: AppLanguage): AiResult",
+         "suspend fun ask(text: String, lang: AppLanguage, expectJson: Boolean = false): AiResult")
+    swap(chat, "        callChat(text, lang, attachments = emptyList())\n    }\n\n    suspend fun askStream",
+         "        callChat(text, lang, attachments = emptyList(), expectJson = expectJson)\n    }\n\n    suspend fun askStream")
+    swap(chat, "        requestPrefix: String = \"\"\n    ): AiResult {\n",
+         "        requestPrefix: String = \"\",\n        expectJson: Boolean = false\n    ): AiResult {\n")
+    swap(chat, "        if (attachments.isNotEmpty()) {\n            body.put(\"attachments\"",
+         "        if (expectJson) body.put(\"expectJson\", true)\n        if (attachments.isNotEmpty()) {\n            body.put(\"attachments\"")
+    swap(chat, "        402 -> AiResult.Error(AiError.INSUFFICIENT_CREDITS, raw.take(160))\n",
+         "        402 -> AiResult.Error(AiError.INSUFFICIENT_CREDITS, raw.take(160))\n"
+         "        422 -> AiResult.Error(AiError.OTHER, \"لم ينتج الذكاء الاصطناعي تصميماً صالحاً، ولم تُخصم نقاط. / No usable design; you were not charged.\")\n")
+
+    # "~t" = a round of a lab agent; the fixed ids are the design buttons
+    for name, design_id in (("ArchitectureActivity.kt", "architecture_gen"), ("FlightSimActivity.kt", "flight_engineer")):
+        swap(PKG / name, "aiService.ask(prompt, lang)",
+             'aiService.ask(prompt, lang, expectJson = id == "%s" || "~t" in id)' % design_id)
+
+    swap(PKG / "RobotStudioActivity.kt", '.put("cost", 1)\n',
+         '.put("cost", 1)\n                        .put("expectJson", tutor == "robot_workshop_control" || "~t" in id)\n')
+
+    server = PKG / "LabServerAi.kt"
+    swap(server, "fun ask(lab: String, mode: String, payload: String, lang: String): Pair<Boolean, String> {",
+         "fun ask(lab: String, mode: String, payload: String, lang: String, expectJson: Boolean = false): Pair<Boolean, String> {")
+    swap(server, '.put("lang", if (ar) "ar" else "en")\n',
+         '.put("lang", if (ar) "ar" else "en")\n                .put("expectJson", expectJson)\n')
+    swap(PKG / "RobotStudioActivity.kt", "LabServerAi.ask(lab, mode, payload, lang)",
+         'LabServerAi.ask(lab, mode, payload, lang, mode == "robot_workshop_control" || "~t" in requestId)')
+    print("   + design requests marked (architecture, flight, robot)")
+
+
 def js_reply(web, rid):
     return ('val js = "window.onAiResult(" + org.json.JSONObject.quote(%s) + ",false," + org.json.JSONObject.quote(why) + ")"\n'
             '                        runOnUiThread { %s?.evaluateJavascript(js, null) }') % (rid, web)
@@ -251,6 +294,7 @@ def main():
                "            val answer = com.zevorix.assistant.data.AgentRunner.run(\n")
         p.write_text(s.replace(old, new), encoding="utf-8")
         print("   + gated MainViewModel.kt: runAgent")
+    expect_design()
     print(">> Points estimate before every workshop / agent task")
 
 
