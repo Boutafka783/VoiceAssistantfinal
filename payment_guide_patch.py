@@ -86,7 +86,11 @@ insert_before(PKG / "billing/NowPaymentsCheckout.kt",
 # ---------- 3) بطاقة الإرشاد + مساعد الدفع (بلا ذكاء اصطناعي: يعمل ولو كان الرصيد صفراً) ----------
 (PKG / "ui/components/PaymentHelp.kt").write_text(r'''package com.zevorix.assistant.ui.components
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -105,6 +109,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.zevorix.assistant.billing.NowPaymentsCheckout
+import com.zevorix.assistant.data.LicenseManager
+
+private val SUPPORT_EMAILS = arrayOf("tijara6@gmail.com", "rzeigi5@gmail.com")
 
 private val STEPS = listOf(
     "اختر الباقة، فتُفتح صفحة NOWPayments في المتصفح.",
@@ -151,6 +158,23 @@ fun PaymentHelpSection() {
                     }
                 ) { Text("تحقق من دفعتي") }
                 if (answer.isNotEmpty()) Text(answer, style = MaterialTheme.typography.bodyMedium)
+
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val order = LicenseManager.pendingNowPaymentsOrder().ifBlank { "غير معروف" }
+                        val mail = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"))
+                            .putExtra(Intent.EXTRA_EMAIL, SUPPORT_EMAILS)
+                            .putExtra(Intent.EXTRA_SUBJECT, "Zevorix - مشكلة دفع")
+                            .putExtra(Intent.EXTRA_TEXT, "رقم الطلب: $order\nمعرّف المعاملة (TXID): \nوصف المشكلة: ")
+                        try {
+                            context.startActivity(mail)
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "لا يوجد تطبيق بريد. انسخ العنوان أدناه.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) { Text("راسل الدعم") }
+                SelectionContainer { Text(SUPPORT_EMAILS.joinToString("\n")) }
             }
         }
     }
