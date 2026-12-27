@@ -1654,10 +1654,13 @@ const ATTACHMENT_PROVIDERS = new Set(['gemini', 'claude']);
 function withAttachmentSupport(chain, attachments, freeOnly) {
     if (!Array.isArray(attachments) || attachments.length === 0) return chain;
     if (chain.length > 0 && chain[0].provider === 'mistral') return chain;   // moderation reads the text only
-    const capable = chain.filter(e => ATTACHMENT_PROVIDERS.has(e.provider));
+    // Only Gemini can hear: a request with audio must not fall through to a model that would drop it.
+    const hasAudio = attachments.some(a => a && String(a.mime || '').startsWith('audio/'));
+    const readers = hasAudio ? ['gemini'] : ['gemini', 'claude'];
+    const capable = chain.filter(e => ATTACHMENT_PROVIDERS.has(e.provider) && readers.includes(e.provider));
     if (capable.length > 0) return capable;
     const extra = [];
-    for (const p of ['gemini', 'claude']) {
+    for (const p of readers) {
         if (!providerHasKey(p)) continue;
         const pool = PROVIDER_MODELS[p].filter(m => !freeOnly || isFreeModel(p, m));
         for (const model of pool.slice(0, MAX_MODELS_PER_PROVIDER)) extra.push({ provider: p, model });
@@ -1788,6 +1791,8 @@ function toGeminiParts(messages, attachments) {
                 parts.push({ inline_data: { mime_type: a.mime, data: a.data } });
             } else if (a.mime === 'application/pdf') {
                 parts.push({ inline_data: { mime_type: 'application/pdf', data: a.data } });
+            } else if (a.mime && a.mime.startsWith('audio/')) {
+                parts.push({ inline_data: { mime_type: a.mime, data: a.data } });
             } else {
                 try {
                     const text = Buffer.from(a.data, 'base64').toString('utf8');
@@ -1909,6 +1914,7 @@ const APP_GUIDE = [
     'In plain chat you cannot press buttons or see the screen: explain the steps and never claim you performed them. If a feature is not listed here, say you are not sure instead of inventing it.'
 ].join('\n');
 
+const AUDIO_FORMATS = { 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/aac': 'aac', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' };
 async function orRequest(provider, model, messages, systemPrompt, attachments, signal, stream, webSearch) {
     const modelId = await orModelId(provider, model);
     const maxTokens = provider === 'claude' ? 32000 : 8192;
@@ -1924,6 +1930,7 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
         const url = `data:${a.mime};base64,${a.data}`;
         if (a.mime.startsWith('image/')) parts.push({ type: 'image_url', image_url: { url } });
         else if (a.mime === 'application/pdf') parts.push({ type: 'file', file: { filename: 'file.pdf', file_data: url } });
+        else if (a.mime.startsWith('audio/')) parts.push({ type: 'input_audio', input_audio: { data: a.data, format: AUDIO_FORMATS[a.mime] || 'mp3' } });
     }
     if (parts.length) {
         const last = msgs[msgs.length - 1];
