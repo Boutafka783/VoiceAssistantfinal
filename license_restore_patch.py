@@ -90,6 +90,17 @@ object LicenseRestore {
         }.onFailure { failed() }
     }
 
+    fun createPairCode(done: (ar: String, en: String) -> Unit) {
+        val main = Handler(Looper.getMainLooper())
+        thread {
+            val code = runCatching { post("pair/create", JSONObject().put("licenseKey", savedKey()), null).second.optString("code") }.getOrDefault("")
+            main.post {
+                if (code.isEmpty()) done("تعذر إنشاء الرمز. تأكد من تفعيل الترخيص.", "Could not create a code. Check your license.")
+                else done("رمز الربط: $code (صالح 10 دقائق)", "Pairing code: $code (valid 10 minutes)")
+            }
+        }
+    }
+
     private fun savedKey(): String = LicenseManager.getBackendKey()
 
     private fun link(token: String) {
@@ -144,6 +155,9 @@ sub(D, '                AccountInfoRow(tr("الترخيص", "License"), license)
                     if (intent == null) restoreMessage = tr("تسجيل الدخول غير مُعدّ في هذا الإصدار.", "Sign-in is not configured in this build.")
                     else signIn.launch(intent)
                 }) { Text(tr("ربط / استعادة الترخيص بحساب Google", "Link / restore license with Google")) }
+                TextButton(onClick = {
+                    com.zevorix.assistant.data.LicenseRestore.createPairCode { ar, en -> restoreMessage = tr(ar, en) }
+                }) { Text(tr("ربط متصفح برمز", "Pair a browser with a code")) }
                 if (restoreMessage.isNotEmpty()) Text(restoreMessage)
 ''')
 # TEST_FREE_V1: admin switch that behaves like a free user (no key sent, balance shown as 0) without touching the server.

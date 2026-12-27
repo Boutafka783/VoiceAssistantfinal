@@ -31,6 +31,42 @@ module.exports = function registerLicenseRestore(app, d) {
         });
     }
 
+    // PAIR_CODE_V1: the phone creates a short one-time code, the browser enters it. No Google sign-in needed.
+    const pairs = () => d.db().collection('pair_codes');
+    route('/api/license/pair/create', async (req, res, deviceId) => {
+        const key = req.body.licenseKey;
+        if (!d.isValidLicenseKey(key) || deviceId.startsWith('zvweb_')) return res.status(400).json({ error: 'Invalid request' });
+        const snap = await d.db().runTransaction(tx => tx.get(licenses().doc(key)));
+        if (!snap.exists || !allows(snap.data(), deviceId)) return res.status(404).json({ error: 'NO_LICENSE' });
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const code = Array.from({ length: 8 }, () => chars[require('crypto').randomInt(chars.length)]).join('');
+        await d.db().runTransaction(async tx => tx.set(pairs().doc(code), { key, expires: d.now() + 10 * 60_000 }));
+        res.json({ code, minutes: 10 });
+    });
+    route('/api/license/pair/claim', async (req, res, deviceId) => {
+        const code = String(req.body.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (code.length !== 8 || !deviceId.startsWith('zvweb_')) return res.status(400).json({ error: 'Invalid request' });
+        const out = await d.db().runTransaction(async tx => {
+            const pair = await tx.get(pairs().doc(code));
+            if (!pair.exists || pair.data().expires < d.now()) return { status: 404, body: { error: 'BAD_CODE' } };
+            const ref = licenses().doc(pair.data().key);
+            const snap = await tx.get(ref);
+            if (!snap.exists) return { status: 404, body: { error: 'NO_LICENSE' } };
+            let list = devicesOf(snap.data());
+            if (!list.includes(deviceId)) {
+                if (list.length >= MAX_DEVICES) {   // make room by dropping the oldest browser, never a phone
+                    const old = list.find(id => id.startsWith('zvweb_') && id !== snap.data().deviceId);
+                    if (!old) return { status: 409, body: { error: 'DEVICE_LIMIT' } };
+                    list = list.filter(id => id !== old);
+                }
+                tx.update(ref, { authorizedDeviceIds: [...list, deviceId] });
+            }
+            tx.delete(pairs().doc(code));
+            return { status: 200, body: { licenseKey: ref.id, credits: snap.data().credits || 0 } };
+        });
+        res.status(out.status).json(out.body);
+    });
+
     // Same phone, app reinstalled.
     route('/api/license/restore', async (req, res, deviceId) => {
         const snap = await licenses().where('deviceId', '==', deviceId).limit(20).get();
