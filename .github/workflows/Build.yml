@@ -1171,6 +1171,11 @@ jobs:
           python agent_split_patch.py
           python free_toggle_patch.py
 
+      - name: Apply points estimate patch (must run after every patch)
+        run: |
+          [ -f points_gate_patch.py ] || { echo "❌ ERROR: points_gate_patch.py not found in repo root!"; exit 1; }
+          python points_gate_patch.py
+
       - name: Build Release APK + AAB
         run: |
           set -o pipefail
