@@ -1272,17 +1272,6 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      - name: Export App Builder Artifact (APK / IPA / Windows)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.export_platform != '' }}
-        run: |
-          set -e
-          mkdir -p out work
-          if [ -f "appbuilder_export_patch.py" ]; then
-            python3 appbuilder_export_patch.py --bundle work/bundle.json --platform "${{ inputs.export_platform }}" --output-dir out
-          else
-            echo "⚠️ appbuilder_export_patch.py not found in repository root"
-          fi
-
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
