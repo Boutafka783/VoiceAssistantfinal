@@ -215,6 +215,21 @@ private val SPEED_OPTIONS = listOf(0.5f, 1.0f, 1.5f, 2.0f)
 private class MergeClip(val uri: Uri, val name: String, val durationMs: Long,
     val startMs: Long = 0L, val endMs: Long = androidx.media3.common.C.TIME_END_OF_SOURCE)
 
+/** Fade-through-black between storyboard shots. Lengths stay unchanged, so the voice-over keeps its timing. */
+private var filmFade by mutableStateOf(false)
+
+private class Fade(private val durationUs: Long) : androidx.media3.effect.RgbMatrix {
+    private var firstUs = Long.MIN_VALUE
+
+    override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
+        if (firstUs == Long.MIN_VALUE) firstUs = presentationTimeUs
+        val t = presentationTimeUs - firstUs
+        val edge = minOf(350_000L, durationUs / 3).coerceAtLeast(1L)
+        val k = (minOf(t, durationUs - t).toFloat() / edge).coerceIn(0f, 1f)
+        return floatArrayOf(k, 0f, 0f, 0f, 0f, k, 0f, 0f, 0f, 0f, k, 0f, 0f, 0f, 0f, 1f)
+    }
+}
+
 private val MERGE_SIZES = listOf("16:9", "9:16", "1:1")
 
 // ── Translate / Dub model ──
@@ -780,6 +795,7 @@ fun VideoStudioScreen(
                     clips = clips,
                     size = story.aspect,
                     voice = if (story.voiceOver) voiceTrack(context, done, clips) else null,
+                    fade = filmFade,
                     onSuccess = { file ->
                         isMerging = false
                         selectedVideoUri = Uri.fromFile(file)
@@ -2599,6 +2615,7 @@ private fun StoryboardDialog(
                     Text(agentStep)
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
+                FilterChip(selected = filmFade, enabled = idle, onClick = { filmFade = !filmFade }, label = { Text("انتقال تلاشي") })
                 FilterChip(selected = story.voiceOver, enabled = idle, onClick = { story.voiceOver = !story.voiceOver },
                     label = { Text("تعليق صوتي") })
                 if (shots.any { it.prompt.isNotBlank() }) {
@@ -3184,6 +3201,7 @@ private fun mergeVideos(
     clips: List<MergeClip>,
     size: String,
     voice: Uri? = null,
+    fade: Boolean = false,
     onSuccess: (File) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -3200,7 +3218,7 @@ private fun mergeVideos(
     val items = clips.map { clip ->
         val fit = Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)
         EditedMediaItem.Builder(clipped(clip.uri, clip.startMs, clip.endMs))
-            .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), listOf<Effect>(fit)))
+            .setEffects(Effects(if (voice != null) listOf<AudioProcessor>(quieter(0.35f)) else emptyList(), if (fade && clips.size > 1 && clip.durationMs > 0) listOf<Effect>(fit, Fade(clip.durationMs * 1000)) else listOf<Effect>(fit)))
             .build()
     }
     val sequences = mutableListOf(EditedMediaItemSequence(items))
