@@ -4530,7 +4530,8 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
         }
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: type });
 
-        const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt);
+        const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt,
+            type === 'video' && body.tier === 'high' && vp.quality !== '360p' ? cost * 2 : 0);   // high quality needs twice the estimate
         res.status(200).json(type === 'video' ? { status: 'started', jobId, remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
         (type === 'video' ? orVideoOpts.run({ ...vp, tier: body.tier, aspect: videoAspect(body.aspectRatio), requestId: jobId }, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
             console.error(`Background error (${type}):`, err.message);
@@ -4635,7 +4636,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         if (!omniReady()) return res.status(503).json({ error: 'Video from image/audio is not configured' });
         if (audio && !OR_PAID) return res.status(400).json({ error: 'Gemini Omni does not accept audio' });
     const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
-        const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
+        const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt, body.tier === 'high' && vp.quality !== '360p' ? cost * 2 : 0);
         res.status(200).json({ status: 'started', jobId, remaining, cost, quality: vp.quality, seconds: vp.seconds });
         orVideoOpts.run({ ...vp, tier: body.tier, aspect: videoAspect(body.aspectRatio), last, refs, requestId: jobId }, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
             console.error('Video-from-refs Error:', err.message);
