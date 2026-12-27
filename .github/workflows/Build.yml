@@ -1184,6 +1184,9 @@ jobs:
           [ -f payment_guide_patch.py ] || { echo "❌ ERROR: payment_guide_patch.py not found in repo root!"; exit 1; }
           python payment_guide_patch.py
 
+      - name: Video Studio English (after all patches)
+        run: python video_studio_english_patch.py
+
       - name: Build Release APK + AAB
         run: |
           set -o pipefail
