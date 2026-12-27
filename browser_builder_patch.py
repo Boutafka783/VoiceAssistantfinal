@@ -371,6 +371,17 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         publishOnOwnAccount(p, if (choice == 0) "netlify" else "cloudflare")
     }
 
+    /** Shows [options] as a list. Returns the picked index, or -1 when the dialog is closed. */
+    private suspend fun choose(title: String, options: List<String>): Int =
+        kotlinx.coroutines.suspendCancellableCoroutine { c ->
+            fun answer(v: Int) { if (c.isActive) c.resumeWith(Result.success(v)) }
+            val dialog = AlertDialog.Builder(this).setTitle(title)
+                .setItems(options.toTypedArray()) { _, which -> answer(which) }
+                .setNegativeButton(t("إلغاء", "Cancel")) { _, _ -> answer(-1) }
+                .setOnCancelListener { answer(-1) }.show()
+            c.invokeOnCancellation { runOnUiThread { dialog.dismiss() } }
+        }
+
     private suspend fun input(title: String, secret: Boolean, plain: Boolean = false): String =
         kotlinx.coroutines.suspendCancellableCoroutine { c ->
             fun answer(v: String) { if (c.isActive) c.resumeWith(Result.success(v)) }
