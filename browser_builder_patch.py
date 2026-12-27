@@ -144,7 +144,17 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         if (uri.host != Uri.parse(PREVIEW).host) return null
         val id = uri.lastPathSegment.orEmpty()
         val f = if (Regex("[A-Za-z0-9]{3,30}").matches(id)) projectFile(id) else null
-        val bytes = if (f != null && f.exists()) f.readBytes() else ByteArray(0)
+        // Preview only: the saved and published file stays untouched.
+        val probe = "<script>window.__zvErr=[];(function(){function a(m){if(__zvErr.length<8)__zvErr.push(String(m).slice(0,200))}" +
+            "addEventListener('error',function(e){a(e.message+' (line '+e.lineno+')')});" +
+            "addEventListener('unhandledrejection',function(e){a(e.reason)});" +
+            "var c=console.error;console.error=function(){a([].join.call(arguments,' '));c.apply(console,arguments)}})()</script>"
+        val bytes = if (f != null && f.exists()) {
+            val page = f.readText()
+            val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(page)
+            (if (head != null) page.substring(0, head.range.last + 1) + probe + page.substring(head.range.last + 1)
+                else probe + page).toByteArray()
+        } else ByteArray(0)
         return android.webkit.WebResourceResponse("text/html", "utf-8", java.io.ByteArrayInputStream(bytes))
     }
 
@@ -185,6 +195,36 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         }
     }
 
+    private suspend fun previewErrors(): List<String> {
+        kotlinx.coroutines.delay(4000)
+        val web = cur()?.web ?: return emptyList()
+        return kotlinx.coroutines.suspendCancellableCoroutine { c ->
+            web.evaluateJavascript("window.__zvErr || []") { raw ->
+                val found = try {
+                    val a = JSONArray(raw)
+                    (0 until a.length()).map { a.getString(it) }
+                } catch (e: org.json.JSONException) { emptyList<String>() }
+                if (c.isActive) c.resumeWith(Result.success(found))
+            }
+        }
+    }
+
+    /** Runs the preview, and with the user's approval asks the model to repair it, twice at most. */
+    private suspend fun testAndRepair(id: String, type: String, name: String, description: String) {
+        for (attempt in 1..2) {
+            val errors = previewErrors()
+            if (errors.isEmpty() || cur()?.url != PREVIEW + id) return
+            val list = errors.joinToString("\n")
+            agentSay(t("⚠️ ظهرت أخطاء عند التشغيل:\n", "⚠️ Errors while running:\n") + list)
+            if (!approve(t("هل أصلحها؟ يُخصم من رصيدك.\n\n", "Fix them? This uses your credits.\n\n") + list.take(600))) return
+            val old = projectFile(id).readText()
+            val fixed = generatePage(type, name, description + "\nFix these errors without changing features:\n" + list, old) ?: return
+            projectFile(id).writeText(fixed)
+            cur()?.web?.reload()
+        }
+        if (previewErrors().isNotEmpty()) agentSay(t("ما زالت هناك أخطاء بعد محاولتين.", "Errors remain after two attempts."))
+    }
+
     private suspend fun buildAction(a: JSONObject, request: String) {
         val action = a.optString("action")
         var project = activeProject()
@@ -212,6 +252,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
             val preview = tabs.indexOfFirst { it.url == PREVIEW + id }
             if (preview >= 0) { select(preview); tabs[preview].web.reload() } else newTab(PREVIEW + id)
             agentSay(t("✅ جاهز للمعاينة: ", "✅ Ready to preview: ") + name)
+            testAndRepair(id, type, name, description.take(500))
         }
         val p = project ?: run { agentSay(t("لا يوجد مشروع لنشره.", "There is no project to publish.")); return }
         deliver(p)
@@ -412,7 +453,7 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
                         val state = r.second.optString("status")
                         if (r.first == 404 || state == "failed") {
                             prefs().edit().remove("pending_build").apply()
-                            agentSay(t("❌ فشل البناء: ", "❌ Build failed: ") + r.second.optString("error").take(200))
+                            agentSay(t("❌ فشل البناء: ", "❌ Build failed: ") + r.second.optString("error").takeLast(300))
                             return@launch
                         }
                         if (state == "ok") {
