@@ -307,7 +307,9 @@ MEMBERS = r'''    /* ZV-BROWSER-BUILDER V1 */
         if (watching || token.isBlank()) return
         watching = true
         try {
-            agentSay(t("📦 ", "📦 ") + ZvPublish.finish(applicationContext, token, b.getString("repo"), b.getString("commit")))
+                                val where = ZvPublish.finish(applicationContext, token, b.getString("repo"), b.getString("commit"))
+                                agentSay(t("📦 ", "📦 ") + where)
+                                Toast.makeText(this@BrowserActivity, where, Toast.LENGTH_LONG).show()
             prefs().edit().remove("gh_build").apply()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: java.io.IOException) { agentSay(t("انقطع الاتصال، أتابع عند فتح المتصفح.", "Connection lost, I will continue when you reopen the browser.")) }
