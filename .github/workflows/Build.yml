@@ -386,6 +386,9 @@ jobs:
       - name: Apply Robot patch
         run: |
           python robot_ui_patch.py
+          python robot_stl_patch.py
+          python robot_stl_patch.py
+          grep -q "ZV-ROBOT-STL V1" robot_lab.html || { echo "❌ ERROR: robot STL parts missing"; exit 1; }
           python robot_patch.py
 
       - name: Apply Proteus patch
@@ -535,6 +538,12 @@ jobs:
           python flight_parts_patch.py
           python flight_parts_patch.py
           grep -q "ZV-FLIGHT-PARTS V1" app/src/main/assets/flight_sim.html || { echo "❌ ERROR: flight parts missing"; exit 1; }
+
+      - name: Imported 3D parts on the floor plan (before asset encryption)
+        run: |
+          python arch_stl_patch.py
+          python arch_stl_patch.py
+          grep -q "ZV-ARCH-STL V1" app/src/main/assets/architecture_lab.js || { echo "❌ ERROR: architecture STL parts missing"; exit 1; }
 
       - name: Apply WebView Encryption patch
         run: |
@@ -1132,6 +1141,12 @@ jobs:
           python browser_import_patch.py
           python browser_import_patch.py
           grep -q "ZV-BROWSER-IMPORT V1" app/src/main/java/com/zevorix/assistant/BrowserActivity.kt || { echo "❌ ERROR: browser import missing"; exit 1; }
+          for m in libraryParts libraryData libraryModels; do
+            grep -q "fun $m(" app/src/main/java/com/zevorix/assistant/ZvWeb.kt || { echo "❌ ERROR: ZvWeb.$m missing"; exit 1; }
+          done
+          python circuit_models_patch.py
+          python circuit_models_patch.py
+          grep -q "ZV-SPICE-MODELS V1" app/src/main/assets/circuit_sim.html || { echo "❌ ERROR: SPICE models missing"; exit 1; }
 
       - name: WebView guard + policy tests
         run: |
