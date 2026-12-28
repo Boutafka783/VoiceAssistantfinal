@@ -26,7 +26,7 @@ import java.security.MessageDigest
 /** ZV-IMPORT V1: files are stored as data only, never executed. */
 object ZvLibrary {
     private const val MAX = 2 * 1024 * 1024
-    private const val PARSE = """''' + "__JS__" + r'''"""
+    private const val PARSE = """__JS__"""
 
     private fun safe(u: URL): Boolean = u.protocol == "https" && u.userInfo == null &&
         InetAddress.getAllByName(u.host).none { it.isLoopbackAddress || it.isSiteLocalAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }

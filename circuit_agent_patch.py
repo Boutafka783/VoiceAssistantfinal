@@ -213,7 +213,7 @@ JS = r'''<script>
     if (!goal) { setStatus("warn", t("اكتب الهدف أولاً.", "Write the goal first.")); return; }
     document.getElementById("aiText").value = ""; /* أُرسل الهدف: أفرغ الخانة لرسالة جديدة */
     running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
-    var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [], web = [], looks = 0;
+    var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [], web = [], looks = 0, handed = false;
     searches = [];
     webTask = "~c" + Date.now();
     try {
@@ -234,6 +234,7 @@ JS = r'''<script>
           looks++;
           log.push(t("   🌐 بحث: ", "   🌐 Search: ") + obj.browse.slice(0, 100));
           var found = await lookup(obj.browse.slice(0, 500));
+          if (found.indexOf("OPENED") === 0) { handed = true; break; }
           web = web.concat([{ q: obj.browse.slice(0, 100), text: found.slice(0, 1800) || "no result" }]).slice(-2);
           continue;
         }
@@ -250,7 +251,7 @@ JS = r'''<script>
         else if (obj.find) continue;
         readings = await measure();
       }
-      log.push(done ? t("✅ الوكيل يرى أن الهدف تحقق. تأكد من النتيجة بنفسك.", "✅ The agent reports the goal is met. Please verify.")
+      log.push(handed ? t("🌐 فتحت لك المتصفح: نزّل الملف واختر «أضف إلى ورشة»، ثم ارجع (زر الرجوع) وشغّل الوكيل من جديد.", "🌐 Browser opened: download the file, choose Add to a workshop, then go back and run the agent again.") : done ? t("✅ الوكيل يرى أن الهدف تحقق. تأكد من النتيجة بنفسك.", "✅ The agent reports the goal is met. Please verify.")
                     : t("⚠ توقف دون تأكيد تحقق الهدف.", "⚠ Stopped without confirming the goal."));
     } catch (e) { log.push("⚠ " + (e.message || e)); }
     running = false; label(); setBusy(false); recompute(); window.__zvTask = "";
