@@ -7,7 +7,7 @@ M = '''override fun shouldOverrideUrlLoading(view: android.webkit.WebView, reque
                 !com.zevorix.assistant.ZvPolicy.appPage(request.url.toString()) /* ZV-GUARD */
             override fun shouldInterceptRequest(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): android.webkit.WebResourceResponse? =
                 if (com.zevorix.assistant.ZvPolicy.resource(request.url.toString(), request.isForMainFrame)) null
-                else android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))'''
+                else android.webkit.WebResourceResponse("text/plain", "utf-8", 204, "No Content", emptyMap<String, String>(), java.io.ByteArrayInputStream(ByteArray(0)))'''
 (PKG / "ZvPolicy.java").write_text("package com.zevorix.assistant;\n" + Path("ZvPolicy.java").read_text(), encoding="utf-8")
 for n in ("Security", "FlightSim", "MechSimulator", "Architecture", "RobotStudio"):
     f = next(PKG.rglob(n + "Activity.kt")); s = f.read_text(encoding="utf-8")
