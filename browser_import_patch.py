@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ZV-BROWSER-IMPORT V1: a component file downloaded in the in-app browser can go to a workshop library.
 Run after web_more_patch.py. Safe to run twice."""
+import re
 import sys
 from pathlib import Path
 
@@ -130,6 +131,185 @@ b = swap(b, "    private fun download(url: String, ua: String?, cd: String?, mim
 
     private fun systemDownload(url: String, ua: String?, cd: String?, mime: String?) {
 ''')
+
+# 5) agents may ask to open the visible browser; the user approves every address
+web = PKG / "ZvWeb.kt"
+w = web.read_text(encoding="utf-8")
+w = swap(w, '            val isUrl = q.startsWith("https://")\n',
+         r"""            if (task !in cancelled && !activity.isFinishing && q.startsWith("open:") && q.length <= 500)
+                return@runOnUiThread openBrowser(id, q.removePrefix("open:").trim())
+            val isUrl = q.startsWith("https://")
+""")
+w = swap(w, "        private fun audit(line: String) {", r"""        private fun openBrowser(id: String, target: String) {
+            val url = when {
+                target.isEmpty() -> null
+                target.startsWith("https://") -> target.takeIf { safe(Uri.parse(it)) }
+                target.contains("://") -> null
+                else -> "https://www.google.com/search?q=" + Uri.encode(target)
+            } ?: return reply(id, "ERROR: address not allowed")
+            val ar = activity.resources.configuration.locales[0].language == "ar"
+            fun deny() { audit("id=$id browser denied"); reply(id, "ERROR: user denied") }
+            AlertDialog.Builder(activity)
+                .setTitle(if (ar) "يريد الوكيل فتح متصفحك" else "The agent wants to open your browser")
+                .setMessage(url)
+                .setPositiveButton(if (ar) "افتح" else "Open") { _, _ ->
+                    audit("id=$id browser opened ${Uri.parse(url).host}")
+                    reply(id, "OPENED: the user now has the browser; stop here")
+                    activity.startActivity(android.content.Intent(activity, BrowserActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                        .putExtra("url", url))
+                }
+                .setNegativeButton(if (ar) "رفض" else "Deny") { _, _ -> deny() }
+                .setOnCancelListener { deny() }
+                .show()
+        }
+
+        private fun audit(line: String) {""")
+
+# 6) singleTask would close the open workshop when the browser is brought forward
+manifest = Path("app/src/main/AndroidManifest.xml")
+m = manifest.read_text(encoding="utf-8")
+m, n = re.subn(r'(android:name="\.BrowserActivity"\s+android:launchMode=)"singleTask"', r'\1"singleTop"', m)
+if n != 1:
+    sys.exit("browser_import: BrowserActivity launchMode not found")
+for kt in PKG.rglob("*.kt"):
+    src = kt.read_text(encoding="utf-8")
+    new = re.sub(r"(Intent\(\w+, (?:com\.zevorix\.assistant\.)?BrowserActivity::class\.java\))(?!\s*\.addFlags\(android\.content\.Intent\.FLAG_ACTIVITY_REORDER)",
+                 r"\1.addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)", src)
+    if new != src:
+        kt.write_text(new, encoding="utf-8", newline="\n")
+manifest.write_text(m, encoding="utf-8", newline="\n")
+web.write_text(w, encoding="utf-8", newline="\n")
+
+# 7) imported STL files become parts that can be placed in the mechanical workshop
+w = swap(w, "        @JavascriptInterface\n        fun cancel(task: String)", """        @JavascriptInterface
+        fun libraryParts(): String = ZvLibrary.parts(activity)
+
+        @JavascriptInterface
+        fun libraryData(sha: String): String = ZvLibrary.data(activity, sha)
+
+        @JavascriptInterface
+        fun cancel(task: String)""")
+l = swap(l, "    private fun index(a: Activity): JSONArray {", r"""    /** STL items of this workshop only. */
+    private fun stl(a: Activity): List<JSONObject> = runCatching {
+        val all = index(a)
+        (0 until all.length()).map { all.getJSONObject(it) }
+            .filter { it.getString("workshop") == a.javaClass.simpleName && it.getString("type") == "STL" }
+    }.getOrDefault(emptyList())
+
+    fun parts(a: Activity): String = JSONArray(stl(a).map {
+        JSONObject().put("name", it.getString("name")).put("sha", it.getString("sha256"))
+            .put("size", it.getJSONObject("spec").optJSONArray("size"))
+    }).toString()
+
+    fun data(a: Activity, sha: String): String = runCatching {
+        if (stl(a).none { it.getString("sha256") == sha }) "" // only listed files can be read
+        else Base64.encodeToString(File(a.filesDir, "zv_library/$sha").readBytes(), Base64.NO_WRAP)
+    }.getOrDefault("")
+
+    private fun index(a: Activity): JSONArray {""")
+
+PARTS_JS = r"""<script>
+/* ZV-PARTS V1: imported STL files drawn as their real outline (top view of the two largest sides). */
+(function () {
+  var cache = {};
+  var ar = String(document.documentElement.lang || "ar").indexOf("en") !== 0;
+  function triangles(b64) {
+    var bin = atob(b64), n = bin.length, u = new Uint8Array(n), out = [], i, j;
+    for (i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
+    var d = new DataView(u.buffer);
+    if (n >= 84 && 84 + 50 * d.getUint32(80, true) === n) {
+      for (var o = 84; o < n; o += 50) {
+        var t = [];
+        for (j = 0; j < 3; j++) { var q = o + 12 + 12 * j; t.push([d.getFloat32(q, true), d.getFloat32(q + 4, true), d.getFloat32(q + 8, true)]); }
+        out.push(t);
+      }
+    } else {
+      var m = bin.match(/vertex\s+\S+\s+\S+\s+\S+/g) || [];
+      for (i = 0; i + 2 < m.length; i += 3) out.push([m[i], m[i + 1], m[i + 2]].map(function (l) { return l.split(/\s+/).slice(1).map(Number); }));
+    }
+    return out;
+  }
+  function sprite(sha) {
+    if (cache.hasOwnProperty(sha)) return cache[sha];
+    cache[sha] = null;
+    try {
+      var tri = triangles(window.ZvWeb.libraryData(sha));
+      if (!tri.length) return null;
+      var lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      tri.forEach(function (t) { t.forEach(function (p) { for (var k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); } }); });
+      var ext = [0, 1, 2].map(function (k) { return hi[k] - lo[k]; });
+      var drop = ext.indexOf(Math.min.apply(null, ext));
+      var ax = [0, 1, 2].filter(function (k) { return k !== drop; }), a = ax[0], b = ax[1];
+      var big = Math.max(ext[a], ext[b]);
+      if (!(big > 0)) return null;
+      var c = document.createElement("canvas"); c.width = c.height = 256;
+      var g = c.getContext("2d"), s = 252 / big;
+      g.fillStyle = "#94a3b8"; g.strokeStyle = "#94a3b8"; g.lineWidth = 1;
+      tri.forEach(function (t) {
+        g.beginPath();
+        t.forEach(function (p, i) {
+          var x = 128 + (p[a] - (lo[a] + hi[a]) / 2) * s, y = 128 - (p[b] - (lo[b] + hi[b]) / 2) * s;
+          if (i) g.lineTo(x, y); else g.moveTo(x, y);
+        });
+        g.closePath(); g.fill(); g.stroke();
+      });
+      cache[sha] = c;
+    } catch (e) {}
+    return cache[sha];
+  }
+  window.zvPartDraw = function (g, b) {
+    var img = sprite(b.part);
+    if (!img) return false;
+    g.translate(b.x, b.y); g.rotate(b.angle || 0);
+    g.drawImage(img, -b.size, -b.size, b.size * 2, b.size * 2);
+    return true;
+  };
+  var fab = document.createElement("button"), panel = document.createElement("div");
+  fab.id = "zvPartsFab"; fab.type = "button"; fab.textContent = ar ? "🧩 قطعي" : "🧩 My parts";
+  fab.style.cssText = "position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 132px);z-index:2147482000;padding:8px 10px;border-radius:12px;border:1px solid #38bdf8;background:#075985;color:#fff";
+  panel.id = "zvParts";
+  panel.style.cssText = "display:none;position:fixed;left:10px;right:10px;top:15%;max-height:60%;overflow:auto;z-index:2147482001;background:#0f172a;color:#e2e8f0;border:1px solid #38bdf8;border-radius:12px;padding:10px";
+  function button(text, run) {
+    var e = document.createElement("button");
+    e.type = "button"; e.textContent = text; e.onclick = run;
+    e.style.cssText = "display:block;width:100%;margin:5px 0;padding:10px;border:0;border-radius:8px;background:#334155;color:#fff";
+    panel.appendChild(e);
+  }
+  fab.onclick = function () {
+    panel.textContent = "";
+    var list = [];
+    try { list = JSON.parse(window.ZvWeb.libraryParts()); } catch (e) {}
+    if (!list.length) panel.appendChild(document.createTextNode(ar ? "لا توجد قطع STL بعد. نزّل ملفًا من المتصفح واختر «أضف إلى ورشة»." : "No STL parts yet. Download one in the browser and choose Add to a workshop."));
+    list.forEach(function (p) {
+      button(p.name + (p.size ? "  (" + p.size.join(" × ") + ")" : ""), function () {
+        addBody("weight");
+        var b = bodies[bodies.length - 1];
+        b.part = p.sha; b.name = p.name; b.size = 30;
+        delete cache[p.sha];
+        panel.style.display = "none";
+      });
+    });
+    button(ar ? "إغلاق" : "Close", function () { panel.style.display = "none"; });
+    panel.style.display = "block";
+  };
+  document.body.appendChild(fab); document.body.appendChild(panel);
+})();
+</script>
+"""
+sim = Path("app/src/main/assets/mech_sim.html")
+h = sim.read_text(encoding="utf-8")
+h = swap(h, 'if (b.type === "ball") {\n      ctx.translate(b.x, b.y); ctx.rotate(b.angle);',
+         'if (b.part && window.zvPartDraw && window.zvPartDraw(ctx, b)) {\n    } else if (b.type === "ball") {\n      ctx.translate(b.x, b.y); ctx.rotate(b.angle);')
+h = swap(h, "name: b.name, side: b.side, robotBaseIndex: undefined };",
+         "name: b.name, side: b.side, part: b.part, robotBaseIndex: undefined };")
+h = swap(h, "b = mk(t, num(it.x, W / 2, 0, W), num(it.y, H / 2, 0, H), o);",
+         "b = mk(t, num(it.x, W / 2, 0, W), num(it.y, H / 2, 0, H), o);\n"
+         "    if (typeof it.part === \"string\" && /^[0-9a-f]{64}$/.test(it.part)) b.part = it.part;")
+end = h.rfind("</body>")
+if end < 0:
+    sys.exit("browser_import: mech_sim.html has no </body>")
+sim.write_text(h[:end] + PARTS_JS + h[end:], encoding="utf-8", newline="\n")
 
 lib.write_text(l, encoding="utf-8", newline="\n")
 browser.write_text(b, encoding="utf-8", newline="\n")
