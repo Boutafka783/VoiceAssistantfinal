@@ -527,6 +527,9 @@ jobs:
       - name: Premium mode, workshop limits (before asset encryption)
         run: python premium_mode_patch.py --assets
 
+      - name: Flight lab bottom dock (before asset encryption)
+        run: python flight_dock_patch.py
+
       - name: Apply WebView Encryption patch
         run: python webview_encryption_patch.py
 
