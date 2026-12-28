@@ -134,8 +134,7 @@ JS = r'''<script>
     }
     document.getElementById("answer").className = "show";
   }
-  btn.onclick = async function () {
-    if (running) { stop = true; return; }
+  async function run() {
     var goal = document.getElementById("aiText").value.trim();
     if (!goal) { setStatus("warn", t("اكتب الهدف أولاً.", "Write the goal first.")); return; }
     running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
@@ -167,6 +166,45 @@ JS = r'''<script>
     } catch (e) { log.push("⚠ " + (e.message || e)); }
     running = false; label(); setBusy(false); recompute(); window.__zvTask = "";
     show(log, before);
+  }
+  /* لوحة كتابة الهدف: تفتح عند ضغط المستخدم على زر الوكيل */
+  var panel = null;
+  function openPanel() {
+    if (panel) panel.remove();
+    var src = document.getElementById("aiText");
+    panel = document.createElement("div");
+    panel.id = "zvCircuitAgentPanel";
+    panel.setAttribute("dir", t("rtl", "ltr"));
+    panel.style.cssText = "position:fixed;left:12px;right:12px;top:18%;z-index:2147483600;background:#1e293b;border:1px solid #38bdf8;border-radius:14px;padding:12px;box-shadow:0 10px 30px rgba(0,0,0,.6)";
+    var title = document.createElement("div");
+    title.textContent = t("وكيل الدارات 🤖", "Circuit agent 🤖");
+    title.style.cssText = "color:#e2e8f0;font-weight:700;margin-bottom:8px";
+    var box = document.createElement("textarea");
+    box.rows = 3; box.maxLength = 300; box.value = src.value;
+    box.placeholder = t("اكتب ماذا تريد من الوكيل", "Tell the agent what you want");
+    box.style.cssText = "width:100%;box-sizing:border-box;background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:10px;padding:10px;font-size:15px";
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:8px;margin-top:8px";
+    function make(text, bg) {
+      var b = document.createElement("button");
+      b.type = "button"; b.textContent = text;
+      b.style.cssText = "flex:1;padding:10px;border:0;border-radius:10px;color:#fff;background:" + bg;
+      row.appendChild(b); return b;
+    }
+    make(t("ابدأ", "Start"), "#f97316").onclick = function () {
+      var goal = box.value.trim();
+      if (!goal) { box.focus(); return; }
+      src.value = goal; panel.remove(); panel = null; run();
+    };
+    make(t("إغلاق", "Close"), "#475569").onclick = function () { panel.remove(); panel = null; };
+    panel.appendChild(title); panel.appendChild(box); panel.appendChild(row);
+    document.body.appendChild(panel);
+  }
+  btn.onclick = function (e) {
+    if (running) { stop = true; return; }
+    /* الضغط الآلي (المساعد يكتب الهدف ثم يضغط) يبقى يعمل مباشرة كما كان */
+    if (e && !e.isTrusted && document.getElementById("aiText").value.trim()) { run(); return; }
+    openPanel();
   };
 })();
 </script>
