@@ -530,6 +530,12 @@ jobs:
       - name: Flight lab bottom dock (before asset encryption)
         run: python flight_dock_patch.py
 
+      - name: Imported 3D parts in the flight lab (before asset encryption)
+        run: |
+          python flight_parts_patch.py
+          python flight_parts_patch.py
+          grep -q "ZV-FLIGHT-PARTS V1" app/src/main/assets/flight_sim.html || { echo "❌ ERROR: flight parts missing"; exit 1; }
+
       - name: Apply WebView Encryption patch
         run: |
           python csp_patch.py
