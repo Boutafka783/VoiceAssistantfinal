@@ -1123,6 +1123,9 @@ jobs:
         run: |
           python web_more_patch.py
           python web_more_patch.py
+          python browser_import_patch.py
+          python browser_import_patch.py
+          grep -q "ZV-BROWSER-IMPORT V1" app/src/main/java/com/zevorix/assistant/BrowserActivity.kt || { echo "❌ ERROR: browser import missing"; exit 1; }
 
       - name: WebView guard + policy tests
         run: |
