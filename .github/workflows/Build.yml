@@ -1099,6 +1099,26 @@ jobs:
           python web_bridge_patch.py
           grep -q "ZV-WEB-BRIDGE" app/src/main/assets/mech_sim.html || { echo "❌ ERROR: web bridge missing in mech_sim.html"; exit 1; }
 
+      - name: Apply Bridge V2 (lab agents read pages)
+        run: |
+          python web_bridge_v2_patch.py
+          python web_bridge_v2_patch.py
+          grep -q "ZV-BRIDGE V2" app/src/main/java/com/zevorix/assistant/ZvWeb.kt || { echo "❌ ERROR: Bridge V2 missing"; exit 1; }
+
+      - name: Apply Component Import patch
+        run: |
+          node --test zv_parsers.test.js
+          python web_import_patch.py
+          python web_import_patch.py
+          grep -q "ZV-IMPORT V1" app/src/main/java/com/zevorix/assistant/ZvLibrary.kt || { echo "❌ ERROR: import missing"; exit 1; }
+
+      - name: WebView guard + policy tests
+        run: |
+          cat ZvPolicyTest.java ZvPolicy.java > /tmp/ZvRun.java
+          java /tmp/ZvRun.java
+          python bridge_guard_patch.py
+          python bridge_guard_patch.py
+
       - name: Google Play compliance pass (final)
         run: python setup.py --play-final .
 
@@ -1199,6 +1219,29 @@ jobs:
 
       - name: Video Studio English (after all patches)
         run: python video_studio_english_patch.py
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: WebView security tests (emulator)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: google_apis
+          script: ./gradlew connectedDebugAndroidTest --stacktrace --no-configuration-cache
+
+      - name: Upload security test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-test-reports
+          path: |
+            app/build/reports/androidTests
+            app/build/outputs/androidTest-results
 
       - name: Build Release APK + AAB
         run: |
