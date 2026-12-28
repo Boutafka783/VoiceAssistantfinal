@@ -531,7 +531,9 @@ jobs:
         run: python flight_dock_patch.py
 
       - name: Apply WebView Encryption patch
-        run: python webview_encryption_patch.py
+        run: |
+          python csp_patch.py
+          python webview_encryption_patch.py
 
       - name: Apply RASP Protection patch
         run: python rasp_patch.py
