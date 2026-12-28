@@ -384,7 +384,9 @@ jobs:
           echo "✅ Labs Chat + State (pass 1) verified"
 
       - name: Apply Robot patch
-        run: python robot_patch.py
+        run: |
+          python robot_ui_patch.py
+          python robot_patch.py
 
       - name: Apply Proteus patch
         # بعد التعديل يشغّل السكربت اختبار المحاكي الذاتي (دوائر مرجعية في Chromium) ويفشل البناء إن انحرفت النتائج.
