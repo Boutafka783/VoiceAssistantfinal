@@ -189,6 +189,9 @@ w = swap(w, "        @JavascriptInterface\n        fun cancel(task: String)", ""
         fun libraryData(sha: String): String = ZvLibrary.data(activity, sha)
 
         @JavascriptInterface
+        fun libraryModels(): String = ZvLibrary.models(activity)
+
+        @JavascriptInterface
         fun cancel(task: String)""")
 l = swap(l, "    private fun index(a: Activity): JSONArray {", r"""    /** STL items of this workshop only. */
     private fun stl(a: Activity): List<JSONObject> = runCatching {
@@ -206,6 +209,19 @@ l = swap(l, "    private fun index(a: Activity): JSONArray {", r"""    /** STL i
         if (stl(a).none { it.getString("sha256") == sha }) "" // only listed files can be read
         else Base64.encodeToString(File(a.filesDir, "zv_library/$sha").readBytes(), Base64.NO_WRAP)
     }.getOrDefault("")
+
+    /** Text of this workshop's SPICE files, newest first. */
+    fun models(a: Activity): String = runCatching {
+        val all = index(a)
+        JSONArray((all.length() - 1 downTo 0).map { all.getJSONObject(it) }
+            .filter { it.getString("workshop") == a.javaClass.simpleName && it.getString("type") == "SPICE" }
+            .take(20)
+            .mapNotNull {
+                val f = File(a.filesDir, "zv_library/" + it.getString("sha256"))
+                if (!f.isFile || f.length() > 200_000) null
+                else JSONObject().put("name", it.getString("name")).put("text", f.readText())
+            }).toString()
+    }.getOrDefault("[]")
 
     private fun index(a: Activity): JSONArray {""")
 
@@ -269,7 +285,7 @@ PARTS_JS = r"""<script>
   fab.id = "zvPartsFab"; fab.type = "button"; fab.textContent = ar ? "🧩 قطعي" : "🧩 My parts";
   fab.style.cssText = "position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 132px);z-index:2147482000;padding:8px 10px;border-radius:12px;border:1px solid #38bdf8;background:#075985;color:#fff";
   panel.id = "zvParts";
-  panel.style.cssText = "display:none;position:fixed;left:10px;right:10px;top:15%;max-height:60%;overflow:auto;z-index:2147482001;background:#0f172a;color:#e2e8f0;border:1px solid #38bdf8;border-radius:12px;padding:10px";
+  panel.style.cssText = "display:none;position:fixed;left:10px;right:10px;top:15%;max-height:60%;overflow:auto;z-index:2147483647;background:#0f172a;color:#e2e8f0;border:1px solid #38bdf8;border-radius:12px;padding:10px";
   function button(text, run) {
     var e = document.createElement("button");
     e.type = "button"; e.textContent = text; e.onclick = run;
@@ -311,6 +327,7 @@ if end < 0:
     sys.exit("browser_import: mech_sim.html has no </body>")
 sim.write_text(h[:end] + PARTS_JS + h[end:], encoding="utf-8", newline="\n")
 
+web.write_text(w, encoding="utf-8", newline="\n")
 lib.write_text(l, encoding="utf-8", newline="\n")
 browser.write_text(b, encoding="utf-8", newline="\n")
 print(">> BROWSER IMPORT V1 applied")

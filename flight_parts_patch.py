@@ -9,7 +9,8 @@ PAGE = Path("app/src/main/assets/flight_sim.html")
 JS = r"""<script>
 /* ZV-FLIGHT-PARTS V1 */
 (function () {
-  if (typeof THREE === "undefined" || typeof planeGroup === "undefined") return;
+  var planeGroup = window.zvPlaneGroup; /* the page declares it inside a block */
+  if (typeof THREE === "undefined" || !planeGroup) return;
   var KEY = "zv_flight_parts", ar = String(document.documentElement.lang || "ar").indexOf("en") !== 0;
   var group = new THREE.Group(), items = [], selected = null;
   function t(a, e) { return ar ? a : e; }
@@ -70,7 +71,7 @@ JS = r"""<script>
   fab.id = "zvPartsFab"; fab.type = "button"; fab.textContent = t("🧩 قطعي", "🧩 My parts");
   fab.style.cssText = "position:fixed;left:8px;top:38%;z-index:2147482000;padding:8px 10px;border-radius:12px;border:1px solid #38bdf8;background:#075985;color:#fff";
   panel.id = "zvParts";
-  panel.style.cssText = "display:none;position:fixed;left:8px;right:8px;bottom:8px;max-height:45%;overflow:auto;z-index:2147482001;background:rgba(15,23,42,.94);color:#e2e8f0;border:1px solid #38bdf8;border-radius:12px;padding:8px";
+  panel.style.cssText = "display:none;position:fixed;left:8px;right:8px;bottom:8px;max-height:45%;overflow:auto;z-index:2147483647;background:rgba(15,23,42,.94);color:#e2e8f0;border:1px solid #38bdf8;border-radius:12px;padding:8px";
   function button(row, text, run) {
     var e = document.createElement("button");
     e.type = "button"; e.textContent = text; e.onclick = run;
@@ -117,7 +118,9 @@ if "ZV-FLIGHT-PARTS V1" in h:
     print(">> FLIGHT PARTS V1 already applied")
     sys.exit(0)
 end = h.rfind("</body>")
-if h.startswith("ENC:") or end < 0 or "const planeGroup" not in h:
+ANCHOR = "const planeGroup = new THREE.Group(); planeGroup.rotation.order = 'YXZ'; scene.add(planeGroup);"
+if h.startswith("ENC:") or end < 0 or h.count(ANCHOR) != 1:
     sys.exit("flight_parts: flight_sim.html not as expected (run before encryption)")
-PAGE.write_text(h[:end] + JS + h[end:], encoding="utf-8", newline="\n")
+h = h[:end] + JS + h[end:]
+PAGE.write_text(h.replace(ANCHOR, ANCHOR + " window.zvPlaneGroup = planeGroup;"), encoding="utf-8", newline="\n")
 print(">> FLIGHT PARTS V1 applied")
