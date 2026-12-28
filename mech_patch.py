@@ -4670,6 +4670,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
 
 #ai{display:flex;gap:6px;padding:8px;background:var(--panel);border-top:1px solid var(--line);flex:0 0 auto;min-height:52px;}
 #ai input{flex:1;min-width:0;padding:8px;border-radius:8px;border:1px solid #475569;background:#0b1220;color:#fff;-webkit-user-select:text;user-select:text}
+#ai{flex-wrap:wrap}#ai #aiText{order:-1;flex:1 0 100%!important;min-height:40px}
 #btnMic.listening{background:#ef4444;border-color:#dc2626;animation:micPulse .9s ease-in-out infinite}
 @keyframes micPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.15)}}
 /* أزرار الأدوات العائمة: مواضع منفصلة تمنع تراكبها */
