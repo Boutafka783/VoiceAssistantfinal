@@ -51,12 +51,13 @@ class ZvBridgeTest {
         "location.href='data:text/html,x'"
     )
 
-    private fun check(c: Class<out Activity>) {
+    private fun check(c: Class<out Activity>, csp: Boolean = true) {
         ActivityScenario.launch(c).use { s ->
             Thread.sleep(5000)
             assertEquals("bridge missing", "\"object\"", js(s, "typeof ZvWeb"))
             val page = js(s, "location.href")
-            for (a in attacks()) { js(s, a); Thread.sleep(1500) }
+            val ws = "new WebSocket('ws://127.0.0.1:${server.localPort}/x')"
+            for (a in attacks() + if (csp) listOf(ws) else emptyList()) { js(s, a); Thread.sleep(1500) }
             assertEquals("external content was requested", 0, hits.get())
             assertEquals("left the app page", page, js(s, "location.href"))
         }
@@ -74,6 +75,6 @@ class ZvBridgeTest {
     @Test fun mechanical() = check(MechSimulatorActivity::class.java)
     @Test fun architecture() = check(ArchitectureActivity::class.java)
     @Test fun flight() = check(FlightSimActivity::class.java)
-    @Test fun circuit() = check(CircuitSimulatorActivity::class.java)
+    @Test fun circuit() = check(CircuitSimulatorActivity::class.java, csp = false)
     @Test fun robot() = check(RobotStudioActivity::class.java)
 }
