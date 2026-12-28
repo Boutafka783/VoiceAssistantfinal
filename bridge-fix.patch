@@ -1,0 +1,112 @@
+diff -ru ../va/VoiceAssistantfinal-main/blueprint_patch.py ./blueprint_patch.py
+--- ../va/VoiceAssistantfinal-main/blueprint_patch.py	2026-12-28 16:36:59.000000000 +0100
++++ ./blueprint_patch.py	2026-12-28 16:45:38.638560599 +0100
+@@ -4305,7 +4305,7 @@
+         fun askAi(id: String, prompt: String) {
+             // The JavaScript bridge is callable by page scripts: reject malformed or oversized input.
+             if (id.isBlank() || id.length > 80) return
+-            if (prompt.isBlank() || prompt.length > 6000) {
++            if (prompt.isBlank() || prompt.length > 20000) {
+                 webView.post {
+                     if (webView.isAttachedToWindow) webView.evaluateJavascript(
+                         "window.onAiResult(${JSONObject.quote(id)}, false, ${JSONObject.quote("الطلب فارغ أو أطول من الحد المسموح.")});", null)
+diff -ru ../va/VoiceAssistantfinal-main/circuit_agent_patch.py ./circuit_agent_patch.py
+--- ../va/VoiceAssistantfinal-main/circuit_agent_patch.py	2026-12-28 16:36:59.000000000 +0100
++++ ./circuit_agent_patch.py	2026-12-28 16:45:38.643566108 +0100
+@@ -115,13 +115,14 @@
+   calcBtn.id = "btnCalcs"; calcBtn.className = "code"; calcBtn.textContent = t("حاسبات 🧮", "Calculators 🧮");
+   calcBtn.onclick = openCalcs; btn.parentNode.insertBefore(calcBtn, btn.nextSibling);
+   var searches = [];
+-  /* WEB BRIDGE V1: معلومات من الإنترنت كنص فقط */
++  /* ZV-WEB-BRIDGE: نفس الجسر ZvWeb المستعمل في بقية الورشات (موافقة المستخدم مرة لكل مهمة) */
++  var webTask = "", webSeq = 0;
+   function lookup(q) {
+     return new Promise(function (done) {
+-      if (!window.Android || !Android.webLookup) { done(""); return; }
+-      var id = "w" + Date.now(), timer = setTimeout(function () { done(""); }, 20000);
+-      window.onZvWeb = function (rid, text) { if (rid === id) { clearTimeout(timer); done(text); } };
+-      Android.webLookup(id, q);
++      if (!window.ZvWeb) { done(""); return; }
++      var id = "zvc" + (++webSeq), timer = setTimeout(function () { done(""); }, 90000);
++      window.onZvWebBridge = function (rid, text) { if (rid === id) { clearTimeout(timer); done(String(text || "")); } };
++      ZvWeb.search(webTask, id, q);
+     });
+   }
+   function words(text) {
+@@ -213,6 +214,7 @@
+     running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
+     var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [], web = [], looks = 0;
+     searches = [];
++    webTask = "~c" + Date.now();
+     try {
+       for (var round = 1; round <= MAX && !stop && !done; round++) {
+         setStatus("warn", t("الوكيل: الجولة ", "Agent: round ") + round + "/" + MAX);
+@@ -305,36 +307,6 @@
+     h = h[:i] + JS + h[i + 7:]
+ if 'mode != "agent_ops"' not in k:
+     k = swap(k, 'mode != "arduino_code") {', 'mode != "agent_ops" && mode != "arduino_code" && mode != "agent") {', "Kotlin askAi")
+-KT_WEB = r'''@JavascriptInterface
+-        fun webLookup(requestId: String, query: String) {
+-            runOnUiThread {
+-                val w = android.webkit.WebView(this@CircuitSimulatorActivity)
+-                w.settings.javaScriptEnabled = true
+-                w.settings.allowFileAccess = false
+-                w.settings.allowContentAccess = false
+-                var sent = false
+-                fun finishLookup(text: String) {
+-                    if (sent) return
+-                    sent = true
+-                    web?.evaluateJavascript("window.onZvWeb&&window.onZvWeb(" + JSONObject.quote(requestId) + "," + JSONObject.quote(text) + ")", null)
+-                    w.post { w.destroy() }
+-                }
+-                w.webViewClient = object : android.webkit.WebViewClient() {
+-                    override fun onPageFinished(view: android.webkit.WebView, url: String) {
+-                        view.evaluateJavascript("document.body?document.body.innerText.slice(0,1800):''") { r ->
+-                            finishLookup(try { org.json.JSONTokener(r).nextValue() as? String ?: "" } catch (e: Exception) { "" })
+-                        }
+-                    }
+-                }
+-                w.loadUrl("https://html.duckduckgo.com/html/?q=" + android.net.Uri.encode(query.take(100)))
+-                w.postDelayed({ finishLookup("") }, 18000)
+-            }
+-        }
+-
+-        '''
+-if "fun webLookup(" not in k:
+-    a = "@JavascriptInterface fun isArabic(): Boolean = arabic"
+-    k = swap(k, a, KT_WEB + a, "Kotlin webLookup")
+ for p, v in ((html, h), (kt, k)):
+     with open(p, "w", encoding="utf-8", newline="\n") as f: f.write(v)
+ print(">> AGENT V1 applied")
+diff -ru ../va/VoiceAssistantfinal-main/labs_agents_patch.py ./labs_agents_patch.py
+--- ../va/VoiceAssistantfinal-main/labs_agents_patch.py	2026-12-28 16:36:59.000000000 +0100
++++ ./labs_agents_patch.py	2026-12-28 16:45:38.641941570 +0100
+@@ -294,7 +294,7 @@
+   C.install({
+     title: function () { return L("وكيل مهندس الطيران", "Flight engineer agent"); },
+     hint: function () { return L("مثال: طائرة تدريب تطير 15 دقيقة بتيار آمن", "e.g. a trainer plane that flies 15 minutes within safe current"); },
+-    max: 5,
++    max: 5, maxPrompt: 19000,
+     transport: function (id, p) { Android.askAi(id, p); },
+     snapshot: function () { return JSON.stringify(vals()); },
+     restore: function (s) { setVals(JSON.parse(s)); },
+diff -ru ../va/VoiceAssistantfinal-main/web_bridge_patch.py ./web_bridge_patch.py
+--- ../va/VoiceAssistantfinal-main/web_bridge_patch.py	2026-12-28 16:36:59.000000000 +0100
++++ ./web_bridge_patch.py	2026-12-28 16:45:38.644729110 +0100
+@@ -1,6 +1,5 @@
+ #!/usr/bin/env python3
+-"""WEB BRIDGE V1: يربط وكلاء ورش الميكانيكا والعمارة والطيران والروبوت ببحث داخلي مخفي (قراءة فقط).
+-(ورشة الدوائر لها جسرها الخاص: webLookup في circuit_agent_patch.py).
++"""WEB BRIDGE V1: يربط وكلاء ورش الميكانيكا والعمارة والطيران والروبوت والدارات ببحث داخلي مخفي (قراءة فقط).
+ يُشغَّل آخراً بعد voice_agents_patch.py. آمن لإعادة التشغيل."""
+ import re, sys
+ from pathlib import Path
+@@ -85,7 +84,7 @@
+ '''
+ 
+ out = {}
+-for name in ("FlightSim", "MechSimulator", "Architecture", "RobotStudio"):
++for name in ("FlightSim", "MechSimulator", "Architecture", "RobotStudio", "CircuitSimulator"):
+     path = PKG / (name + "Activity.kt")
+     s = path.read_text(encoding="utf-8")
+     if "ZvWeb.attach" in s:

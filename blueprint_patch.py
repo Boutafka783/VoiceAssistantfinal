@@ -4305,7 +4305,7 @@ class FlightSimActivity : ComponentActivity() {
         fun askAi(id: String, prompt: String) {
             // The JavaScript bridge is callable by page scripts: reject malformed or oversized input.
             if (id.isBlank() || id.length > 80) return
-            if (prompt.isBlank() || prompt.length > 6000) {
+            if (prompt.isBlank() || prompt.length > 20000) {
                 webView.post {
                     if (webView.isAttachedToWindow) webView.evaluateJavascript(
                         "window.onAiResult(${JSONObject.quote(id)}, false, ${JSONObject.quote("الطلب فارغ أو أطول من الحد المسموح.")});", null)

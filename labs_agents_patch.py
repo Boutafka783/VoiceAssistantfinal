@@ -294,7 +294,7 @@ FLIGHT = r'''/* ZV-AGENT-FLIGHT V1 */
   C.install({
     title: function () { return L("وكيل مهندس الطيران", "Flight engineer agent"); },
     hint: function () { return L("مثال: طائرة تدريب تطير 15 دقيقة بتيار آمن", "e.g. a trainer plane that flies 15 minutes within safe current"); },
-    max: 5,
+    max: 5, maxPrompt: 19000,
     transport: function (id, p) { Android.askAi(id, p); },
     snapshot: function () { return JSON.stringify(vals()); },
     restore: function (s) { setVals(JSON.parse(s)); },

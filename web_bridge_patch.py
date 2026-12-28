@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""WEB BRIDGE V1: يربط وكلاء ورش الميكانيكا والعمارة والطيران والروبوت ببحث داخلي مخفي (قراءة فقط).
-(ورشة الدوائر لها جسرها الخاص: webLookup في circuit_agent_patch.py).
+"""WEB BRIDGE V1: يربط وكلاء ورش الميكانيكا والعمارة والطيران والروبوت والدارات ببحث داخلي مخفي (قراءة فقط).
 يُشغَّل آخراً بعد voice_agents_patch.py. آمن لإعادة التشغيل."""
 import re, sys
 from pathlib import Path
@@ -85,7 +84,7 @@ object ZvWeb {
 '''
 
 out = {}
-for name in ("FlightSim", "MechSimulator", "Architecture", "RobotStudio"):
+for name in ("FlightSim", "MechSimulator", "Architecture", "RobotStudio", "CircuitSimulator"):
     path = PKG / (name + "Activity.kt")
     s = path.read_text(encoding="utf-8")
     if "ZvWeb.attach" in s:

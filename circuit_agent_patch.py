@@ -115,13 +115,14 @@ JS = r'''<script>
   calcBtn.id = "btnCalcs"; calcBtn.className = "code"; calcBtn.textContent = t("حاسبات 🧮", "Calculators 🧮");
   calcBtn.onclick = openCalcs; btn.parentNode.insertBefore(calcBtn, btn.nextSibling);
   var searches = [];
-  /* WEB BRIDGE V1: معلومات من الإنترنت كنص فقط */
+  /* ZV-WEB-BRIDGE: نفس الجسر ZvWeb المستعمل في بقية الورشات (موافقة المستخدم مرة لكل مهمة) */
+  var webTask = "", webSeq = 0;
   function lookup(q) {
     return new Promise(function (done) {
-      if (!window.Android || !Android.webLookup) { done(""); return; }
-      var id = "w" + Date.now(), timer = setTimeout(function () { done(""); }, 20000);
-      window.onZvWeb = function (rid, text) { if (rid === id) { clearTimeout(timer); done(text); } };
-      Android.webLookup(id, q);
+      if (!window.ZvWeb) { done(""); return; }
+      var id = "zvc" + (++webSeq), timer = setTimeout(function () { done(""); }, 90000);
+      window.onZvWebBridge = function (rid, text) { if (rid === id) { clearTimeout(timer); done(String(text || "")); } };
+      ZvWeb.search(webTask, id, q);
     });
   }
   function words(text) {
@@ -213,6 +214,7 @@ JS = r'''<script>
     running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
     var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [], web = [], looks = 0;
     searches = [];
+    webTask = "~c" + Date.now();
     try {
       for (var round = 1; round <= MAX && !stop && !done; round++) {
         setStatus("warn", t("الوكيل: الجولة ", "Agent: round ") + round + "/" + MAX);
@@ -305,36 +307,6 @@ if "/* AGENT V1 */" not in h:
     h = h[:i] + JS + h[i + 7:]
 if 'mode != "agent_ops"' not in k:
     k = swap(k, 'mode != "arduino_code") {', 'mode != "agent_ops" && mode != "arduino_code" && mode != "agent") {', "Kotlin askAi")
-KT_WEB = r'''@JavascriptInterface
-        fun webLookup(requestId: String, query: String) {
-            runOnUiThread {
-                val w = android.webkit.WebView(this@CircuitSimulatorActivity)
-                w.settings.javaScriptEnabled = true
-                w.settings.allowFileAccess = false
-                w.settings.allowContentAccess = false
-                var sent = false
-                fun finishLookup(text: String) {
-                    if (sent) return
-                    sent = true
-                    web?.evaluateJavascript("window.onZvWeb&&window.onZvWeb(" + JSONObject.quote(requestId) + "," + JSONObject.quote(text) + ")", null)
-                    w.post { w.destroy() }
-                }
-                w.webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onPageFinished(view: android.webkit.WebView, url: String) {
-                        view.evaluateJavascript("document.body?document.body.innerText.slice(0,1800):''") { r ->
-                            finishLookup(try { org.json.JSONTokener(r).nextValue() as? String ?: "" } catch (e: Exception) { "" })
-                        }
-                    }
-                }
-                w.loadUrl("https://html.duckduckgo.com/html/?q=" + android.net.Uri.encode(query.take(100)))
-                w.postDelayed({ finishLookup("") }, 18000)
-            }
-        }
-
-        '''
-if "fun webLookup(" not in k:
-    a = "@JavascriptInterface fun isArabic(): Boolean = arabic"
-    k = swap(k, a, KT_WEB + a, "Kotlin webLookup")
 for p, v in ((html, h), (kt, k)):
     with open(p, "w", encoding="utf-8", newline="\n") as f: f.write(v)
 print(">> AGENT V1 applied")
