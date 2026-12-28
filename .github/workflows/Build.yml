@@ -1093,6 +1093,12 @@ jobs:
           python voice_agents_patch.py
           [ -f app/src/main/java/com/zevorix/assistant/ZvVoice.kt ] || { echo "❌ ERROR: ZvVoice.kt missing"; exit 1; }
 
+      - name: Apply Web Bridge patch (lab agents search the web)
+        run: |
+          [ -f web_bridge_patch.py ] || { echo "❌ ERROR: web_bridge_patch.py not found in repo root!"; exit 1; }
+          python web_bridge_patch.py
+          grep -q "ZV-WEB-BRIDGE" app/src/main/assets/mech_sim.html || { echo "❌ ERROR: web bridge missing in mech_sim.html"; exit 1; }
+
       - name: Google Play compliance pass (final)
         run: python setup.py --play-final .
 
