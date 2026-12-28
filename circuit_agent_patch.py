@@ -120,7 +120,7 @@ JS = r'''<script>
   function lookup(q) {
     return new Promise(function (done) {
       if (!window.ZvWeb) { done(""); return; }
-      var id = "zvc" + (++webSeq), timer = setTimeout(function () { done(""); }, 90000);
+      var id = "zvc" + (++webSeq), timer = setTimeout(function () { done(""); }, 180000);
       window.onZvWebBridge = function (rid, text) { if (rid === id) { clearTimeout(timer); done(String(text || "")); } };
       ZvWeb.search(webTask, id, q);
     });
@@ -232,7 +232,7 @@ JS = r'''<script>
         if (typeof obj.browse === "string" && obj.browse && looks < 3) {
           looks++;
           log.push(t("   🌐 بحث: ", "   🌐 Search: ") + obj.browse.slice(0, 100));
-          var found = await lookup(obj.browse.slice(0, 100));
+          var found = await lookup(obj.browse.slice(0, 500));
           web = web.concat([{ q: obj.browse.slice(0, 100), text: found.slice(0, 1800) || "no result" }]).slice(-2);
           continue;
         }
@@ -289,7 +289,7 @@ JS = r'''<script>
     document.body.appendChild(panel);
   }
   btn.onclick = function (e) {
-    if (running) { stop = true; return; }
+    if (running) { stop = true; if (window.ZvWeb && ZvWeb.cancel) ZvWeb.cancel(webTask); return; }
     /* الضغط الآلي (المساعد يكتب الهدف ثم يضغط) يبقى يعمل مباشرة كما كان */
     if (e && !e.isTrusted && document.getElementById("aiText").value.trim()) { run(); return; }
     openPanel();
