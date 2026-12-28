@@ -146,4 +146,9 @@ if "ZvPdf." not in w:
     TEST.parent.mkdir(parents=True, exist_ok=True)
     TEST.write_text(KTEST, encoding="utf-8", newline="\n")
     web.write_text(w, encoding="utf-8", newline="\n")
+# R8: the JPEG2000 decoder is optional in pdfbox-android (we only read text)
+rules = Path("proguard-rules.pro")
+r = rules.read_text(encoding="utf-8") if rules.exists() else ""
+if "com.gemalto.jp2" not in r:
+    rules.write_text(r + "\n-dontwarn com.gemalto.jp2.**\n", encoding="utf-8", newline="\n")
 print(">> PDF V1 applied")
