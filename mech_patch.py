@@ -4686,7 +4686,10 @@ canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
 #zxDock button{position:static!important;left:auto!important;right:auto!important;top:auto!important;bottom:auto!important;z-index:auto!important;visibility:visible!important;margin:0!important;padding:6px 9px!important;font-size:12px!important;border-radius:10px!important;box-shadow:none!important;width:auto}
 #zxDock #zx-str-box{position:static!important;left:auto!important;bottom:auto!important;z-index:auto!important;flex:1 1 100%;margin:0!important;visibility:visible!important}
 #zx-scope{right:8px!important;bottom:12px!important;z-index:39!important;max-width:42vw;height:auto}
-#zx-csv{right:12px!important;bottom:212px!important;z-index:39!important}
+#zx-csv{right:12px!important;z-index:39!important}
+/* شريط سفلي واحد: زر الوكيل والدردشة والرسوم بجانب أزرار الأوامر */
+#ai button{flex:1 1 auto;min-width:40px;min-height:40px;margin:0}
+#ai #zvAgentFab,#ai #zvChatFab,#ai #zx-scope-toggle{position:static!important;width:auto!important;height:auto!important;min-height:40px!important;padding:6px 8px!important;font-size:16px!important;border-radius:8px!important;box-shadow:none!important}
 @media(max-height:650px){.toolbar-container{max-height:16vh}#gearOpen,#mechProOpen,#zx-dyn,#mechAdvOpen,#zx-ch-open,#zx-str{padding:7px 9px!important;font-size:11px!important}}
 @media(max-width:420px){header h1{font-size:13px}header{gap:4px;padding:6px}#ai{padding:6px;gap:4px}}
 
@@ -10188,13 +10191,15 @@ MECH_DYN_BRIDGE_JS = r'''/* mech_dyn_bridge.js: يربط نواة mech_dynamics.
   }
   /* عند فتح لوحة الخصائص يرتفع الرسم فوقها حتى لا يغطي حقولها */
   function place() {
-    var pr = document.getElementById("props"), bottom = 68;
+    var ai = document.getElementById("ai"), base = 68;
+    if (ai && ai.getBoundingClientRect) { var a = ai.getBoundingClientRect(); if (a.height > 0) base = Math.round(window.innerHeight - a.top) + 8; }   // فوق شريط الأوامر
+    var pr = document.getElementById("props"), bottom = base;
     if (pr && pr.getBoundingClientRect) {
       var r = pr.getBoundingClientRect();
-      if (r.height > 0) bottom = Math.max(68, Math.min(window.innerHeight - r.top + 6, window.innerHeight - 194));
+      if (r.height > 0) bottom = Math.max(base, Math.min(window.innerHeight - r.top + 6, window.innerHeight - 194));
     }
     togBtn.style.setProperty("bottom", bottom + "px", "important");
-    var up = bottom + 36;   // الرسم والزر CSV فوق زر الإظهار/الإخفاء
+    var up = bottom;   // زر الإظهار/الإخفاء صار داخل الشريط السفلي
     cvs.style.setProperty("bottom", up + "px", "important");
     csvBtn.style.bottom = (up + 172) + "px";
   }
@@ -10227,7 +10232,7 @@ MECH_DYN_BRIDGE_JS = r'''/* mech_dyn_bridge.js: يربط نواة mech_dynamics.
   try { scopeOpen = localStorage.getItem("zxScopeOpen") !== "0"; } catch (e) {}
   togBtn.type = "button"; togBtn.id = "zx-scope-toggle";
   togBtn.style.cssText = "position:fixed;right:8px;bottom:68px;z-index:42;background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:16px;padding:6px 12px;font-size:12px;min-height:0;display:none";
-  function togLabel() { togBtn.textContent = scopeOpen ? L("📈 إخفاء الرسوم ▼", "📈 Hide graphs ▼") : L("📈 إظهار الرسوم ▲", "📈 Show graphs ▲"); }
+  function togLabel() { togBtn.textContent = scopeOpen ? "📈▼" : "📈▲"; togBtn.title = scopeOpen ? L("إخفاء الرسوم", "Hide graphs") : L("إظهار الرسوم", "Show graphs"); }
   togBtn.onclick = function () { scopeOpen = !scopeOpen; try { localStorage.setItem("zxScopeOpen", scopeOpen ? "1" : "0"); } catch (e) {} togLabel(); };
   togLabel(); document.body.appendChild(togBtn);
   cvs = document.createElement("canvas"); cvs.width = 260; cvs.height = 190; cvs.id = "zx-scope";
@@ -12506,13 +12511,23 @@ MECH_DOCK_JS = r'''/* mech_dock.js: يجمع أزرار الأدوات العا�
       if (el && el.parentNode !== d) d.appendChild(el);
     });
   }
+  /* الأزرار السفلية العائمة تنتقل إلى شريط الأوامر فلا تغطي بعضها ولا الرسم */
+  function bar() {
+    var host = document.getElementById("ai");
+    if (!host) return;
+    ["zvAgentFab", "zvChatFab", "zx-scope-toggle"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.parentNode !== host) host.appendChild(el);
+    });
+  }
+  function adoptAll() { adopt(); bar(); }
   function start() {
-    adopt();
+    adoptAll();
     if (window.MutationObserver) {
-      new MutationObserver(adopt).observe(document.body, { childList: true });
+      new MutationObserver(adoptAll).observe(document.body, { childList: true });
       new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
     }
-    setTimeout(adopt, 500); setTimeout(adopt, 2000);
+    setTimeout(adoptAll, 500); setTimeout(adoptAll, 2000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();
@@ -12525,7 +12540,7 @@ def install_mech_pro(html):
         print('   ! تعذر تثبيت مختبر PRO: مواضع HTML غير قياسية')
         return html
     html = html.replace('</head>', '<link rel="stylesheet" href="mech_pro.css">\n</head>')
-    ui_guard = "<script>(function(){function install(){var props=document.getElementById('props');if(!props)return;var ids=['zx-scope','zx-csv','zx-scope-toggle'];function sync(){var open=getComputedStyle(props).display!=='none';ids.forEach(function(id){var el=document.getElementById(id);if(el)el.style.setProperty('visibility',open?'hidden':'visible','important');});}if(window.MutationObserver)new MutationObserver(sync).observe(props,{attributes:true,attributeFilter:['style','class']});window.addEventListener('resize',sync,{passive:true});sync();}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();})();</script>"
+    ui_guard = "<script>(function(){function install(){var props=document.getElementById('props');if(!props)return;var ids=['zx-scope','zx-csv'];function sync(){var open=getComputedStyle(props).display!=='none';ids.forEach(function(id){var el=document.getElementById(id);if(el)el.style.setProperty('visibility',open?'hidden':'visible','important');});}if(window.MutationObserver)new MutationObserver(sync).observe(props,{attributes:true,attributeFilter:['style','class']});window.addEventListener('resize',sync,{passive:true});sync();}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',install,{once:true});else install();})();</script>"
     html = html.replace('</body>', '<script src="mech_pro.js"></script>\n' + ui_guard + '\n<script src="mech_link.js"></script>\n<script src="gears/gear_core.js"></script>\n<script src="mech_design.js"></script>\n<script src="mech_dock.js"></script>\n</body>')
     return html
 
