@@ -1112,6 +1112,16 @@ jobs:
           python web_import_patch.py
           grep -q "ZV-IMPORT V1" app/src/main/java/com/zevorix/assistant/ZvLibrary.kt || { echo "❌ ERROR: import missing"; exit 1; }
 
+      - name: Apply PDF reading patch
+        run: |
+          python web_pdf_patch.py
+          python web_pdf_patch.py
+
+      - name: Apply extra bridge features
+        run: |
+          python web_more_patch.py
+          python web_more_patch.py
+
       - name: WebView guard + policy tests
         run: |
           cat ZvPolicyTest.java ZvPolicy.java > /tmp/ZvRun.java
