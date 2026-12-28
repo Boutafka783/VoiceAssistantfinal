@@ -211,6 +211,7 @@ JS = r'''<script>
   async function run() {
     var goal = document.getElementById("aiText").value.trim();
     if (!goal) { setStatus("warn", t("اكتب الهدف أولاً.", "Write the goal first.")); return; }
+    document.getElementById("aiText").value = ""; /* أُرسل الهدف: أفرغ الخانة لرسالة جديدة */
     running = true; stop = false; label(); setBusy(true); btn.disabled = false; window.__zvTask = "~t" + Date.now() + "m" + MAX;
     var before = snapStr(), log = [t("الهدف: ", "Goal: ") + goal], readings = null, done = false, errors = [], web = [], looks = 0;
     searches = [];
