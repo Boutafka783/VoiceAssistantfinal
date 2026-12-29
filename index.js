@@ -10586,7 +10586,7 @@ app.post('/api/agent/step', async (req, res) => {
     if (step >= maxSteps) return res.json({ ok: true, type: 'final', text: '', limit: true });
     const lastStep = step === maxSteps - 1;
 
-    const WEB_AGENT_TOOLS = ['open_lab', 'web_search', 'search_info', 'generate_image'];
+    const WEB_AGENT_TOOLS = ['open_lab', 'lab_task', 'read_lab', 'web_search', 'search_info', 'generate_image', 'generate_video', 'generate_music'];
     const all = agentAllowedTools(licensed);
     const allowed = phone ? { open_app: AGENT_TOOLS.open_app, ...AGENT_PHONE_TOOLS }
         : body.web === true ? Object.fromEntries(WEB_AGENT_TOOLS.filter(k => all[k]).map(k => [k, all[k]])) : all;
