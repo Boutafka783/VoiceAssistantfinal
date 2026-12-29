@@ -928,6 +928,12 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
+      - name: Print SHA-1
+        run: keytool -list -v -keystore app/release.jks -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | grep -E "SHA1:|SHA256:"
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+
       - name: Fix Kotlin Nullability Errors
         run: |
           python -c "
