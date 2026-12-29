@@ -55,7 +55,7 @@ object PremiumMode {
     var showDashboard by mutableStateOf(false)
 
     val paid = listOf(AiProvider.OPENAI, AiProvider.CLAUDE, AiProvider.DEEPSEEK, AiProvider.GEMINI)
-    private val paidGemini = listOf("gemini-3.8-flash", "gemini-4-neon")
+    private val paidGemini = listOf("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon")
     fun modelsFor(p: AiProvider): List<String> =
         if (active && p == AiProvider.GEMINI) paidGemini else AiSettings.modelsFor(p)
     private fun isPaid(p: AiProvider) =
