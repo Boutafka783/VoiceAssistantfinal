@@ -101,12 +101,99 @@ module.exports = function registerLicenseRestore(app, d) {
             const lic = best((await tx.get(licenses().where('uid', '==', uid).limit(20))).docs);
             if (!lic) return { status: 404, body: { error: 'NO_LICENSE' } };
             const x = lic.data();
-            if (!allows(x, deviceId)) {
+            if (deviceId.startsWith('zvweb_')) {   // a browser is added next to the phone, never instead of it
+                let list = devicesOf(x);
+                if (!list.includes(deviceId)) {
+                    if (list.length >= MAX_DEVICES) {
+                        const old = list.find(id => id.startsWith('zvweb_') && id !== x.deviceId);
+                        if (!old) return { status: 409, body: { error: 'DEVICE_LIMIT' } };
+                        list = list.filter(id => id !== old);
+                    }
+                    tx.update(licenses().doc(lic.id), { authorizedDeviceIds: [...list, deviceId] });
+                }
+            } else if (!allows(x, deviceId)) {
                 if (x.movedAt && d.now() - x.movedAt < MOVE_COOLDOWN_MS) return { status: 429, body: { error: 'MOVED_RECENTLY' } };
                 const others = devicesOf(x).filter(id => id !== x.deviceId);
                 tx.update(licenses().doc(lic.id), { deviceId, authorizedDeviceIds: [deviceId, ...others], movedAt: d.now() });
             }
             return { status: 200, body: { licenseKey: lic.id, credits: x.credits || 0 } };
+        });
+        res.status(out.status).json(out.body);
+    });
+
+    // ACCOUNT_DELETE_V1: unlink every license from the account, drop its browsers, delete the sign-in user.
+    // The paid license itself stays on the phone.
+    route('/api/license/account-delete', async (req, res) => {
+        const uid = await account(req);
+        if (!uid) return res.status(401).json({ error: 'SIGN_IN_REQUIRED' });
+        await d.db().runTransaction(async tx => {
+            const found = await tx.get(licenses().where('uid', '==', uid).limit(100));
+            for (const x of found.docs) {
+                const kept = (x.data().authorizedDeviceIds || []).filter(id => !id.startsWith('zvweb_'));
+                tx.update(licenses().doc(x.id), { uid: null, authorizedDeviceIds: kept });
+            }
+        });
+        await d.deleteUser(uid);
+        res.json({ status: 'deleted' });
+    });
+
+    // MAPS_ACCOUNT_V1: Gradiometer keeps its yearly pass under an optional Google account.
+    const accounts = () => d.db().collection('map_accounts');
+    const subs = () => d.db().collection('map_subscriptions');
+    const links = () => d.db().collection('map_links');
+    route('/api/maps/account', async (req, res, deviceId) => {
+        if (!d.isGradiometerPackage(req.body.pkg) || deviceId.startsWith('grweb_')) return res.status(400).json({ error: 'Invalid request' });
+        const token = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+        let user = null;
+        try { user = token ? await d.verifyGradiometerToken(token) : null; } catch {}
+        // Anonymous users of the community feature are not accounts.
+        if (!user || !user.uid || !user.firebase || user.firebase.sign_in_provider !== 'google.com') return res.status(401).json({ error: 'SIGN_IN_REQUIRED' });
+
+        const out = await d.db().runTransaction(async tx => {
+            const ref = accounts().doc(user.uid);
+            const acc = await tx.get(ref);
+            const phoneId = acc.exists ? acc.data().phoneId : null;
+
+            if (req.body.action === 'unlink') {
+                if (!acc.exists) return { status: 200, body: { status: 'deleted' } };
+                const browsers = await tx.get(links().where('phoneId', '==', phoneId).limit(20));
+                for (const b of browsers.docs) tx.delete(links().doc(b.id));
+                tx.delete(ref);
+                return { status: 200, body: { status: 'deleted' } };
+            }
+
+            const owners = await tx.get(accounts().where('phoneId', '==', deviceId).limit(5));
+            if (owners.docs.some(x => x.id !== user.uid)) return { status: 409, body: { error: 'LINKED_TO_OTHER_ACCOUNT' } };
+            const mine = await tx.get(subs().doc(deviceId));
+            const mineUntil = mine.exists ? Number(mine.data().expiresAt) || 0 : 0;
+            const now = d.now();
+
+            if (!phoneId || phoneId === deviceId) {
+                if (!acc.exists) {
+                    if (!(mineUntil > now)) return { status: 404, body: { error: 'NO_SUBSCRIPTION' } };
+                    tx.set(ref, { phoneId: deviceId });
+                }
+                return { status: 200, body: { active: mineUntil > now, expiresAt: mineUntil } };
+            }
+
+            // New phone: move the pass (and its browsers) here.
+            const old = await tx.get(subs().doc(phoneId));
+            const oldUntil = old.exists ? Number(old.data().expiresAt) || 0 : 0;
+            if (!(oldUntil > now)) {
+                if (!(mineUntil > now)) return { status: 404, body: { error: 'NO_SUBSCRIPTION' } };
+                tx.set(ref, { phoneId: deviceId });
+                return { status: 200, body: { active: true, expiresAt: mineUntil } };
+            }
+            const movedAt = Number(acc.data().movedAt) || 0;
+            if (movedAt && now - movedAt < MOVE_COOLDOWN_MS) return { status: 429, body: { error: 'MOVED_RECENTLY' } };
+            const browsers = await tx.get(links().where('phoneId', '==', phoneId).limit(20));
+            // Both phones had paid time: keep the sum.
+            const until = mineUntil > now ? mineUntil + (oldUntil - now) : oldUntil;
+            tx.set(subs().doc(deviceId), { expiresAt: until }, { merge: true });
+            tx.delete(subs().doc(phoneId));
+            for (const b of browsers.docs) tx.update(links().doc(b.id), { phoneId: deviceId });
+            tx.set(ref, { phoneId: deviceId, movedAt: now });
+            return { status: 200, body: { active: true, expiresAt: until } };
         });
         res.status(out.status).json(out.body);
     });
