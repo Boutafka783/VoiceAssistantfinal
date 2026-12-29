@@ -45483,7 +45483,7 @@ _mon_replace(_MON_PICKER,
     '                            AiSettings.setModel(provider, name)\n'
     '                        }\n',
     '                        val isFreeChatModel = provider == AiProvider.GEMINI &&\n'
-    '                            name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")\n'
+    '                            name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")\n'
     '                        val choose = {\n'
     '                            if (PaymentConfigManager.isPaymentEnabled.value && !isFreeChatModel && !LicenseManager.isUnlocked()) {\n'
     '                                onRequestPayment()\n'
@@ -45533,7 +45533,7 @@ _mon_replace(_MON_SCREEN, 'ModelPickerSection(language)', 'ModelPickerSection(la
 _mon_replace(
     _MON_AI,
     '.put("fallback", AiSettings.fallbackEnabled())',
-    '.put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))',
+    '.put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))',
     expected=3
 )
 
@@ -45549,7 +45549,7 @@ _mon_gate_new = r'''    private fun ensureQuota(lang: AppLanguage, speak: Boolea
         val freeChat = cost != 2 &&
             com.zevorix.assistant.data.AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI &&
             com.zevorix.assistant.data.AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in
-                listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")
+                listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")
         val freeImage = cost == 2 &&
             com.zevorix.assistant.data.AiSettings.imageModel() in listOf("agents", "huggingface")
         if (freeChat || freeImage) return true
@@ -45677,7 +45677,7 @@ fun PaywallSheet(
         ) {
             Text("افتح جميع نماذج Zevorix AI", style = MaterialTheme.typography.titleLarge)
             Text(
-                "النماذج المدفوعة وتوليد صور Gemini والفيديو والموسيقى تتطلب اشتراكاً أو ترخيصاً دائماً. جميع نماذج Gemini مجانية ما عدا Gemini 4 Neon وCarbon وArgon، ونماذج Agents وHugging Face للصور مجانية.",
+                "النماذج المدفوعة وتوليد صور Gemini والفيديو والموسيقى تتطلب اشتراكاً أو ترخيصاً دائماً. جميع نماذج Gemini مجانية ما عدا Gemini 3.8 Flash وGemini 4 Hydrogen وNeon وCarbon وArgon، ونماذج Agents وHugging Face للصور مجانية.",
                 style = MaterialTheme.typography.bodyMedium
             )
             Button(onClick = onSubscribe, enabled = ready && !busy, modifier = Modifier.fillMaxWidth()) {
@@ -46518,7 +46518,7 @@ _mon_replace(_FS_SETTINGS,
     '                        "🔒 Live web search is available only with a free Gemini model selected."\n')
 
 # Attach the search flag to normal text chat requests only; never to file/image requests.
-_fs_fallback_line = '            .put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))\n'
+_fs_fallback_line = '            .put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))\n'
 _fs_system_line = '            .put("systemPrompt", systemPrompt(lang))\n'
 _fs_text = _mon_read(_FS_CHAT)
 # Add the web-search preference to normal text-chat requests; file/image requests remain excluded.
@@ -46558,23 +46558,23 @@ _mon_replace(_OR_DATA,
 # Mark the exact free-tier models. This keeps their selection outside NOWPayments.
 _orp = _mon_read(_OR_PICKER)
 _orp_old = ('                        val isFreeChatModel = provider == AiProvider.GEMINI &&\n'
-              '                            name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")\n')
+              '                            name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")\n')
 _orp_new = ('                        val isFreeChatModel =\n'
-              '                            (provider == AiProvider.GEMINI && name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")) ||\n'
+              '                            (provider == AiProvider.GEMINI && name in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")) ||\n'
               '                            (provider == AiProvider.OPENROUTER && name.endsWith(":free"))\n')
 if _orp.count(_orp_old) != 1:
     raise RuntimeError("OpenRouter picker: free model condition anchor missing")
 _orp = _orp.replace(_orp_old, _orp_new, 1)
 _orp = _orp.replace(
     '                                modifier = Modifier.weight(1f)\n                            )\n                        }\n',
-    '                                modifier = Modifier.weight(1f)\n                            )\n                            if (isFreeChatModel) Text("  " + language.tr("مجاني", "Free"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)\n                        }\n',
+    '                                modifier = Modifier.weight(1f)\n                            )\n                            if (isFreeChatModel) Text("  " + language.tr("مجاني", "Free"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)\n                            else Text("  " + language.tr("مدفوع", "Paid"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)\n                        }\n',
     1)
 _mon_write(_OR_PICKER, _orp)
 
 # Free models must never fall back to a paid provider, nor send an app-credit charge.
 _or_chat = _mon_read(_OR_CHAT)
-_or_fallback_old = '.put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))'
-_or_fallback_new = '.put("fallback", AiSettings.fallbackEnabled() && !((AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")) || (AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.OPENROUTER && AiSettings.model(com.zevorix.assistant.data.AiProvider.OPENROUTER).endsWith(":free"))))'
+_or_fallback_old = '.put("fallback", AiSettings.fallbackEnabled() && !(AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")))'
+_or_fallback_new = '.put("fallback", AiSettings.fallbackEnabled() && !((AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.GEMINI && AiSettings.model(com.zevorix.assistant.data.AiProvider.GEMINI) in listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking")) || (AiSettings.selectedProvider() == com.zevorix.assistant.data.AiProvider.OPENROUTER && AiSettings.model(com.zevorix.assistant.data.AiProvider.OPENROUTER).endsWith(":free"))))'
 if _or_chat.count(_or_fallback_old) != 3:
     raise RuntimeError("OpenRouter chat: expected three fallback expressions")
 _or_chat = _or_chat.replace(_or_fallback_old, _or_fallback_new)
@@ -46677,7 +46677,7 @@ _or_provider_order_new = '''    private fun providerOrder(): List<AiProvider> {
         val selectedModel = AiSettings.model(selected)
         val freeGeminiModels = setOf(
             "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.7-flash",
-            "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.8-live", "gemini-3.8-live-extended-thinking"
+            "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-live", "gemini-3.8-live-extended-thinking"
         )
         // Keep the manually selected provider first. For free-tier providers, fallback
         // is limited to other free-capable providers, never OpenAI/Claude/DeepSeek.
