@@ -1144,6 +1144,8 @@ const OTHER_PRICES = [
     [/^gpt-6(\.1)?-sol/, { in: 2, out: 10 }],
     [/^gpt-6.*astra/, { in: 10, out: 50 }],
     [/^gemini-4-neon/, { in: 3, out: 15 }],
+    [/^gemini-4-(carbon|argon)/, { in: 4, out: 20 }],
+    [/^gemini-4-hydrogen/, { in: 1.5, out: 7.5 }],
     [/^gemini-.*live/, { in: 0.75, out: 4.5 }],
     [/^gemini-3\.5-flash-lite/, { in: 0.30, out: 2.5 }],
     [/^gemini-3\.1-flash-lite/, { in: 0.25, out: 1.5 }],
@@ -1477,7 +1479,10 @@ const GEMINI_MODELS = [
     'gemini-3.8-flash',
     'gemini-3.8-live',
     'gemini-3.8-live-extended-thinking',
-    'gemini-4-neon'
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'gemini-4-argon'
 ];
 const OPENAI_MODELS = [
     'gpt-6-luna',
@@ -1567,11 +1572,13 @@ const PROVIDER_MODELS = { gemini: GEMINI_MODELS, openai: OPENAI_MODELS, claude: 
 
 // Paid-model gate. FREE_MODELS applies only to Gemini and is intersected with GEMINI_MODELS.
 // OpenRouter models are free only when explicitly suffixed :free.
-// Every Gemini model is free except gemini-3.8-flash and gemini-4-neon (paid: need a license + credits).
-// Override: FREE_MODELS="gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-live,gemini-3.8-live-extended-thinking"
+// Every Gemini model is free except gemini-4-neon, gemini-4-carbon and gemini-4-argon (paid: need a license + credits).
+// gemini-4-carbon / gemini-4-argon are served ONLY through the paid OpenRouter key, never the direct Gemini key.
+// Override: FREE_MODELS="gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking"
+const OR_ONLY_MODELS = new Set(['gemini-4-carbon', 'gemini-4-argon']);
 const FREE_MODELS = new Set(
-    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-live,gemini-3.8-live-extended-thinking')
-        .split(',').map(x => x.trim()).filter(x => x && GEMINI_MODELS.includes(x))
+    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking')
+        .split(',').map(x => x.trim()).filter(x => x && GEMINI_MODELS.includes(x) && !OR_ONLY_MODELS.has(x))
 );
 const isFreeModel = (provider, model) => {
     if (provider === 'gemini') return FREE_MODELS.has(model);
@@ -2214,7 +2221,7 @@ async function orVideoJob(body, submitTimeoutMs = 60_000, attempt = 0) {
 }
 
 async function callGemini(apiKey, model, messages, systemPrompt, attachments, signal, webSearch) {
-    if (OR_PAID && (orOnly() || (!webSearch && !FREE_MODELS.has(model)))) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal, webSearch);
+    if (OR_ONLY_MODELS.has(model) || (OR_PAID && (orOnly() || (!webSearch && !FREE_MODELS.has(model))))) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal, webSearch);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -2467,7 +2474,7 @@ async function callClaude(apiKey, model, messages, systemPrompt, attachments, si
 
 // --- Streaming generators ---
 async function* streamGemini(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (OR_PAID && (orOnly() || !apiKey || !FREE_MODELS.has(model))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (OR_ONLY_MODELS.has(model) || (OR_PAID && (orOnly() || !apiKey || !FREE_MODELS.has(model)))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
