@@ -31,6 +31,7 @@ AUTOSAVE = """
       refreshBuildUI();
     }
   }
+  window.ZVProject = { get: snapshot, set: function (s) { restore(JSON.parse(s)); return true; } };
   var last = '';
   try { var raw = localStorage.getItem(KEY); if (raw) restore(JSON.parse(raw)); } catch (e) { console.warn('restore', e); }
   function save() {
