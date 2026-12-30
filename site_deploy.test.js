@@ -39,6 +39,8 @@ function load(env) {
         app, crypto, RateLimiter, require,
         isValidDeviceId: id => typeof id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(id),
         isAcceptedKey: k => k === 'FREE_MODE' || k === 'GOODKEY',
+        isValidLicenseKey: k => k === 'GOODKEY',
+        dailyTrialGate: async () => async () => {},
         limitCheck: (l, k, d, ip) => l.check(k),
         deductCredits: async (k, d, cost, type) => { charges.push({ k, cost, type }); return k === 'FREE_MODE' ? { remaining: 0, jobId: null } : { remaining: 9, jobId: 'job1' }; },
         failJob: async (id, why) => { refunds.push({ id, why }); },
