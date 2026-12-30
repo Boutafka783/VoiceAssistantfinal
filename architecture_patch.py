@@ -1829,6 +1829,12 @@ function redraw(keepView){
 ['o-door','o-detail','o-furn','o-dims','o-north'].forEach(function(id){$(id).addEventListener('change',function(){redraw(true)})});
 
 var HK='arch_lab_history_v3';
+window.ZVProject={
+  get:function(){return plan?JSON.stringify({layout:plan.layout,type:plan.type}):null},
+  set:function(s){var d=JSON.parse(s);if(!d||!d.layout||!d.layout.rooms)return false;
+    var old=plan;try{plan={layout:d.layout,type:d.type};redraw()}catch(e){plan=old;redraw();return false}
+    saveHist(d.type,d.layout,d.type);setEdit(true);return true}
+};
 function loadHist(){try{return JSON.parse(localStorage.getItem(HK)||'[]')}catch(e){return []}}
 function saveHist(title,L,ty){
   try{

@@ -2301,19 +2301,29 @@ html[dir=ltr] #bar{inset:0 auto 0 0;background:linear-gradient(90deg,#35d0ff,#2e
   }
   function setMat(i0) { var f = FR[i0]; if (!f) return; FM.color.set(f[2]); FM.metalness = f[3]; FM.roughness = f[4]; FM.opacity = f[5]; frEls.forEach(function (e, k) { e.className = 'it' + (k === i0 ? ' on' : ''); }); }
   function switchFrame(f) { clearAll(); FRC = '_'; setFrame(f); $('mode').style.display = 'none'; }
+  function design() {
+    var mi0 = 0; frEls.forEach(function (e, k) { if (e.className.indexOf('on') >= 0) mi0 = k; });
+    return { v: 12, frame: FRC, mat: { i: mi0, c: FM.color.getHex(), m: FM.metalness, r: FM.roughness, o: FM.opacity }, parts: stack.map(function (id) { var p = S[id].pos; return [id, instV[id].id, [p.x, p.y, p.z]]; }), wires: wires.map(function (w) { return [w.a, w.b]; }) };
+  }
+  function applyDesign(d) {
+    switchFrame(d.frame); d.parts.forEach(function (p) { put(p[0], p[1], p[2]); }); (d.wires || []).forEach(function (w) { addWire(w[0], w[1]); });
+    if (d.mat) { setMat(d.mat.i); FM.color.setHex(d.mat.c); FM.metalness = d.mat.m; FM.roughness = d.mat.r; FM.opacity = d.mat.o; }
+    updateUI();
+  }
+  window.ZVProject = {
+    get: function () { return SLF[FRC] && stack.length ? JSON.stringify(design()) : null; },
+    set: function (s) { var d = JSON.parse(s); if (!d || !SLF[d.frame] || !Array.isArray(d.parts)) return false; applyDesign(d); return true; }
+  };
   $('bSave').addEventListener('click', function () {
     try {
-      var mi0 = 0; frEls.forEach(function (e, k) { if (e.className.indexOf('on') >= 0) mi0 = k; });
-      localStorage.setItem(SK, JSON.stringify({ v: 12, frame: FRC, mat: { i: mi0, c: FM.color.getHex(), m: FM.metalness, r: FM.roughness, o: FM.opacity }, parts: stack.map(function (id) { var p = S[id].pos; return [id, instV[id].id, [p.x, p.y, p.z]]; }), wires: wires.map(function (w) { return [w.a, w.b]; }) }));
+      localStorage.setItem(SK, JSON.stringify(design()));
       toast('💾 تم حفظ التصميم (' + stack.length + ' قطعة)');
     } catch (e) { toast('تعذّر الحفظ على هذا الجهاز'); }
   });
   $('bLoad').addEventListener('click', function () {
     var d; try { d = JSON.parse(localStorage.getItem(SK)); } catch (e) { d = null; }
     if (!d || !SLF[d.frame]) { toast('لا يوجد تصميم محفوظ'); return; }
-    switchFrame(d.frame); d.parts.forEach(function (p) { put(p[0], p[1], p[2]); }); (d.wires || []).forEach(function (w) { addWire(w[0], w[1]); });
-    if (d.mat) { setMat(d.mat.i); FM.color.setHex(d.mat.c); FM.metalness = d.mat.m; FM.roughness = d.mat.r; FM.opacity = d.mat.o; }
-    updateUI(); toast('📂 تم تحميل التصميم كما تركته (' + stack.length + ' قطعة)');
+    applyDesign(d); toast('📂 تم تحميل التصميم كما تركته (' + stack.length + ' قطعة)');
   });
   // ===== المساعد الذكي (محاكاة محلية بكلمات مفتاحية) =====
   // عند ربط الجسر: استدعِ window.Android.askAi ثم مرّر الرد إلى aiSpec/aiBuild

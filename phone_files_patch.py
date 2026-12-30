@@ -21,7 +21,8 @@ import java.io.File
 
 /** ZV-PHONE-FILES: only the app's own folder, so no storage permission is needed. */
 object PhoneFiles {
-    private val GET = mapOf("circuit" to "serialize()", "mech" to "JSON.stringify(serialize())", "flight" to "window.ZVProject.get()")
+    private val GET = mapOf("circuit" to "serialize()", "mech" to "JSON.stringify(serialize())", "flight" to "window.ZVProject.get()",
+        "arch" to "window.ZVProject.get()", "robot" to "window.ZVProject.get()")
     private fun setJs(lab: String, q: String) = when (lab) {
         "circuit" -> "(loadState(JSON.parse($q),false)!==false)&&(recompute(),scheduleSave(),true)"
         "mech" -> "loadScene(JSON.parse($q))!==false"
@@ -73,7 +74,7 @@ object PhoneFiles {
             "save_project" -> {
                 val get = GET[lab] ?: return fail("this lab cannot be saved yet")
                 val raw = LabStateRegistry.eval(lab, labs, "(function(){try{return $get}catch(e){return null}})()")
-                val state = raw?.let { JSONTokener(it).nextValue() as? String } ?: return fail("open the lab first (open_lab)")
+                val state = raw?.let { JSONTokener(it).nextValue() as? String } ?: return fail("open the lab first (open_lab), or there is no design yet")
                 ok("saved as " + write(c, "$name.$lab.zvproj", state))
             }
             "open_project" -> {
