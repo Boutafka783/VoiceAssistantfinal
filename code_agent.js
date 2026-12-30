@@ -81,14 +81,35 @@ async function exec(sbx, name, a) {
     return 'error: unknown tool';
 }
 
+// SANDBOX_BILLING_V1: the E2B time since the last charge is added to the model cost, so margin and carry apply to it too.
+// Without a reported model cost the time is left for the next step.
+function addSandboxCost(usage, ms, usdPerHour) {
+    if (typeof usage?.cost !== 'number') return { usage, billed: false };
+    return { usage: { ...usage, cost: usage.cost + Math.max(0, ms) / 3600000 * usdPerHour }, billed: true };
+}
+
 // ask(messages, tools) -> assistant message. charge() -> false when the points are gone.
 // history (from a run that stopped at the step limit) continues that conversation.
 async function runAgent({ sbx, task, ask, charge, maxSteps, log, history }) {
     const messages = history ? [...structuredClone(history), { role: 'user', content: CONTINUE }]
         : [{ role: 'system', content: SYSTEM }, { role: 'user', content: task }];
+    let charged = 0;
     for (let step = 0; step < maxSteps; step++) {
-        const { message, usage, generationId } = await ask(messages, TOOLS);
-        const paid = await charge(usage, generationId);
+        let message, paid;
+        try {
+            const r = await ask(messages, TOOLS);
+            message = r.message;
+            paid = await charge(r.usage, r.generationId);
+            charged++;
+        } catch (e) {
+            if (!charged) throw e;   // nothing was paid yet: a plain failure
+            // PARTIAL_SAVE_V1: paid work is never thrown away; the files are returned and the job can continue.
+            const points = /INSUFFICIENT_CREDITS/.test(e.message);
+            log(`stopped early: ${String(e.message).slice(0, 120)}`);
+            return { report: points ? 'نفدت النقاط. النتيجة جزئية، ويمكنك المتابعة بعد الشحن.'
+                : 'توقف الوكيل بسبب خطأ مؤقت. النتيجة جزئية، ويمكنك المتابعة.',
+            stopped: points ? 'points' : 'error', history: messages };
+        }
         messages.push(message);
         const calls = message.tool_calls || [];
         if (!calls.length) return { report: message.content || '', stopped: null };
@@ -102,6 +123,8 @@ async function runAgent({ sbx, task, ask, charge, maxSteps, log, history }) {
             } catch (e) { out = `error: ${e.message}`; }
             messages.push({ role: 'tool', tool_call_id: c.id, content: out });
         }
+        // POINTS_CAP_V1: stop after this step's paid edits are applied, so the history stays complete.
+        if (paid === 'cap') return { report: 'بلغت المهمة سقف النقاط. راجع النتيجة، ثم اضغط متابعة إن أردت.', stopped: 'cap', history: messages };
         trim(messages);
     }
     return { report: '', stopped: 'steps', history: messages };
@@ -111,12 +134,19 @@ function attach(app, d) {
     const multer = require('multer');   // loaded here so the tests need no packages
     const jobs = new Map();   // in memory: a server restart forgets running jobs
     const maxSteps = parseInt(process.env.CODE_AGENT_MAX_STEPS, 10) || 25;   // then the user presses "continue"
+    // POINTS_CAP_V1: cap per run (start or continue) and the balance needed to begin one.
+    const maxPoints = parseInt(process.env.CODE_AGENT_MAX_POINTS, 10) || 40;
+    const minPoints = parseInt(process.env.CODE_AGENT_MIN_POINTS, 10) || 5;
+    // 2 vCPU + 4 GiB at E2B's published per-second rates is about $0.17 an hour. Set 0 to stop charging it.
+    const rate = Number(process.env.CODE_AGENT_SANDBOX_USD_HOUR ?? 0.17);
+    const sandboxRate = Number.isFinite(rate) && rate >= 0 ? rate : 0.17;
+    const enough = lic => !!lic && lic.credits - lic.debt >= minPoints;
 
     async function license(key, deviceId) {
         if (!d.isValidLicenseKey(key) || !d.isValidDeviceId(deviceId)) return null;
         const doc = await d.db().collection('licenses').doc(key).get();
         const x = doc.exists ? doc.data() : null;
-        return x && require('./license_restore').allows(x, deviceId) ? { credits: x.credits || 0 } : null;
+        return x && require('./license_restore').allows(x, deviceId) ? { credits: x.credits || 0, debt: x.billingDebtPoints || 0 } : null;
     }
 
     const drop = files => Promise.all((files || []).map(f => fs.promises.rm(f.path, { force: true })));
@@ -130,7 +160,7 @@ function attach(app, d) {
             let limits = { fileSize: LEGACY_LIMIT, files: 1 };
             if (key || deviceId) {
                 const lic = await license(key, deviceId);
-                if (!lic || lic.credits <= 0) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
+                if (!enough(lic)) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
                 req.proven = key;
                 limits = {};
             }
@@ -148,6 +178,7 @@ function attach(app, d) {
         try {
             const { Sandbox } = require('e2b');
             const minutes = parseInt(process.env.CODE_AGENT_SANDBOX_MIN, 10) || 60;
+            let billedAt = Date.now();
             sbx = await Sandbox.create({ timeoutMs: minutes * 60000, allowInternetAccess: process.env.CODE_AGENT_INTERNET === '1' });
             await sbx.commands.run(`mkdir -p ${DIR}`);
             // multer 1.x reads UTF-8 names as latin1
@@ -177,11 +208,15 @@ function attach(app, d) {
                 const j = await r.json();
                 return { message: j.choices[0].message, usage: j.usage, generationId: j.id };
             };
+            const before = job.spent;
             const charge = async (usage, generationId) => {
+                const now = Date.now(), withSandbox = addSandboxCost(usage, now - billedAt, sandboxRate);
                 const r = await d.chargeAgentStep({ licenseKey: job.key, deviceId: job.deviceId, model,
-                    usage, generationId, prompt: task.slice(0, 200) });
+                    usage: withSandbox.usage, generationId, prompt: task.slice(0, 200) });
+                if (withSandbox.billed) billedAt = now;
                 job.spent += r.points;
-                return r.more;
+                if (!r.more) return false;
+                return job.spent - before >= maxPoints ? 'cap' : true;
             };
             const result = await d.withPaidKey(() => runAgent({ sbx, task, ask, charge, maxSteps,
                 history: resume ? job.history : null, log: l => job.log.push(l) }));
@@ -231,7 +266,8 @@ function attach(app, d) {
             if (!lic) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
             // Assumed per step (input, output tokens): small job 5 steps x (10k, 500); long job every step x (30k, 1500).
             const price = (steps, input, output) => d.usageCredits('claude-sonnet-5-5', { input_tokens: steps * input, output_tokens: steps * output });
-            res.json({ balance: lic.credits, low: price(Math.min(5, maxSteps), 10000, 500), high: price(maxSteps, 30000, 1500), steps: maxSteps });
+            res.json({ balance: lic.credits, low: Math.min(maxPoints, price(Math.min(5, maxSteps), 10000, 500)),
+                high: Math.min(maxPoints, price(maxSteps, 30000, 1500)), steps: maxSteps, cap: maxPoints, min: minPoints });
         } catch (e) { res.status(500).json({ error: 'Internal error' }); }
     });
 
@@ -242,7 +278,7 @@ function attach(app, d) {
             if (!req.files?.length || typeof task !== 'string' || !task.trim() || task.length > 8000
                 || (req.proven && req.proven !== licenseKey)) return res.status(400).json({ error: 'Invalid request' });
             const lic = await license(licenseKey, deviceId);
-            if (!lic || lic.credits <= 0) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
+            if (!enough(lic)) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
             if ([...jobs.values()].some(j => j.key === licenseKey && j.status === 'running')) return res.status(429).json({ error: 'JOB_RUNNING' });
             const job = { id: crypto.randomUUID(), key: licenseKey, deviceId, status: 'running', log: [], spent: 0, task };
             jobs.set(job.id, job);
@@ -268,7 +304,7 @@ function attach(app, d) {
             const j = own(req);
             if (!j) return res.status(404).json({ error: 'Not found' });
             const lic = await license(j.key, j.deviceId);
-            if (!lic || lic.credits <= 0) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
+            if (!enough(lic)) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
             // Checked and set with no await in between, so a double tap cannot start two runs.
             if ([...jobs.values()].some(x => x.key === j.key && x.status === 'running')) return res.status(429).json({ error: 'JOB_RUNNING' });
             if (j.status !== 'done' || !j.history) return res.status(409).json({ error: 'NOTHING_TO_CONTINUE' });
@@ -285,4 +321,4 @@ function attach(app, d) {
     });
 }
 
-module.exports = { attach, runAgent, safeNames };
+module.exports = { attach, runAgent, safeNames, addSandboxCost };
