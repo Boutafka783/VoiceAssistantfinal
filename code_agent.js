@@ -196,7 +196,7 @@ function attach(app, d) {
             setTimeout(() => {
                 jobs.delete(job.id);
                 if (job.file) fs.rm(job.file, { force: true }, () => {});
-            }, 30 * 60000).unref();
+            }, 24 * 60 * 60000).unref();
         }
     }
 

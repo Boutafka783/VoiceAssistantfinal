@@ -404,8 +404,10 @@ private fun start(context: Context, files: List<Uri>, task: String): String {
 internal class AgentResult(val report: String, val diff: String, val name: String, val bytes: ByteArray)
 
 // The chat screen uses the same agent: upload, follow, download.
-internal suspend fun runAgentJob(files: List<Pair<String, ByteArray>>, task: String, progress: (String) -> Unit): AgentResult {
-    val id = withContext(Dispatchers.IO) {
+internal class AgentGone(message: String) : Exception(message)
+
+internal suspend fun startAgentJob(files: List<Pair<String, ByteArray>>, task: String): String =
+    withContext(Dispatchers.IO) {
         val form = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("licenseKey", LicenseManager.getBackendKey())
             .addFormDataPart("deviceId", CreditsManager.currentDeviceId())
@@ -427,6 +429,8 @@ internal suspend fun runAgentJob(files: List<Pair<String, ByteArray>>, task: Str
             JSONObject(r.body?.string().orEmpty()).getString("id")
         }
     }
+
+internal suspend fun followAgentJob(id: String, progress: (String) -> Unit): AgentResult {
     var misses = 0
     while (true) {
         delay(3000)
@@ -435,7 +439,8 @@ internal suspend fun runAgentJob(files: List<Pair<String, ByteArray>>, task: Str
         }
         val json = reply?.takeIf { it.first == 200 }?.let { runCatching { JSONObject(it.second) }.getOrNull() }
         if (json == null) {
-            check(reply?.first != 404 && ++misses < 40) { "انقطع الاتصال بالمهمة" }
+            if (reply?.first == 404) throw AgentGone("انتهت صلاحية المهمة")
+            check(++misses < 40) { "انقطع الاتصال. أعد فتح التطبيق لاستعادة النتيجة" }
             continue
         }
         misses = 0
@@ -446,7 +451,7 @@ internal suspend fun runAgentJob(files: List<Pair<String, ByteArray>>, task: Str
             progress("الوكيل البرمجي يعمل... النقاط: $spent\n$last")
             continue
         }
-        check(json.optString("status") == "done") { "توقف الوكيل بسبب خطأ. النقاط المستهلكة: $spent" }
+        if (json.optString("status") != "done") throw AgentGone("توقف الوكيل بسبب خطأ. النقاط المستهلكة: $spent")
         val bytes = withContext(Dispatchers.IO) {
             http.newCall(owned("/$id/result")).execute().use { r ->
                 check(r.isSuccessful) { "تعذّر تنزيل النتيجة" }
@@ -619,28 +624,14 @@ ROUTE = r'''    private val agentVerbs = Regex(
         viewModelScope.launch {
             try {
                 val task = clean.ifEmpty { "اقرأ الملفات واشرح ما تفعله ومشاكلها الواضحة دون تعديل." }
-                val result = com.zevorix.assistant.runAgentJob(files, task) { repository.updateLastMessage(it) }
-                val app = getApplication<Application>()
-                val changed = files.size != 1 || !result.bytes.contentEquals(files[0].second)
-                var text = result.report
-                val blocks = ArrayList<CodeBlock>()
-                if (result.diff.isNotBlank()) blocks.add(CodeBlock("diff", result.diff))
-                if (changed) {
-                    val saved = withContext(Dispatchers.IO) {
-                        if (files.size == 1) com.zevorix.assistant.saveToDownloads(app, files[0].first + ".bak", files[0].second)
-                        com.zevorix.assistant.saveToDownloads(app, result.name, result.bytes)
-                    }
-                    text += "\n\nحُفظت النتيجة في: $saved"
-                    val content = if (files.size == 1 && result.name == files[0].first) decodeUtf8(result.bytes) else null
-                    if (content != null) {
-                        ai.workingFile = com.zevorix.assistant.data.WorkingFile(result.name, uri, content)
-                        _uiState.update { it.copy(workingFileName = result.name) }
-                        if (result.bytes.size <= 100_000) {
-                            blocks.add(CodeBlock("", content.trimEnd(), true, result.name, uri))
-                        }
-                    }
+                val id = com.zevorix.assistant.startAgentJob(files, task)
+                // Saved so the result can be picked up if the app is closed before the agent finishes.
+                val single = files.singleOrNull()
+                withContext(Dispatchers.IO) {
+                    if (single != null) agentOriginal().writeBytes(single.second)
+                    agentPrefs().edit().putString("id", id).putString("name", single?.first).putString("uri", uri).apply()
                 }
-                repository.updateLastMessage(text, blocks)
+                finishAgent(id, single, uri)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -650,6 +641,70 @@ ROUTE = r'''    private val agentVerbs = Regex(
             _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
         }
         return true
+    }
+
+    private fun agentPrefs() = getApplication<Application>().getSharedPreferences("chat_agent", 0)
+    private fun agentOriginal() = File(getApplication<Application>().filesDir, "chat_agent_original")
+
+    private fun clearAgentJob() {
+        agentPrefs().edit().clear().apply()
+        agentOriginal().delete()
+    }
+
+    private suspend fun finishAgent(id: String, single: Pair<String, ByteArray>?, uri: String?) {
+        val result = try {
+            com.zevorix.assistant.followAgentJob(id) { repository.updateLastMessage(it) }
+        } catch (e: com.zevorix.assistant.AgentGone) {
+            clearAgentJob()
+            throw e
+        }
+        val app = getApplication<Application>()
+        val changed = single == null || !result.bytes.contentEquals(single.second)
+        var text = result.report
+        val blocks = ArrayList<CodeBlock>()
+        if (result.diff.isNotBlank()) blocks.add(CodeBlock("diff", result.diff))
+        if (changed) {
+            val saved = withContext(Dispatchers.IO) {
+                if (single != null) com.zevorix.assistant.saveToDownloads(app, single.first + ".bak", single.second)
+                com.zevorix.assistant.saveToDownloads(app, result.name, result.bytes)
+            }
+            text += "\n\nحُفظت النتيجة في: $saved"
+            val content = if (single != null && result.name == single.first) decodeUtf8(result.bytes) else null
+            if (content != null) {
+                ai.workingFile = com.zevorix.assistant.data.WorkingFile(result.name, uri, content)
+                _uiState.update { it.copy(workingFileName = result.name) }
+                if (result.bytes.size <= 100_000) blocks.add(CodeBlock("", content.trimEnd(), true, result.name, uri))
+            }
+        }
+        repository.updateLastMessage(text, blocks)
+        clearAgentJob()
+    }
+
+    // Picks up a chat agent job that was still running when the app was closed.
+    init {
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(3000)
+            val id = agentPrefs().getString("id", null) ?: return@launch
+            var waited = 0
+            while (!com.zevorix.assistant.data.PremiumMode.active && waited++ < 30) kotlinx.coroutines.delay(1000)
+            if (!com.zevorix.assistant.data.PremiumMode.active || _uiState.value.status == AssistantStatus.PROCESSING) return@launch
+            _uiState.update { it.copy(status = AssistantStatus.PROCESSING, partialText = "") }
+            repository.addAssistantPlaceholder("أستعيد نتيجة الوكيل البرمجي...")
+            try {
+                val name = agentPrefs().getString("name", null)
+                val single = if (name != null && agentOriginal().exists()) {
+                    name to withContext(Dispatchers.IO) { agentOriginal().readBytes() }
+                } else {
+                    null
+                }
+                finishAgent(id, single, agentPrefs().getString("uri", null))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                repository.updateLastMessage(e.message ?: "تعذّر استعادة المهمة")
+            }
+            _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
+        }
     }
 
 '''
