@@ -54,6 +54,9 @@ jobs:
       - name: Unpack Zevorix bundle
         run: bash zevorix_bundle.sh
 
+      - name: Run server tests (site deploy, code agent, license restore)
+        run: timeout 180 node --test site_deploy.test.js code_agent.test.js license_restore.test.js
+
       # ── Server billing core: verify it is present and included in Docker image ──
       - name: Validate billing core (syntax + server wiring + Dockerfile)
         run: |
