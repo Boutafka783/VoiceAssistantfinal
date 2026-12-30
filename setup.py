@@ -50787,7 +50787,7 @@ object WhisperPrefs {
 
     fun isEnabled(context: Context): Boolean =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ENABLED, DEFAULT_ENABLED)
+            .getBoolean(KEY_ENABLED, DEFAULT_ENABLED || com.zevorix.assistant.data.LicenseManager.getBackendKey().isNotEmpty())
 
     fun setEnabled(context: Context, on: Boolean) {
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
