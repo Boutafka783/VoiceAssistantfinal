@@ -1257,6 +1257,11 @@ jobs:
           [ -f points_gate_patch.py ] || { echo "❌ ERROR: points_gate_patch.py not found in repo root!"; exit 1; }
           python points_gate_patch.py
 
+      - name: Recover lab replies + warn before leaving
+        run: |
+          [ -f pending_reply_patch.py ] || { echo "❌ ERROR: pending_reply_patch.py not found in repo root!"; exit 1; }
+          python pending_reply_patch.py
+
       - name: Payment guide + remove Google Play Billing (must be last)
         run: |
           [ -f payment_guide_patch.py ] || { echo "❌ ERROR: payment_guide_patch.py not found in repo root!"; exit 1; }
