@@ -401,7 +401,7 @@ private fun start(context: Context, files: List<Uri>, task: String): String {
     }
 }
 
-internal class AgentResult(val report: String, val diff: String, val name: String, val bytes: ByteArray)
+internal class AgentResult(val report: String, val diff: String, val name: String, val bytes: ByteArray, val canContinue: Boolean)
 
 // The chat screen uses the same agent: upload, follow, download.
 internal class AgentGone(message: String) : Exception(message)
@@ -429,6 +429,41 @@ internal suspend fun startAgentJob(files: List<Pair<String, ByteArray>>, task: S
             JSONObject(r.body?.string().orEmpty()).getString("id")
         }
     }
+
+// The text of the question asked before the agent spends points.
+internal suspend fun codeAgentEstimate(): String = withContext(Dispatchers.IO) {
+    runCatching {
+        val request = Request.Builder().url("${PremiumMode.server}/api/code-agent/estimate")
+            .header("x-license", LicenseManager.getBackendKey())
+            .header("x-device", CreditsManager.currentDeviceId()).build()
+        http.newCall(request).execute().use { r ->
+            check(r.isSuccessful)
+            val j = JSONObject(r.body?.string().orEmpty())
+            val balance = j.getInt("balance")
+            val high = j.getInt("high")
+            "رصيدك: $balance نقطة\nالتكلفة التقريبية: من ${j.getInt("low")} إلى $high نقطة (حتى ${j.getInt("steps")} خطوة).\n" +
+                (if (balance < high) "⚠ قد لا يكفي رصيدك لإكمال المهمة.\n" else "") +
+                "يُخصم حسب الاستهلاك الفعلي، وقد يزيد للمشاريع الضخمة. هل تبدأ؟"
+        }
+    }.getOrDefault("تعذّر عرض الرصيد والتكلفة الآن. هل تريد المتابعة؟")
+}
+
+// A job that stopped at the step limit goes on in the same conversation; follow it again with the same id.
+internal suspend fun continueAgentJob(id: String) {
+    withContext(Dispatchers.IO) {
+        val request = owned("/$id/continue").newBuilder().post(ByteArray(0).toRequestBody(null)).build()
+        http.newCall(request).execute().use { r ->
+            check(r.isSuccessful) {
+                when (r.code) {
+                    402 -> "لا توجد نقاط كافية"
+                    429 -> "لديك مهمة قيد التنفيذ"
+                    404, 409 -> "انتهت صلاحية المهمة، ابدأ مهمة جديدة"
+                    else -> "تعذّرت المتابعة (${r.code})"
+                }
+            }
+        }
+    }
+}
 
 internal suspend fun followAgentJob(id: String, progress: (String) -> Unit): AgentResult {
     var misses = 0
@@ -464,7 +499,7 @@ internal suspend fun followAgentJob(id: String, progress: (String) -> Unit): Age
             else -> "النقاط المستهلكة: $spent"
         }
         return AgentResult((json.optString("report") + "\n\n" + note).trim(), json.optString("diff"),
-            json.optString("name").ifEmpty { "project-updated.zip" }, bytes)
+            json.optString("name").ifEmpty { "project-updated.zip" }, bytes, json.optBoolean("canContinue"))
     }
 }
 
@@ -504,6 +539,13 @@ private fun CodeAgentScreen() {
     var log by remember { mutableStateOf("") }
     var report by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var canContinue by remember { mutableStateOf(false) }
+    var round by remember { mutableStateOf(0) }
+    var question by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    fun confirmFirst(action: () -> Unit) {
+        busy = true
+        scope.launch { question = codeAgentEstimate() to action }
+    }
 
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = it }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { target ->
@@ -521,7 +563,7 @@ private fun CodeAgentScreen() {
     }
 
     // Follow the job; leaving the screen and coming back resumes it.
-    LaunchedEffect(job) {
+    LaunchedEffect(job, round) {
         while (job.isNotEmpty()) {
             val reply = withContext(Dispatchers.IO) {
                 runCatching { http.newCall(owned("/$job")).execute().use { it.code to it.body?.string().orEmpty() } }.getOrNull()
@@ -536,6 +578,7 @@ private fun CodeAgentScreen() {
             resultName = json.optString("name").ifEmpty { "project-updated.zip" }
             val state = json.optString("status")
             val spent = json.optInt("spent")
+            canContinue = json.optBoolean("canContinue")
             status = when {
                 state == "running" -> "يعمل... النقاط المستهلكة: $spent"
                 state == "error" -> "توقف بسبب خطأ. النقاط المستهلكة: $spent"
@@ -552,6 +595,16 @@ private fun CodeAgentScreen() {
         Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        question?.let { (text, action) ->
+            val cancel = { question = null; busy = false }
+            AlertDialog(
+                onDismissRequest = cancel,
+                title = { Text("🪙 رصيدك قبل التنفيذ") },
+                text = { Text(text) },
+                confirmButton = { TextButton(onClick = { question = null; action() }) { Text("تشغيل") } },
+                dismissButton = { TextButton(onClick = cancel) { Text("إلغاء") } }
+            )
+        }
         Text("الوكيل البرمجي", style = MaterialTheme.typography.headlineSmall)
         Text("يُرسل مشروعك إلى خدمات خارجية لتنفيذ المهمة. لا تضع فيه كلمات سر أو مفاتيح.",
             style = MaterialTheme.typography.bodySmall)
@@ -564,17 +617,31 @@ private fun CodeAgentScreen() {
             label = { Text("ماذا تريد من الوكيل؟") }, minLines = 3, modifier = Modifier.fillMaxWidth())
         Button(
             enabled = !busy && files.isNotEmpty() && task.isNotBlank() && PremiumMode.active,
-            onClick = {
-                busy = true; log = ""; report = ""; status = "جارٍ الرفع..."
+            onClick = { confirmFirst {
+                log = ""; report = ""; status = "جارٍ الرفع..."; canContinue = false
                 scope.launch {
                     runCatching { withContext(Dispatchers.IO) { start(context, files, task) } }
                         .onSuccess { prefs.edit().putString("job", it).apply(); job = it }
                         .onFailure { status = it.message ?: "تعذّر بدء المهمة" }
                     busy = false
                 }
-            },
+            } },
             modifier = Modifier.fillMaxWidth()
         ) { Text("ابدأ العمل") }
+        if (job.isNotEmpty() && canContinue) {
+            Button(
+                enabled = !busy,
+                onClick = { confirmFirst {
+                    scope.launch {
+                        runCatching { continueAgentJob(job) }
+                            .onSuccess { canContinue = false; status = "يعمل..."; round++ }
+                            .onFailure { status = "بلغ حد الخطوات. " + (it.message ?: "تعذّرت المتابعة") }
+                        busy = false
+                    }
+                } },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("متابعة") }
+        }
         if (status.isNotEmpty()) Text(status, color = MaterialTheme.colorScheme.primary)
         if (log.isNotEmpty()) Text(log, style = MaterialTheme.typography.bodySmall)
         if (report.isNotEmpty()) Text(report)
@@ -598,6 +665,12 @@ ROUTE = r'''    private val agentVerbs = Regex(
 
     private fun agentRoute(clean: String, attachments: List<com.zevorix.assistant.data.AttachmentData>, lang: AppLanguage): Boolean {
         if (!com.zevorix.assistant.data.PremiumMode.active) return false
+        val stopped = agentPrefs().getString("continue_id", null)
+        if (stopped != null && attachments.isEmpty() &&
+            clean.trim().trimEnd('.', '!') in setOf("متابعة", "تابع", "أكمل", "اكمل", "continue")) {
+            continueAgent(stopped, clean)
+            return true
+        }
         val wantsEdit = agentVerbs.containsMatchIn(clean.replace(Regex("[\\u064B-\\u0652]"), ""))
         val media = attachments.any {
             it.mime.startsWith("image/") || it.mime.startsWith("video/") || it.mime.startsWith("audio/") || it.mime == "application/pdf"
@@ -623,13 +696,18 @@ ROUTE = r'''    private val agentVerbs = Regex(
         _uiState.update { it.copy(status = AssistantStatus.PROCESSING, partialText = "") }
         viewModelScope.launch {
             try {
+                if (!confirmCodeAgent()) {
+                    repository.updateLastMessage("تم الإلغاء. لم يُخصم شيء.")
+                    _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
+                    return@launch
+                }
                 val task = clean.ifEmpty { "اقرأ الملفات واشرح ما تفعله ومشاكلها الواضحة دون تعديل." }
                 val id = com.zevorix.assistant.startAgentJob(files, task)
                 // Saved so the result can be picked up if the app is closed before the agent finishes.
                 val single = files.singleOrNull()
                 withContext(Dispatchers.IO) {
                     if (single != null) agentOriginal().writeBytes(single.second)
-                    agentPrefs().edit().putString("id", id).putString("name", single?.first).putString("uri", uri).apply()
+                    agentPrefs().edit().remove("continue_id").putString("id", id).putString("name", single?.first).putString("uri", uri).apply()
                 }
                 finishAgent(id, single, uri)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -641,6 +719,15 @@ ROUTE = r'''    private val agentVerbs = Regex(
             _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
         }
         return true
+    }
+
+    // Same confirmation dialog as the app agent, with the balance and the estimate.
+    private suspend fun confirmCodeAgent(): Boolean {
+        val text = com.zevorix.assistant.codeAgentEstimate()
+        val answer = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        agentConfirmDeferred = answer
+        _uiState.update { it.copy(agentConfirm = text) }
+        return answer.await()
     }
 
     private fun agentPrefs() = getApplication<Application>().getSharedPreferences("chat_agent", 0)
@@ -676,8 +763,47 @@ ROUTE = r'''    private val agentVerbs = Regex(
                 if (result.bytes.size <= 100_000) blocks.add(CodeBlock("", content.trimEnd(), true, result.name, uri))
             }
         }
-        repository.updateLastMessage(text, blocks)
         clearAgentJob()
+        if (result.canContinue) {
+            text += "\n\nاكتب «متابعة» لإكمال المهمة."
+            val keep = single != null && result.name == single.first
+            withContext(Dispatchers.IO) { if (keep) agentOriginal().writeBytes(result.bytes) }
+            agentPrefs().edit().putString("continue_id", id)
+                .putString("continue_name", if (keep) result.name else null).putString("continue_uri", uri).apply()
+        }
+        repository.updateLastMessage(text, blocks)
+    }
+
+    private fun continueAgent(id: String, typed: String) {
+        repository.addUserMessage(typed)
+        repository.addAssistantPlaceholder("الوكيل البرمجي يتابع المهمة...")
+        _uiState.update { it.copy(status = AssistantStatus.PROCESSING, partialText = "") }
+        viewModelScope.launch {
+            try {
+                val name = agentPrefs().getString("continue_name", null)
+                val uri = agentPrefs().getString("continue_uri", null)
+                val single = if (name != null && agentOriginal().exists()) {
+                    name to withContext(Dispatchers.IO) { agentOriginal().readBytes() }
+                } else {
+                    null
+                }
+                if (!confirmCodeAgent()) {
+                    repository.updateLastMessage("تم الإلغاء. لم يُخصم شيء.")
+                    _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
+                    return@launch
+                }
+                com.zevorix.assistant.continueAgentJob(id)
+                // Same keys as a new job, so closing the app during the run can still recover the result.
+                agentPrefs().edit().remove("continue_id").putString("id", id).putString("name", name).putString("uri", uri).apply()
+                finishAgent(id, single, uri)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                repository.updateLastMessage(e.message ?: "تعذّرت المتابعة")
+            }
+            com.zevorix.assistant.data.PremiumMode.refresh()
+            _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
+        }
     }
 
     // Picks up a chat agent job that was still running when the app was closed.

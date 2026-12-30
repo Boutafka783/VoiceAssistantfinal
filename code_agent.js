@@ -45,13 +45,15 @@ const SYSTEM = 'You are a careful software engineer working on the user\'s proje
 const clip = s => (s.length > 12000 ? s.slice(0, 6000) + '\n[...]\n' + s.slice(-6000) : s);
 
 // Only the latest tool outputs stay in the model's context, so long jobs on big projects do not overflow it.
+// Old ones are removed in batches: changing an earlier message throws away the prompt cache from that point.
 function trim(messages) {
-    let seen = 0;
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const m = messages[i];
-        if (m.role === 'tool' && ++seen > 20 && m.content.length > 300) m.content = '[old output removed; run the command again if needed]';
-    }
+    const big = messages.filter(m => m.role === 'tool' && m.content.length > 300);
+    if (big.length <= 30) return;
+    for (const m of big.slice(0, -20)) m.content = '[old output removed; run the command again if needed]';
 }
+
+const CONTINUE = 'Continue the task from where you stopped. The sandbox is new: the project files are as you left them, ' +
+    'but installed packages and files outside the project are gone. Reply in the language of the original task.';
 
 async function exec(sbx, name, a) {
     if (name === 'run') {
@@ -80,8 +82,10 @@ async function exec(sbx, name, a) {
 }
 
 // ask(messages, tools) -> assistant message. charge() -> false when the points are gone.
-async function runAgent({ sbx, task, ask, charge, maxSteps, log }) {
-    const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: task }];
+// history (from a run that stopped at the step limit) continues that conversation.
+async function runAgent({ sbx, task, ask, charge, maxSteps, log, history }) {
+    const messages = history ? [...structuredClone(history), { role: 'user', content: CONTINUE }]
+        : [{ role: 'system', content: SYSTEM }, { role: 'user', content: task }];
     for (let step = 0; step < maxSteps; step++) {
         const { message, usage, generationId } = await ask(messages, TOOLS);
         const paid = await charge(usage, generationId);
@@ -100,13 +104,13 @@ async function runAgent({ sbx, task, ask, charge, maxSteps, log }) {
         }
         trim(messages);
     }
-    return { report: '', stopped: 'steps' };
+    return { report: '', stopped: 'steps', history: messages };
 }
 
 function attach(app, d) {
     const multer = require('multer');   // loaded here so the tests need no packages
     const jobs = new Map();   // in memory: a server restart forgets running jobs
-    const maxSteps = parseInt(process.env.CODE_AGENT_MAX_STEPS, 10) || Infinity;   // licensed only: stops when points run out
+    const maxSteps = parseInt(process.env.CODE_AGENT_MAX_STEPS, 10) || 25;   // then the user presses "continue"
 
     async function license(key, deviceId) {
         if (!d.isValidLicenseKey(key) || !d.isValidDeviceId(deviceId)) return null;
@@ -137,31 +141,38 @@ function attach(app, d) {
         } catch (e) { res.status(500).json({ error: 'Internal error' }); }
     }
 
-    async function work(job, files, task) {
+    // resume = true: start from the previous result and conversation instead of an upload.
+    async function work(job, files, task, resume) {
         let sbx;
+        clearTimeout(job.timer);
         try {
             const { Sandbox } = require('e2b');
             const minutes = parseInt(process.env.CODE_AGENT_SANDBOX_MIN, 10) || 60;
             sbx = await Sandbox.create({ timeoutMs: minutes * 60000, allowInternetAccess: process.env.CODE_AGENT_INTERNET === '1' });
             await sbx.commands.run(`mkdir -p ${DIR}`);
             // multer 1.x reads UTF-8 names as latin1
-            const names = safeNames(files.map(f => Buffer.from(f.originalname, 'latin1').toString('utf8')));
+            const names = resume ? [job.name] : safeNames(files.map(f => Buffer.from(f.originalname, 'latin1').toString('utf8')));
+            if (resume) files = [{ path: job.file }];
             for (let i = 0; i < files.length; i++) {
                 const remote = `/home/user/upload_${i}`;
                 await sbx.files.write(remote, await fs.openAsBlob(files[i].path), NO_TIMEOUT);
-                await sbx.commands.run(names[i].toLowerCase().endsWith('.zip')
+                await sbx.commands.run(names[i].toLowerCase().endsWith('.zip') && !(resume && job.single)
                     ? `python3 -m zipfile -e ${remote} ${DIR} && rm ${remote}`
                     : `mv ${remote} ${quote(`${DIR}/${names[i]}`)}`, { timeoutMs: 0 });
             }
-            await drop(files);
+            if (!resume) {
+                await drop(files);
+                job.single = files.length === 1 && !names[0].toLowerCase().endsWith('.zip') ? names[0] : null;
+            }
             await sbx.commands.run(`cp -r ${DIR} /home/user/orig`, { timeoutMs: 0 });
-            const single = files.length === 1 && !names[0].toLowerCase().endsWith('.zip') ? names[0] : null;
+            const single = job.single;
             const model = await d.modelId('claude', 'claude-sonnet-5-5');
             const ask = async (messages, tools) => {
                 const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
                     method: 'POST', signal: AbortSignal.timeout(300000),
                     headers: { Authorization: `Bearer ${d.orKey()}`, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ model, messages, tools, max_tokens: 16000 }) });
+                    // Prompt cache: every step resends the whole conversation, so the repeated part is billed at the read price.
+                    body: JSON.stringify({ model, messages, tools, max_tokens: 16000, cache_control: { type: 'ephemeral' } }) });
                 if (!r.ok) throw new Error(`model ${r.status}`);
                 const j = await r.json();
                 return { message: j.choices[0].message, usage: j.usage, generationId: j.id };
@@ -172,9 +183,10 @@ function attach(app, d) {
                 job.spent += r.points;
                 return r.more;
             };
-            const result = await d.withPaidKey(() => runAgent({ sbx, task, ask, charge, maxSteps, log: l => job.log.push(l) }));
+            const result = await d.withPaidKey(() => runAgent({ sbx, task, ask, charge, maxSteps,
+                history: resume ? job.history : null, log: l => job.log.push(l) }));
             // The changed parts only, for showing inside the chat.
-            job.diff = (await sbx.commands.run('cd /home/user && diff -ruN -x __pycache__ orig project | head -c 20000', { timeoutMs: 0 })).stdout;
+            const diff = (await sbx.commands.run('cd /home/user && diff -ruN -x __pycache__ orig project | head -c 20000', { timeoutMs: 0 })).stdout;
             // One plain file in, the same single file out; anything more comes back as a ZIP.
             let out = '/home/user/out.zip', name = 'project-updated.zip';
             if (single) {
@@ -184,19 +196,23 @@ function attach(app, d) {
             if (out.endsWith('/out.zip')) await sbx.commands.run(`cd ${DIR} && python3 -m zipfile -c ${out} .`, { timeoutMs: 0 });
             const file = path.join(os.tmpdir(), `zv-agent-${job.id}`);
             const stream = await sbx.files.read(out, { format: 'stream', ...NO_TIMEOUT });
-            await pipeline(Readable.fromWeb(stream), fs.createWriteStream(file));
-            Object.assign(job, { file, name });
-            Object.assign(job, result, { status: 'done' });
+            await pipeline(Readable.fromWeb(stream), fs.createWriteStream(`${file}.new`));
+            await fs.promises.rename(`${file}.new`, file);
+            Object.assign(job, { file, name, diff: (resume ? (job.diff || '') + diff : diff).slice(0, 20000) });
+            Object.assign(job, { history: null }, result, { status: 'done' });
         } catch (e) {
             console.warn('[code-agent]', e.message);
-            job.status = 'error';
+            // A failed continuation keeps the earlier result and can be tried again.
+            if (resume) Object.assign(job, { status: 'done', stopped: 'steps', report: 'تعذّرت المتابعة، والنتيجة السابقة محفوظة.' });
+            else job.status = 'error';
         } finally {
             if (sbx) await sbx.kill().catch(() => {});
-            await drop(files);
-            setTimeout(() => {
+            if (!resume) await drop(files);   // on resume the only "file" is the stored result
+            job.timer = setTimeout(() => {
                 jobs.delete(job.id);
                 if (job.file) fs.rm(job.file, { force: true }, () => {});
-            }, 24 * 60 * 60000).unref();
+            }, 24 * 60 * 60000);
+            job.timer.unref();
         }
     }
 
@@ -208,6 +224,17 @@ function attach(app, d) {
         res.sendStatus(204);
     });
 
+    // Shown before a run or a continuation: the balance and a rough range. The real charge follows actual usage.
+    app.get('/api/code-agent/estimate', async (req, res) => {
+        try {
+            const lic = await license(req.get('x-license'), req.get('x-device'));
+            if (!lic) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
+            // Assumed per step (input, output tokens): small job 5 steps x (10k, 500); long job every step x (30k, 1500).
+            const price = (steps, input, output) => d.usageCredits('claude-sonnet-5-5', { input_tokens: steps * input, output_tokens: steps * output });
+            res.json({ balance: lic.credits, low: price(Math.min(5, maxSteps), 10000, 500), high: price(maxSteps, 30000, 1500), steps: maxSteps });
+        } catch (e) { res.status(500).json({ error: 'Internal error' }); }
+    });
+
     app.post('/api/code-agent/jobs', receive, async (req, res) => {
         let handed = false;
         try {
@@ -217,7 +244,7 @@ function attach(app, d) {
             const lic = await license(licenseKey, deviceId);
             if (!lic || lic.credits <= 0) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
             if ([...jobs.values()].some(j => j.key === licenseKey && j.status === 'running')) return res.status(429).json({ error: 'JOB_RUNNING' });
-            const job = { id: crypto.randomUUID(), key: licenseKey, deviceId, status: 'running', log: [], spent: 0 };
+            const job = { id: crypto.randomUUID(), key: licenseKey, deviceId, status: 'running', log: [], spent: 0, task };
             jobs.set(job.id, job);
             handed = true;
             work(job, req.files, task);
@@ -233,7 +260,22 @@ function attach(app, d) {
     app.get('/api/code-agent/jobs/:id', (req, res) => {
         const j = own(req);
         if (!j) return res.status(404).json({ error: 'Not found' });
-        res.json({ status: j.status, log: j.log.slice(-20), spent: j.spent, report: j.report || '', stopped: j.stopped || null, name: j.name || '', diff: j.diff || '' });
+        res.json({ status: j.status, log: j.log.slice(-20), spent: j.spent, report: j.report || '', stopped: j.stopped || null, name: j.name || '', diff: j.diff || '',
+            canContinue: j.status === 'done' && !!j.history });
+    });
+    app.post('/api/code-agent/jobs/:id/continue', async (req, res) => {
+        try {
+            const j = own(req);
+            if (!j) return res.status(404).json({ error: 'Not found' });
+            const lic = await license(j.key, j.deviceId);
+            if (!lic || lic.credits <= 0) return res.status(402).json({ error: 'PAYMENT_REQUIRED' });
+            // Checked and set with no await in between, so a double tap cannot start two runs.
+            if ([...jobs.values()].some(x => x.key === j.key && x.status === 'running')) return res.status(429).json({ error: 'JOB_RUNNING' });
+            if (j.status !== 'done' || !j.history) return res.status(409).json({ error: 'NOTHING_TO_CONTINUE' });
+            Object.assign(j, { status: 'running', stopped: null, report: '' });
+            work(j, [], j.task, true);
+            res.json({ id: j.id });
+        } catch (e) { res.status(500).json({ error: 'Internal error' }); }
     });
     app.get('/api/code-agent/jobs/:id/result', (req, res) => {
         const j = own(req);
