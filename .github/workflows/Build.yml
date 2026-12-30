@@ -548,6 +548,9 @@ jobs:
           python arch_stl_patch.py
           grep -q "ZV-ARCH-STL V1" app/src/main/assets/architecture_lab.js || { echo "❌ ERROR: architecture STL parts missing"; exit 1; }
 
+      - name: Flight lab coaxial rotors + design autosave
+        run: python flight_coax_autosave_patch.py
+
       - name: Apply WebView Encryption patch
         run: |
           python csp_patch.py
