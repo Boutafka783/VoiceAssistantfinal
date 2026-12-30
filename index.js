@@ -11142,6 +11142,8 @@ const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 Trust proxy: enabled (req.ip is real client IP)`);
     console.log('💳 Zevorix payments: fixed (no Firebase switch) — free: Gemini 3.1/3.5 chat + web search + link browsing + Agnes/HF images; paid: other models, Gemini images, video, music');
 });
+// CODE_AGENT: Node cuts any request after 5 minutes by default, too short for a big upload on mobile data.
+httpServer.requestTimeout = 60 * 60000;
 
 // Live voice: relay used by the app (/api/live). Replaces the old attachLiveVoice (/api/ai/live).
 try {

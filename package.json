@@ -9,7 +9,7 @@
     "check": "node --check index.js && node --check repo_agent.js && node --check code_agent.js && node --check billing_core.js"
   },
   "engines": {
-    "node": ">=18.17"
+    "node": ">=20"
   },
   "dependencies": {
     "@sendgrid/mail": "^8.1.0",

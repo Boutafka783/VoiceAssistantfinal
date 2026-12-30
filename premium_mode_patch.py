@@ -350,6 +350,8 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
 import org.json.JSONObject
 
 private val http = OkHttpClient.Builder()
@@ -362,36 +364,119 @@ private fun owned(path: String) = Request.Builder().url(url(path))
     .header("x-license", LicenseManager.getBackendKey())
     .header("x-device", CreditsManager.currentDeviceId()).build()
 
-private fun start(context: Context, project: Uri, task: String): String {
-    val bytes = context.contentResolver.openInputStream(project)!!.use { input ->
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(65536)
-        while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            out.write(buffer, 0, n)
-            require(out.size() <= 20 * 1024 * 1024) { "الملف أكبر من 20 ميغابايت" }
-        }
-        out.toByteArray()
+private fun displayName(context: Context, uri: Uri): String =
+    context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
+
+// Streams straight from storage, so the file size is not limited by the phone's memory.
+private fun fileBody(context: Context, uri: Uri) = object : RequestBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+    override fun writeTo(sink: BufferedSink) {
+        context.contentResolver.openInputStream(uri)!!.use { sink.writeAll(it.source()) }
     }
-    val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+}
+
+private fun start(context: Context, files: List<Uri>, task: String): String {
+    val form = MultipartBody.Builder().setType(MultipartBody.FORM)
         .addFormDataPart("licenseKey", LicenseManager.getBackendKey())
         .addFormDataPart("deviceId", CreditsManager.currentDeviceId())
         .addFormDataPart("task", task)
-        .addFormDataPart("project", "project.zip", bytes.toRequestBody("application/zip".toMediaType()))
-        .build()
-    return http.newCall(Request.Builder().url(url("")).post(body).build()).execute().use { r ->
+    files.forEach { form.addFormDataPart("project", displayName(context, it), fileBody(context, it)) }
+    val body = form.build()
+    val request = Request.Builder().url(url("")).post(body)
+        .header("x-license", LicenseManager.getBackendKey())
+        .header("x-device", CreditsManager.currentDeviceId()).build()
+    return http.newCall(request).execute().use { r ->
         val text = r.body?.string().orEmpty()
         check(r.isSuccessful) {
             when (r.code) {
                 402 -> "لا توجد نقاط كافية"
                 429 -> "لديك مهمة قيد التنفيذ"
+                413 -> "الملف أكبر من حد الخادم"
                 503 -> "الوكيل غير مفعّل في الخادم"
                 else -> "تعذّر بدء المهمة (${r.code})"
             }
         }
         JSONObject(text).getString("id")
     }
+}
+
+internal class AgentResult(val report: String, val diff: String, val name: String, val bytes: ByteArray)
+
+// The chat screen uses the same agent: upload, follow, download.
+internal suspend fun runAgentJob(files: List<Pair<String, ByteArray>>, task: String, progress: (String) -> Unit): AgentResult {
+    val id = withContext(Dispatchers.IO) {
+        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("licenseKey", LicenseManager.getBackendKey())
+            .addFormDataPart("deviceId", CreditsManager.currentDeviceId())
+            .addFormDataPart("task", task.take(8000))
+        files.forEach { (name, bytes) ->
+            form.addFormDataPart("project", name, bytes.toRequestBody("application/octet-stream".toMediaType()))
+        }
+        val request = Request.Builder().url(url("")).post(form.build())
+            .header("x-license", LicenseManager.getBackendKey())
+            .header("x-device", CreditsManager.currentDeviceId()).build()
+        http.newCall(request).execute().use { r ->
+            check(r.isSuccessful) {
+                when (r.code) {
+                    402 -> "لا توجد نقاط كافية"
+                    429 -> "لديك مهمة قيد التنفيذ"
+                    else -> "تعذّر بدء الوكيل (${r.code})"
+                }
+            }
+            JSONObject(r.body?.string().orEmpty()).getString("id")
+        }
+    }
+    var misses = 0
+    while (true) {
+        delay(3000)
+        val reply = withContext(Dispatchers.IO) {
+            runCatching { http.newCall(owned("/$id")).execute().use { it.code to it.body?.string().orEmpty() } }.getOrNull()
+        }
+        val json = reply?.takeIf { it.first == 200 }?.let { runCatching { JSONObject(it.second) }.getOrNull() }
+        if (json == null) {
+            check(reply?.first != 404 && ++misses < 40) { "انقطع الاتصال بالمهمة" }
+            continue
+        }
+        misses = 0
+        val spent = json.optInt("spent")
+        if (json.optString("status") == "running") {
+            val lines = json.optJSONArray("log")
+            val last = if (lines == null || lines.length() == 0) "" else lines.getString(lines.length() - 1)
+            progress("الوكيل البرمجي يعمل... النقاط: $spent\n$last")
+            continue
+        }
+        check(json.optString("status") == "done") { "توقف الوكيل بسبب خطأ. النقاط المستهلكة: $spent" }
+        val bytes = withContext(Dispatchers.IO) {
+            http.newCall(owned("/$id/result")).execute().use { r ->
+                check(r.isSuccessful) { "تعذّر تنزيل النتيجة" }
+                r.body!!.bytes()
+            }
+        }
+        val note = when (json.optString("stopped")) {
+            "points" -> "توقف لنفاد النقاط، والنتيجة قد تكون ناقصة."
+            "steps" -> "بلغ حد الخطوات، والنتيجة قد تكون ناقصة."
+            else -> "النقاط المستهلكة: $spent"
+        }
+        return AgentResult((json.optString("report") + "\n\n" + note).trim(), json.optString("diff"),
+            json.optString("name").ifEmpty { "project-updated.zip" }, bytes)
+    }
+}
+
+internal fun saveToDownloads(context: Context, name: String, bytes: ByteArray): String {
+    if (android.os.Build.VERSION.SDK_INT >= 29) {
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/Zevorix")
+        }
+        val target = context.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+        context.contentResolver.openOutputStream(target)!!.use { it.write(bytes) }
+        return "Download/Zevorix/$name"
+    }
+    val file = java.io.File(context.getExternalFilesDir(null), name)
+    file.writeBytes(bytes)
+    return file.absolutePath
 }
 
 class CodeAgentActivity : ComponentActivity() {
@@ -406,7 +491,8 @@ private fun CodeAgentScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("code_agent", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
-    var project by remember { mutableStateOf<Uri?>(null) }
+    var files by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var resultName by remember { mutableStateOf("project-updated.zip") }
     var task by remember { mutableStateOf("") }
     var job by remember { mutableStateOf(prefs.getString("job", "").orEmpty()) }
     var status by remember { mutableStateOf("") }
@@ -414,8 +500,8 @@ private fun CodeAgentScreen() {
     var report by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { project = it }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { target ->
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = it }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { target ->
         if (target != null) scope.launch {
             status = runCatching {
                 withContext(Dispatchers.IO) {
@@ -424,7 +510,7 @@ private fun CodeAgentScreen() {
                         context.contentResolver.openOutputStream(target)!!.use { out -> r.body!!.byteStream().copyTo(out) }
                     }
                 }
-                "حُفظ المشروع"
+                "حُفظ الملف"
             }.getOrDefault("تعذّر التنزيل")
         }
     }
@@ -442,6 +528,7 @@ private fun CodeAgentScreen() {
             val lines = json.optJSONArray("log")
             log = if (lines == null) "" else (0 until lines.length()).joinToString("\n") { lines.getString(it) }
             report = json.optString("report")
+            resultName = json.optString("name").ifEmpty { "project-updated.zip" }
             val state = json.optString("status")
             val spent = json.optInt("spent")
             status = when {
@@ -463,17 +550,19 @@ private fun CodeAgentScreen() {
         Text("الوكيل البرمجي", style = MaterialTheme.typography.headlineSmall)
         Text("يُرسل مشروعك إلى خدمات خارجية لتنفيذ المهمة. لا تضع فيه كلمات سر أو مفاتيح.",
             style = MaterialTheme.typography.bodySmall)
-        OutlinedButton(onClick = { pick.launch(arrayOf("application/zip", "application/x-zip-compressed")) }) {
-            Text(if (project == null) "اختر المشروع (ZIP)" else "تم اختيار المشروع ✓")
+        OutlinedButton(onClick = { pick.launch(arrayOf("*/*")) }) {
+            Text(if (files.isEmpty()) "اختر ملفات أو مشروع ZIP" else "تم اختيار ${files.size} ✓")
         }
+        val names = remember(files) { files.joinToString("\n") { displayName(context, it) } }
+        if (names.isNotEmpty()) Text(names, style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(value = task, onValueChange = { task = it.take(8000) },
             label = { Text("ماذا تريد من الوكيل؟") }, minLines = 3, modifier = Modifier.fillMaxWidth())
         Button(
-            enabled = !busy && project != null && task.isNotBlank() && PremiumMode.active,
+            enabled = !busy && files.isNotEmpty() && task.isNotBlank() && PremiumMode.active,
             onClick = {
                 busy = true; log = ""; report = ""; status = "جارٍ الرفع..."
                 scope.launch {
-                    runCatching { withContext(Dispatchers.IO) { start(context, project!!, task) } }
+                    runCatching { withContext(Dispatchers.IO) { start(context, files, task) } }
                         .onSuccess { prefs.edit().putString("job", it).apply(); job = it }
                         .onFailure { status = it.message ?: "تعذّر بدء المهمة" }
                     busy = false
@@ -485,8 +574,8 @@ private fun CodeAgentScreen() {
         if (log.isNotEmpty()) Text(log, style = MaterialTheme.typography.bodySmall)
         if (report.isNotEmpty()) Text(report)
         if (job.isNotEmpty() && (status.startsWith("انتهى") || status.startsWith("توقف لنفاد") || status.startsWith("بلغ"))) {
-            Button(onClick = { save.launch("project-updated.zip") }, modifier = Modifier.fillMaxWidth()) {
-                Text("تنزيل المشروع المعدّل")
+            Button(onClick = { save.launch(resultName) }, modifier = Modifier.fillMaxWidth()) {
+                Text("تنزيل النتيجة")
             }
         }
     }
@@ -494,6 +583,83 @@ private fun CodeAgentScreen() {
 ''', encoding="utf-8")
 sub(pathlib.Path("app/src/main/AndroidManifest.xml"), r"</application>",
     '    <activity android:name="com.zevorix.assistant.CodeAgentActivity" android:exported="false" />\n    </application>', "code agent screen")
+
+# Licensed chat: code edits and big / multiple files go to the code agent, and the result is shown in the chat.
+ROUTE = r'''    private val agentVerbs = Regex(
+        "(^|\\s|و)(عدل|اصلح|أصلح|صلح|اضف|أضف|ضيف|غير|حسن|طور|احذف|امسح|استبدل|اجعل|خلي|خله|اكتب|انشئ|أنشئ|حدث)" +
+            "|\\b(fix|edit|add|change|update|refactor|remove|delete|implement|improve|make|rewrite)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun agentRoute(clean: String, attachments: List<com.zevorix.assistant.data.AttachmentData>, lang: AppLanguage): Boolean {
+        if (!com.zevorix.assistant.data.PremiumMode.active) return false
+        val wantsEdit = agentVerbs.containsMatchIn(clean.replace(Regex("[\\u064B-\\u0652]"), ""))
+        val media = attachments.any {
+            it.mime.startsWith("image/") || it.mime.startsWith("video/") || it.mime.startsWith("audio/") || it.mime == "application/pdf"
+        }
+        if (media) return false
+        val working = ai.workingFile
+        val files: List<Pair<String, ByteArray>>
+        var uri: String? = null
+        if (attachments.isNotEmpty()) {
+            val zip = attachments.any { it.name.endsWith(".zip", true) }
+            if (!zip && attachments.any { decodeUtf8(it.bytes) == null }) return false
+            if (!zip && !wantsEdit && attachments.size == 1 && attachments[0].bytes.size <= 100_000) return false
+            files = attachments.map { it.name to it.bytes }
+            if (attachments.size == 1) uri = attachments[0].uri
+        } else {
+            if (working == null || !wantsEdit) return false
+            files = listOf(working.name to working.content.toByteArray(Charsets.UTF_8))
+            uri = working.uri
+        }
+        val names = files.joinToString("، ") { it.first }
+        repository.addUserMessage((if (attachments.isEmpty()) "" else "📎 $names\n") + clean)
+        repository.addAssistantPlaceholder("يُرسل الملف إلى الوكيل البرمجي (خدمة تنفيذ خارجية)...")
+        _uiState.update { it.copy(status = AssistantStatus.PROCESSING, partialText = "") }
+        viewModelScope.launch {
+            try {
+                val task = clean.ifEmpty { "اقرأ الملفات واشرح ما تفعله ومشاكلها الواضحة دون تعديل." }
+                val result = com.zevorix.assistant.runAgentJob(files, task) { repository.updateLastMessage(it) }
+                val app = getApplication<Application>()
+                val changed = files.size != 1 || !result.bytes.contentEquals(files[0].second)
+                var text = result.report
+                val blocks = ArrayList<CodeBlock>()
+                if (result.diff.isNotBlank()) blocks.add(CodeBlock("diff", result.diff))
+                if (changed) {
+                    val saved = withContext(Dispatchers.IO) {
+                        if (files.size == 1) com.zevorix.assistant.saveToDownloads(app, files[0].first + ".bak", files[0].second)
+                        com.zevorix.assistant.saveToDownloads(app, result.name, result.bytes)
+                    }
+                    text += "\n\nحُفظت النتيجة في: $saved"
+                    val content = if (files.size == 1 && result.name == files[0].first) decodeUtf8(result.bytes) else null
+                    if (content != null) {
+                        ai.workingFile = com.zevorix.assistant.data.WorkingFile(result.name, uri, content)
+                        _uiState.update { it.copy(workingFileName = result.name) }
+                        if (result.bytes.size <= 100_000) {
+                            blocks.add(CodeBlock("", content.trimEnd(), true, result.name, uri))
+                        }
+                    }
+                }
+                repository.updateLastMessage(text, blocks)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                repository.updateLastMessage(e.message ?: "تعذّر تشغيل الوكيل")
+            }
+            com.zevorix.assistant.data.PremiumMode.refresh()
+            _uiState.update { it.copy(status = AssistantStatus.IDLE, partialText = "") }
+        }
+        return true
+    }
+
+'''
+VM = ROOT / "viewmodel/MainViewModel.kt"
+for name, files in (("sendTyped", "listOfNotNull(attachment)"), ("sendTypedMulti", "attachments")):
+    sub(VM, r"(fun " + name + r"\([\s\S]*?AppLanguage\.detect\(clean\)\n)",
+        r"\1        if (agentRoute(clean, " + files + r", lang)) return\n", "agent route " + name)
+s = VM.read_text(encoding="utf-8")
+if s.count("    fun sendTyped(") != 1: sys.exit("premium_mode_patch: anchor not found: sendTyped")
+VM.write_text(s.replace("    fun sendTyped(", ROUTE + "    fun sendTyped("), encoding="utf-8")
 
 total = 0
 for p in ROOT.rglob("*.kt"):

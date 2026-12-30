@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { runAgent } = require('./code_agent');
+const { runAgent, safeNames } = require('./code_agent');
 
 const call = (name, args) => ({ message: { role: 'assistant', tool_calls: [{ id: '1', function: { name, arguments: JSON.stringify(args) } }] } });
 function fake(replies) {
@@ -24,4 +24,7 @@ test('refuses paths outside the project', async () => {
 test('stops when points run out', async () => {
     const f = fake([call('run', { command: 'ls' })]);
     assert.equal((await runAgent(f.opts({ charge: async () => false }))).stopped, 'points');
+});
+test('uploaded names stay inside the project and unique', () => {
+    assert.deepEqual(safeNames(['../a.py', 'a.py', '..', 'ملف.kt']), ['a.py', '2_a.py', 'file', 'ملف.kt']);
 });
