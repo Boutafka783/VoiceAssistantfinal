@@ -8,7 +8,7 @@ python3 -m venv "$tmp/venv"
 . "$tmp/venv/bin/activate"
 pip install -q -r requirements-verify.txt
 python assemble_test.py
-node --test billing_core.test.js code_agent.test.js license_restore.test.js site_deploy.test.js zv_parsers.test.js
+node --test billing_core.test.js code_agent.test.js license_restore.test.js site_deploy.test.js zv_parsers.test.js dev_budget.test.js
 python assemble.py --out "$tmp/a"
 python assemble.py --out "$tmp/b"
 python - "$tmp" <<'PY'
