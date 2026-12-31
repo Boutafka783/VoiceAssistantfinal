@@ -1,0 +1,19 @@
+name: intel-digest
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7 * * * *'   # كل ساعة؛ الخادم يختار من حلّت ساعة تقريره
+permissions: {}
+concurrency: intel-digest
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run digest
+        env:
+          TOKEN: ${{ secrets.INTEL_CRON_TOKEN }}
+          BASE: ${{ vars.INTEL_SERVER_URL || 'https://voiceassistantfinal.enzonic.dev' }}
+        run: |
+          curl -fsS --max-time 150 --retry 2 --retry-delay 30 --retry-all-errors \
+            -X POST "$BASE/api/intel/digest/run" -H "Authorization: Bearer $TOKEN"

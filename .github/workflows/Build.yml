@@ -1167,6 +1167,9 @@ jobs:
           python bridge_guard_patch.py
           python bridge_guard_patch.py
 
+      - name: Apply Intel Channel patch
+        run: python intel_patch.py
+
       - name: Google Play compliance pass (final)
         run: python setup.py --play-final .
 
