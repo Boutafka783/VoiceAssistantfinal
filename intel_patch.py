@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -42,9 +43,17 @@ class IntelActivity : ComponentActivity() {
         val device = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
         val license = getSharedPreferences("license_prefs", MODE_PRIVATE).getString("saved_backend_code", "").orEmpty()
         setContent {
+            val prefs = remember { getSharedPreferences("intel_prefs", MODE_PRIVATE) }
+            // اختيار المستخدم بالزر أولاً، وإلا لغة الهاتف
+            var lang by remember { mutableStateOf(prefs.getString("lang", null) ?: if (Locale.getDefault().language == "ar") "ar" else "en") }
             MaterialTheme(colorScheme = darkColorScheme()) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    Surface(Modifier.fillMaxSize()) { IntelScreen(device, license) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) } }
+                CompositionLocalProvider(LocalLayoutDirection provides if (lang == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr) {
+                    Surface(Modifier.fillMaxSize()) {
+                        IntelScreen(device, license, lang, {
+                            lang = if (lang == "ar") "en" else "ar"
+                            prefs.edit().putString("lang", lang).apply()
+                        }) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
+                    }
                 }
             }
         }
@@ -71,7 +80,11 @@ private suspend fun call(path: String, device: String, body: JSONObject? = null)
 private fun JSONArray?.objects() = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
 
 @Composable
-private fun IntelScreen(device: String, license: String, open: (String) -> Unit) {
+private fun IntelScreen(device: String, license: String, lang: String, toggleLang: () -> Unit, open: (String) -> Unit) {
+    fun tr(ar: String, en: String) = if (lang == "ar") ar else en
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember { context.getSharedPreferences("intel_prefs", android.content.Context.MODE_PRIVATE) }
+    var savedHour by remember { mutableStateOf(prefs.getInt("hour", -1)) }
     val scope = rememberCoroutineScope()
     var topics by remember { mutableStateOf(listOf<JSONObject>()) }
     var items by remember { mutableStateOf(listOf<JSONObject>()) }
@@ -82,55 +95,64 @@ private fun IntelScreen(device: String, license: String, open: (String) -> Unit)
     var asked by remember { mutableStateOf<JSONObject?>(null) }
 
     fun run(block: suspend () -> Unit) = scope.launch {
-        note = "جارٍ التحميل…"
-        try { block(); note = "" } catch (e: Exception) { note = "تعذّر الطلب: ${e.message}" }
+        note = tr("جارٍ التحميل…", "Loading…")
+        try { block(); note = "" } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { note = tr("تعذّر الطلب: ", "Request failed: ") + e.message }
     }
     fun load(more: Boolean = false) = run {
         val wanted = filter
-        val r = call("/api/intel/feed?topic=$wanted&cursor=${if (more) cursor else ""}", device)
+        val r = call("/api/intel/feed?topic=$wanted&lang=$lang&cursor=${if (more) cursor else ""}", device)
+        // بعد إعادة تثبيت التطبيق نستعيد الساعة المحفوظة في الخادم
+        if (savedHour < 0 && !r.isNull("digestHour")) {
+            savedHour = r.optInt("digestHour", -1)
+            prefs.edit().putInt("hour", savedHour).apply()
+        }
         if (wanted == filter) {
             topics = r.optJSONArray("topics").objects()
             items = (if (more) items else emptyList()) + r.optJSONArray("items").objects()
             cursor = if (r.isNull("nextCursor")) "" else r.optString("nextCursor")
         }
     }
-    LaunchedEffect(filter) { load() }
+    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // إلغاء الطلب السابق حتى لا يعيد رد متأخر اللغة القديمة
+    LaunchedEffect(filter, lang) { job?.cancel(); job = load() }
 
     Column(Modifier.safeDrawingPadding().padding(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("قناة الاستخبارات", style = MaterialTheme.typography.headlineSmall)
-            TextButton({ editing = true }) { Text("مواضيعي") }
+            Text(tr("قناة الاستخبارات", "Intel Feed"), Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+            TextButton(toggleLang) { Text(if (lang == "ar") "English" else "العربية") }
+            TextButton({ editing = true }) { Text(tr("مواضيعي", "My topics")) }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(filter == "", { filter = "" }, { Text("الكل") })
+            FilterChip(filter == "", { filter = "" }, { Text(tr("الكل", "All")) })
             topics.forEach { t -> FilterChip(filter == t.getString("id"), { filter = t.getString("id") }, { Text(t.getString("name")) }) }
         }
         if (note.isNotEmpty()) Text(note)
-        if (note.isEmpty() && items.isEmpty()) Text(if (topics.isEmpty()) "أضف موضوعاً من «مواضيعي»." else "تظهر الأخبار بعد موعد تقريرك اليومي.")
+        if (note.isEmpty() && items.isEmpty()) Text(if (topics.isEmpty()) tr("أضف موضوعاً من «مواضيعي».", "Add a topic from “My topics”.") else tr("تظهر الأخبار بعد موعد تقريرك اليومي.", "News appears after your daily report time."))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.getString("id") }) { n ->
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
                         Text(n.optString("title"), style = MaterialTheme.typography.titleMedium)
                         Text(n.optString("summary"), Modifier.padding(vertical = 6.dp))
-                        TextButton({ open(n.getString("url")) }) { Text("المصدر: ${n.optString("source")}") }
-                        OutlinedButton({ asked = n }) { Text("اسأل Zevorix عن الخبر") }
+                        TextButton({ open(n.getString("url")) }) { Text(tr("المصدر: ", "Source: ") + n.optString("source")) }
+                        OutlinedButton({ asked = n }) { Text(tr("اسأل Zevorix عن الخبر", "Ask Zevorix about this")) }
                     }
                 }
             }
-            if (cursor.isNotEmpty()) item { TextButton({ load(true) }) { Text("عرض المزيد") } }
+            if (cursor.isNotEmpty()) item { TextButton({ load(true) }) { Text(tr("عرض المزيد", "Show more")) } }
         }
     }
 
     if (editing) {
         var text by remember { mutableStateOf(topics.joinToString("\n") { it.getString("name") }) }
-        var hour by remember { mutableStateOf("17") }
+        var hour by remember { mutableStateOf((if (savedHour >= 0) savedHour else 17).toString()) }
         AlertDialog(onDismissRequest = { editing = false },
-            title = { Text("مواضيعي") },
+            title = { Text(tr("مواضيعي", "My topics")) },
             text = {
                 Column {
-                    OutlinedTextField(text, { text = it }, label = { Text("موضوع في كل سطر (حتى 10)") })
-                    OutlinedTextField(hour, { hour = it.filter(Char::isDigit).take(2) }, label = { Text("ساعة التقرير (0-23)") })
+                    OutlinedTextField(text, { text = it }, label = { Text(tr("موضوع في كل سطر (حتى 10)", "One topic per line (up to 10)")) })
+                    OutlinedTextField(hour, { hour = it.filter(Char::isDigit).take(2) }, label = { Text(tr("ساعة التقرير (0-23)", "Report hour (0-23)")) })
                 }
             },
             confirmButton = {
@@ -138,11 +160,15 @@ private fun IntelScreen(device: String, license: String, open: (String) -> Unit)
                     editing = false
                     run {
                         val list = JSONArray(text.lines().map { it.trim() }.filter { it.length > 1 }.take(10))
+                        val chosen = hour.toIntOrNull()?.takeIf { it in 0..23 }
+                            ?: error(tr("الساعة يجب أن تكون بين 0 و23", "Hour must be between 0 and 23"))
                         call("/api/intel/topics", device, JSONObject().put("topics", list)
-                            .put("digestHour", hour.toIntOrNull() ?: 17).put("timezone", TimeZone.getDefault().id))
+                            .put("digestHour", chosen).put("timezone", TimeZone.getDefault().id))
+                        savedHour = chosen
+                        prefs.edit().putInt("hour", chosen).apply()
                         filter = ""; load()
                     }
-                }) { Text("حفظ") }
+                }) { Text(tr("حفظ", "Save")) }
             })
     }
 
@@ -150,29 +176,29 @@ private fun IntelScreen(device: String, license: String, open: (String) -> Unit)
         var question by remember(n) { mutableStateOf("") }
         var answer by remember(n) { mutableStateOf("") }
         fun ask(deep: Boolean) = scope.launch {
-            answer = "Zevorix يفكّر…"
+            answer = tr("Zevorix يفكّر…", "Zevorix is thinking…")
             answer = try {
                 call("/api/intel/ask", device, JSONObject().put("itemId", n.getString("id")).put("question", question)
-                    .put("deep", deep).put("licenseKey", license)).optString("answer")
-            } catch (e: Exception) { "تعذّر: ${e.message}" }
+                    .put("deep", deep).put("licenseKey", license).put("lang", lang)).optString("answer")
+            } catch (e: Exception) { tr("تعذّر: ", "Failed: ") + e.message }
         }
         AlertDialog(onDismissRequest = { asked = null },
-            title = { Text("اسأل Zevorix") },
+            title = { Text(tr("اسأل Zevorix", "Ask Zevorix")) },
             text = {
                 LazyColumn {
-                    item { OutlinedTextField(question, { question = it }, label = { Text("سؤالك (اختياري)") }) }
+                    item { OutlinedTextField(question, { question = it }, label = { Text(tr("سؤالك (اختياري)", "Your question (optional)")) }) }
                     item { Text(answer, Modifier.padding(top = 8.dp)) }
                 }
             },
-            confirmButton = { TextButton({ ask(false) }) { Text("اسأل") } },
-            dismissButton = { TextButton({ ask(true) }) { Text("تحليل عميق") } })
+            confirmButton = { TextButton({ ask(false) }) { Text(tr("اسأل", "Ask")) } },
+            dismissButton = { TextButton({ ask(true) }) { Text(tr("تحليل عميق", "Deep analysis")) } })
     }
 }
 '''
 
 ITEM = '''
                                 DropdownMenuItem(
-                                    text = { Text("قناة الاستخبارات") },
+                                    text = { Text(if (java.util.Locale.getDefault().language == "ar") "قناة الاستخبارات" else "Intel Feed") },
                                     onClick = {
                                         showSettingsMenu = false
                                         context.startActivity(android.content.Intent(context, com.zevorix.assistant.IntelActivity::class.java))
