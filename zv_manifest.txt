@@ -1,0 +1,3 @@
+zevorix-update 1
+version 1
+file architecture_lab.html 95f68aa9179801d6177840306c6928d0d9d8768f759bf56ae4d079aab91d0cb8
