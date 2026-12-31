@@ -348,7 +348,50 @@ async function getGradiometerPaymentEnabled() {
 
 async function getPaymentEnabledForPackage(pkg) {
     if (pkg && gradApp && gradDb && GRADIOMETER_PACKAGES.includes(pkg)) return getGradiometerPaymentEnabled();
-    return true;   // Zevorix: payments always on (paywall shown for paid items); no Firebase switch
+    if (pkg && GRADIOMETER_PACKAGES.includes(pkg)) return true;
+    return getSalesOpen();
+}
+
+// ZEVORIX_SALES_SWITCH_V1 — Zevorix app + website. Remote Config parameter is_payment_enabled of the MAIN
+// Firebase project (fallback: Firestore config/app), cached 60 s. false = no paywall and no new purchases.
+// Missing or unreadable = open. It never changes which models are free: paid ones still need points.
+const ZEVORIX_PACKAGES = (process.env.ZEVORIX_PACKAGE_NAMES || 'com.zevorix.assistant')
+    .split(',').map(x => x.trim()).filter(Boolean);
+let salesOpenCache = true;
+let salesCacheExpiresAt = 0;
+let salesRefreshPromise = null;
+
+async function getSalesOpen() {
+    if (Date.now() < salesCacheExpiresAt || !firebaseReady) return salesOpenCache;
+    if (!salesRefreshPromise) {
+        salesRefreshPromise = (async () => {
+            try {
+                let v;
+                try {
+                    const tpl = await admin.remoteConfig().getTemplate();
+                    const param = tpl.parameters && tpl.parameters.is_payment_enabled;
+                    const dv = param && param.defaultValue;
+                    if (dv && typeof dv.value === 'string') v = dv.value.trim().toLowerCase() !== 'false';
+                } catch (rcErr) {
+                    console.warn('[sales] Remote Config read failed, trying Firestore:', rcErr.message);
+                }
+                if (v === undefined) {
+                    const snap = await db.collection('config').doc('app').get();
+                    v = !(snap.exists && snap.get('is_payment_enabled') === false);
+                }
+                salesOpenCache = v;
+                salesCacheExpiresAt = Date.now() + PAYMENT_CONFIG_TTL_MS;
+                console.log(`[sales] payment is ${v ? 'OPEN' : 'CLOSED'}`);
+            } catch (e) {
+                console.warn('[sales] could not read the switch, keeping last value:', e.message);
+                salesCacheExpiresAt = Date.now() + PAYMENT_CONFIG_RETRY_MS;
+            } finally {
+                salesRefreshPromise = null;
+            }
+            return salesOpenCache;
+        })();
+    }
+    return salesRefreshPromise;
 }
 
 // Free mode is on exactly when payment is disabled. The value is refreshed by the middleware below
@@ -6948,9 +6991,9 @@ app.post('/api/gradiometer/help', async (req, res) => {
     return res.status(503).json({ error: 'AI_FAILED' });
 });
 
-// BT_TRIAL_V1 — ساعة بلوتوث مجانية يومياً. اليوم والعدّاد عند الخادم (UTC).
+// BT_TRIAL_V1 — ساعتا بلوتوث مجانيتان يومياً. اليوم والعدّاد عند الخادم (UTC).
 //   POST /api/trial/usage { deviceId, pkg, ms } -> { remainingMs, expiresAt }
-const BT_TRIAL_MS = 3_600_000;
+const BT_TRIAL_MS = 7_200_000;   // two free hours a day
 const btTrialLimiter = new RateLimiter(20, 60_000, 'bt-trial');
 app.post('/api/trial/usage', async (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -6959,6 +7002,8 @@ app.post('/api/trial/usage', async (req, res) => {
         return res.status(400).json({ error: 'Invalid request' });
     }
     if (!btTrialLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    // The owner's daily Bluetooth hour never runs out.
+    if (isOwnerDevice(deviceId)) return res.json({ remainingMs: BT_TRIAL_MS, expiresAt: 0 });
     if (!db) return res.status(503).json({ error: 'DB not ready' });
     try {
         const day = new Date().toISOString().slice(0, 10);
@@ -7145,6 +7190,7 @@ app.post('/api/nowpayments/create-invoice', async (req, res) => {
         return res.status(400).json({ error: 'Invalid request' });
     }
     if (!NOWPAYMENTS_PACKAGES.includes(packageName.trim())) return res.status(400).json({ error: 'App does not use crypto payments' });
+    if (ZEVORIX_PACKAGES.includes(packageName.trim()) && !(await getSalesOpen())) return res.status(503).json({ error: 'PAYMENT_CLOSED' });
     const pack = Object.prototype.hasOwnProperty.call(NOWPAYMENTS_PACKS, packId) ? NOWPAYMENTS_PACKS[packId] : null;
     if (!pack) return res.status(400).json({ error: 'Unknown pack' });
     // A pack with a "packages" list can only be bought from those apps (pack_* for one app, unlock_* for another).
@@ -7511,10 +7557,11 @@ app.post('/api/nowpayments/status', async (req, res) => {
 });
 
 // The packs an app may buy (read-only; prices live on the server). GET /api/nowpayments/packs?package=<applicationId>
-app.get('/api/nowpayments/packs', (req, res) => {
+app.get('/api/nowpayments/packs', async (req, res) => {
     const pkg = typeof req.query.package === 'string' ? req.query.package.trim().slice(0, 150) : '';
     res.set('Cache-Control', 'no-store');
     if (!pkg || !NOWPAYMENTS_PACKAGES.includes(pkg)) return res.json({ packs: [] });
+    if (ZEVORIX_PACKAGES.includes(pkg) && !(await getSalesOpen())) return res.json({ packs: [] });
     const packs = Object.entries(NOWPAYMENTS_PACKS)
         .filter(([, v]) => !v.packages || v.packages.includes(pkg))
         .map(([id, v]) => ({ id, usd: v.usd, credits: v.credits }))
