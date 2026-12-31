@@ -13,7 +13,7 @@ WORKDIR /app
 COPY --chown=node:node package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 
-COPY --chown=node:node index.js repo_agent.js code_agent.js billing_core.js license_restore.js ./
+COPY --chown=node:node index.js repo_agent.js code_agent.js billing_core.js license_restore.js intel.js ./
 # يفشل البناء مبكراً إن كُسرت الصياغة في أحد الملفين
 RUN node --check index.js && node --check repo_agent.js && node --check code_agent.js && node --check billing_core.js && node --check license_restore.js
 
