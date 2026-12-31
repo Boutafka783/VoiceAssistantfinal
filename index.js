@@ -385,6 +385,20 @@ app.use(async (req, res, next) => {
 // OpenRouter lock: the paid key is usable only inside a request that carries a real license with credits.
 const { AsyncLocalStorage } = require('async_hooks');
 const orLicense = new AsyncLocalStorage();
+
+// OWNER_DEVICES_V1: these devices have no free-tier limits anywhere (paid features still need points).
+// Read from OWNER_DEVICES, FREE_VIDEO_UNLIMITED_DEVICES and AGENT_UNLIMITED_DEVICES (comma separated).
+const cleanDeviceId = (x) => String(x || '').replace(/["'\s]/g, '').toLowerCase();
+const OWNER_DEVICE_IDS = new Set(['OWNER_DEVICES', 'FREE_VIDEO_UNLIMITED_DEVICES', 'AGENT_UNLIMITED_DEVICES']
+    .flatMap(name => (process.env[name] || '').split(',')).map(cleanDeviceId).filter(Boolean));
+const isOwnerDevice = (id) => OWNER_DEVICE_IDS.has(cleanDeviceId(id));
+const requestContext = new AsyncLocalStorage();
+const isOwnerRequest = () => {
+    const r = requestContext.getStore();
+    return !!r && isOwnerDevice((r.body && r.body.deviceId) || (r.query && r.query.deviceId));
+};
+app.use((req, _res, next) => requestContext.run(req, next));
+console.log(`[owner] devices configured: ${OWNER_DEVICE_IDS.size}`);
 app.use(async (req, res, next) => {
     let ok = false;
     try {
@@ -984,6 +998,7 @@ class RateLimiter {
     }
     check(key) {
         const now = Date.now();
+        if (isOwnerRequest()) return { allowed: true, remaining: this.maxPerWindow, resetAt: now };
         let bucket = this.buckets.get(key);
         if (!bucket || now > bucket.resetAt) {
             bucket = { count: 0, resetAt: now + this.windowMs };
@@ -1015,6 +1030,7 @@ const freeImageLimiter  = new RateLimiter(FREE_IMAGE_PER_MIN, 60_000, 'free-imag
 // Paid keys: bucket = the license (unchanged behaviour). FREE_MODE: per device + per IP + one global cap,
 // because every free user shares the same "key" and deviceId can be rotated by a client.
 function limitCheck(limiter, licenseKey, deviceId, ip) {
+    if (isOwnerDevice(deviceId)) return { allowed: true, remaining: limiter.maxPerWindow, resetAt: Date.now() };
     if (!isFreeKey(licenseKey)) return limiter.check(licenseKey);
     const g = freeGlobalLimiter.check('all');
     if (!g.allowed) return g;
@@ -5719,6 +5735,7 @@ function useAgnes(requestedModel) {
 }
 
 function agnesQuotaTake(deviceId) {
+    if (isOwnerDevice(deviceId)) return true;
     if (!AGNES_DAILY_LIMIT) return true;
     const day = new Date().toISOString().slice(0, 10);
     const u = agnesUsage.get(deviceId);
@@ -6317,6 +6334,7 @@ const FREE_IMAGE_MAX_BYTES = 12 * 1024 * 1024;
 function freeImageAvailable() { return AGNES_API_KEYS.length > 0 || HF_IMAGE_SPACE_OK; }
 
 function freeImageQuotaTake(deviceId) {
+    if (isOwnerDevice(deviceId)) return true;
     if (!AGNES_IMAGE_DAILY_LIMIT) return true;
     const day = new Date().toISOString().slice(0, 10);
     const u = freeImageUsage.get(deviceId);
@@ -6485,9 +6503,10 @@ const videoTrialRef = (deviceId) => db.collection('video_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
 
 // Owner/testing devices that may generate free videos without limit: FREE_VIDEO_UNLIMITED_DEVICES=id1,id2
-const FREE_VIDEO_UNLIMITED_DEVICES = new Set((process.env.FREE_VIDEO_UNLIMITED_DEVICES || '').split(',').map(x => x.trim()).filter(Boolean));
+const FREE_VIDEO_UNLIMITED_DEVICES = { has: (id) => isOwnerDevice(id) };
 
 async function claimVideoTrial(ip, deviceId) {
+    console.log(`[video-trial] deviceId=${deviceId} unlimited=${FREE_VIDEO_UNLIMITED_DEVICES.has(deviceId)}`);
     if (FREE_VIDEO_UNLIMITED_DEVICES.has(deviceId)) return true;
     if (!firebaseReady || !freeVideoIpLimiter.check(ip || 'unknown').allowed) return false;
     const ref = videoTrialRef(deviceId);
@@ -6891,7 +6910,7 @@ app.post('/api/gradiometer/help', async (req, res) => {
     if (helpUse.day !== today) { helpUse.day = today; helpUse.counts.clear(); helpUse.freeTotal = 0; }
     const limit = licensed ? HELP_PAID_PER_DAY : HELP_FREE_PER_DAY;
     const used = helpUse.counts.get(deviceId) || 0;
-    if (used >= limit || (!licensed && helpUse.freeTotal >= HELP_FREE_TOTAL_PER_DAY)) return res.status(429).json({ error: 'DAILY_LIMIT' });
+    if (!isOwnerDevice(deviceId) && (used >= limit || (!licensed && helpUse.freeTotal >= HELP_FREE_TOTAL_PER_DAY))) return res.status(429).json({ error: 'DAILY_LIMIT' });
     helpUse.counts.set(deviceId, used + 1);
     if (!licensed) helpUse.freeTotal++;
 
@@ -10276,6 +10295,7 @@ async function siteDeployCloudflare(name, files) {
 
 const siteFreeToday = new Map();   // deviceId -> 'day|site' already published today
 function siteDailyOk(deviceId) {
+    if (typeof isOwnerDevice === 'function' && isOwnerDevice(deviceId)) return true;   // typeof: the test loads this block alone
     const day = new Date().toISOString().slice(0, 10);
     const cur = siteDailyCount.get(deviceId);
     if (!cur || cur.day !== day) { siteDailyCount.set(deviceId, { day, n: 0 }); return true; }
@@ -10687,7 +10707,7 @@ const AGENT_FREE_SECONDS = parseInt(process.env.AGENT_FREE_SECONDS || '', 10) ||
 const AGENT_FREE_STEPS_PER_DAY = parseInt(process.env.AGENT_FREE_STEPS_PER_DAY || '', 10) || 300;
 const AGENT_MAX_STEPS_FREE = parseInt(process.env.AGENT_MAX_STEPS_FREE || '', 10) || 8;
 const AGENT_MAX_STEPS_PAID = parseInt(process.env.AGENT_MAX_STEPS_PAID || '', 10) || 8;
-const AGENT_UNLIMITED_DEVICES = new Set((process.env.AGENT_UNLIMITED_DEVICES || '').split(',').map(x => x.trim()).filter(Boolean));
+const AGENT_UNLIMITED_DEVICES = { has: (id) => isOwnerDevice(id) };
 const agentIpLimiter = new RateLimiter(parseInt(process.env.AGENT_IP_STEPS_PER_DAY || '', 10) || 900, 86_400_000, 'agent-ip');
 const agentTrialRef = (deviceId) => db.collection('agent_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
