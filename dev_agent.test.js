@@ -34,7 +34,7 @@ test('publishes to an agent branch, settles the cost, and runs a task once', asy
 
 test('protected and nested files are refused before any spending', async () => {
   const { run, calls } = await setup();
-  for (const f of ['repo_agent.js', 'repo_agent.test.js', 'dev_budget.js', 'Dockerfile', 'Build.yml', '.github', 'a/b.js', '../x']) {
+  for (const f of ['repo_agent.js', 'repo_agent.test.js', 'dev_budget.js', 'ZvUpdate.java', 'zv_update_sign.js', 'Dockerfile', 'Build.yml', '.github', 'a/b.js', '../x']) {
     assert.strictEqual(isAllowedPath(f), false, f);
     assert.strictEqual((await run({ files: [f] })).reason, 'FORBIDDEN_FILES');
   }
