@@ -1283,6 +1283,12 @@ jobs:
           grep -rq "ZV-BT-HEADSET V1" app/src/main/java || { echo "❌ ERROR: headset support missing"; exit 1; }
           grep -q "HeadsetButtonActivity" app/src/main/AndroidManifest.xml || { echo "❌ ERROR: headset button missing in manifest"; exit 1; }
 
+      - name: Voice approval
+        run: python voice_approval_patch.py
+
+      - name: Voice circuit workshop
+        run: python voice_circuit_patch.py
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
