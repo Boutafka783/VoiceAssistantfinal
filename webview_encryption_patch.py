@@ -91,3 +91,5 @@ for html, activity in targets:
     patch_activity(activity, html)
 
 print(">> WebView Encryption applied successfully!")
+
+import zv_update_patch  # signed page updates (TASK-008)
