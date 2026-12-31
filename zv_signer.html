@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
 <title>Zevorix Signer</title>
-<style>:root{color-scheme:light dark}body{font:16px sans-serif;margin:16px}input,button,textarea,a{display:block;width:100%;box-sizing:border-box;margin:8px 0;padding:10px}</style>
+<style>:root{color-scheme:light dark}body{font:16px sans-serif;margin:16px}input,select,button,textarea,a{display:block;width:100%;box-sizing:border-box;margin:8px 0;padding:10px}</style>
 </head>
 <body>
 <h3>توقيع تحديثات Zevorix</h3>
@@ -13,8 +13,16 @@
 <input id="pass" type="password" placeholder="كلمة سر المفتاح (12 حرفاً على الأقل)">
 <button id="make">1) إنشاء مفتاح (مرة واحدة)</button>
 <label>ملف المفتاح<input id="key" type="file"></label>
+<label>الورشة<select id="lab">
+<option value="">— اختر —</option>
+<option value="arch">العمارة (architecture_lab.html)</option>
+<option value="mech">الميكانيك (mech_sim.html)</option>
+<option value="flight">الطيران (flight_sim.html)</option>
+<option value="robot">الروبوت (robot_studio.html)</option>
+<option value="circuit">الدوائر (circuit_sim.html)</option>
+</select></label>
 <label>رقم الإصدار<input id="ver" type="number" min="1"></label>
-<label>صفحة الورشة (.html)<input id="page" type="file" accept=".html"></label>
+<label>كل الملفات المحدّثة لهذه الورشة (html / js / css)<input id="page" type="file" accept=".html,.js,.css" multiple></label>
 <button id="go">2) توقيع</button>
 <textarea id="out" rows="6" readonly></textarea>
 <div id="links"></div>
@@ -43,16 +51,22 @@ function toDer(raw) {
   const body = [...int(raw.slice(0, 32)), ...int(raw.slice(32))];
   return new Uint8Array([48, body.length, ...body]);
 }
-async function signUpdate(keyFile, pass, version, name, bytes) {
+async function signUpdate(keyFile, pass, version, files) {
   if (!Number.isInteger(version) || version < 1 || version > 999999999) throw new Error('رقم إصدار خاطئ');
-  if (!/^[A-Za-z0-9_-]{1,60}\.html$/.test(name) || bytes.length > 2000000) throw new Error('اسم أو حجم الصفحة غير مقبول');
+  const names = Object.keys(files).sort();
+  if (!names.length || names.length > 40) throw new Error('عدد الملفات غير مقبول');
+  for (const n of names) if (!/^[A-Za-z0-9_-]{1,60}\.(html|js|css)$/.test(n) || files[n].length > 8000000) throw new Error('اسم أو حجم غير مقبول: ' + n);
   const k = JSON.parse(keyFile);
   let der;
   try { der = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(k.iv) }, await passKey(pass, unb64(k.salt)), unb64(k.data)); }
   catch (e) { throw new Error('كلمة السر أو ملف المفتاح خاطئ'); }
   const key = await crypto.subtle.importKey('pkcs8', der, EC, false, ['sign']);
-  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
-  const manifest = enc.encode(`zevorix-update 1\nversion ${version}\nfile ${name} ${hash}\n`);
+  let text = `zevorix-update 1\nversion ${version}\n`;
+  for (const n of names) {
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', files[n]))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    text += `file ${n} ${hash}\n`;
+  }
+  const manifest = enc.encode(text);
   const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, manifest));
   return { manifest, signature: toDer(raw) };
 }
@@ -74,11 +88,13 @@ $('make').onclick = run(async () => {
   $('out').value = 'المفتاح العام (أرسله للمطور):\n' + k.publicKey;
 });
 $('go').onclick = run(async () => {
-  const key = $('key').files[0], page = $('page').files[0];
-  if (!key || !page) throw new Error('اختر ملف المفتاح والصفحة');
-  const u = await signUpdate(await key.text(), $('pass').value, Number($('ver').value), page.name, new Uint8Array(await page.arrayBuffer()));
-  link('zv_manifest.txt', u.manifest); link('zv_manifest.sig', u.signature);
-  $('out').value = 'تم التوقيع';
+  const key = $('key').files[0], picked = [...$('page').files], lab = $('lab').value;
+  if (!key || !lab || !picked.length) throw new Error('اختر ملف المفتاح والورشة والملفات');
+  const files = {};
+  for (const f of picked) files[f.name] = new Uint8Array(await f.arrayBuffer());
+  const u = await signUpdate(await key.text(), $('pass').value, Number($('ver').value), files);
+  link(`zv_${lab}.txt`, u.manifest); link(`zv_${lab}.sig`, u.signature);
+  $('out').value = 'تم التوقيع: ' + lab + '\n' + Object.keys(files).join('\n');
 });
 if (!window.crypto || !crypto.subtle) $('out').value = 'هذا المتصفح لا يسمح بالتوقيع من ملف محلي.';
 </script>

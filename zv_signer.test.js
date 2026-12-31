@@ -16,10 +16,10 @@ test('phone signer matches the Node format and verifies as DER', async () => {
   const pub = createPublicKey({ key: Buffer.from(k.publicKey, 'base64'), format: 'der', type: 'spki' });
   const other = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey;
   for (let v = 1; v <= 8; v++) { // several signatures: DER integers vary in length
-    const u = await signUpdate(k.file, PASS, v, 'lab.html', new TextEncoder().encode('page'));
-    assert.deepStrictEqual(Buffer.from(u.manifest), buildUpdate(v, { 'lab.html': 'page' }, other).manifest);
+    const u = await signUpdate(k.file, PASS, v, { 'lab.html': new TextEncoder().encode('page'), 'a.js': new TextEncoder().encode('x') });
+    assert.deepStrictEqual(Buffer.from(u.manifest), buildUpdate(v, { 'lab.html': 'page', 'a.js': 'x' }, other).manifest);
     assert.ok(verify('sha256', u.manifest, pub, u.signature));
   }
-  await assert.rejects(signUpdate(k.file, 'wrong password 123', 1, 'lab.html', new Uint8Array(1)));
+  await assert.rejects(signUpdate(k.file, 'wrong password 123', 1, { 'lab.html': new Uint8Array(1) }));
   await assert.rejects(makeKey('short'));
 });

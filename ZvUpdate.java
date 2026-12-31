@@ -9,12 +9,13 @@ import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Signed page updates (ECDSA P-256). Anything that fails a check is never installed or loaded. */
 public final class ZvUpdate {
-    static final int MAX_FILE = 2_000_000, MAX_FILES = 10;
+    static final int MAX_FILE = 8_000_000, MAX_FILES = 40;
 
     private final File dir;
     private final PublicKey key;
@@ -41,7 +42,7 @@ public final class ZvUpdate {
         m.version = Integer.parseInt(lines[1].substring(8));
         for (int i = 2; i < lines.length; i++) {
             String[] p = lines[i].split(" ");
-            if (p.length != 3 || !p[0].equals("file") || !p[1].matches("[A-Za-z0-9_-]{1,60}\\.html")
+            if (p.length != 3 || !p[0].equals("file") || !p[1].matches("[A-Za-z0-9_-]{1,60}\\.(html|js|css)")
                     || !p[2].matches("[0-9a-f]{64}") || m.hashes.put(p[1], p[2]) != null)
                 throw new GeneralSecurityException("BAD_MANIFEST");
         }
@@ -78,6 +79,23 @@ public final class ZvUpdate {
         File tmp = new File(dir, "current.tmp");
         Files.write(tmp.toPath(), String.valueOf(m.version).getBytes(StandardCharsets.UTF_8));
         Files.move(tmp.toPath(), new File(dir, "current").toPath(), StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Files to download for a signed manifest that is newer than what is installed; empty otherwise. */
+    public java.util.Set<String> newerFiles(byte[] manifest, byte[] sig) throws GeneralSecurityException {
+        Manifest m = verify(manifest, sig);
+        return m.version > installedVersion() ? m.hashes.keySet() : Collections.<String>emptySet();
+    }
+
+    /** Names in the installed update; empty when there is none or it fails verification. */
+    public java.util.Set<String> installedFiles() {
+        try {
+            File from = new File(dir, "v" + installedVersion());
+            return verify(Files.readAllBytes(new File(from, "manifest").toPath()),
+                    Files.readAllBytes(new File(from, "manifest.sig").toPath())).hashes.keySet();
+        } catch (IOException | GeneralSecurityException e) {
+            return Collections.<String>emptySet();
+        }
     }
 
     /** Verified page from the installed update, or null: the caller then loads the APK asset. */

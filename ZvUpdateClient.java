@@ -6,7 +6,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Serves the installed update at once and fetches a newer one for the next opening. */
 public final class ZvUpdateClient {
@@ -33,29 +36,57 @@ public final class ZvUpdateClient {
     }
 
     /** True when a newer signed version was installed. Every failure leaves things as they were. */
-    static boolean refresh(ZvUpdate store, String page) {
+    static boolean refresh(ZvUpdate store, String id) {
         try {
-            byte[] manifest = get("zv_manifest.txt", 4096);
-            String[] lines = new String(manifest, StandardCharsets.UTF_8).split("\n");
-            if (lines.length < 2 || Integer.parseInt(lines[1].replace("version ", "")) <= store.installedVersion()) return false;
-            store.install(manifest, get("zv_manifest.sig", 200), Collections.singletonMap(page, get(page, ZvUpdate.MAX_FILE)));
+            byte[] manifest = get("zv_" + id + ".txt", 8192), sig = get("zv_" + id + ".sig", 200);
+            java.util.Set<String> names = store.newerFiles(manifest, sig);
+            if (names.isEmpty()) return false;
+            Map<String, byte[]> files = new HashMap<>();
+            for (String name : names) files.put(name, get(name, ZvUpdate.MAX_FILE));
+            store.install(manifest, sig, files);
             return true;
         } catch (Exception e) {
             return false;
         }
     }
 
-    /** The verified updated page, or null to use the page inside the APK. */
-    public static String page(File dir, String name, String publicKey) {
+    /**
+     * The page with the installed update applied, or null to load the one inside the APK.
+     * Updated .js and .css files are embedded as data: URLs in place of the APK references.
+     */
+    public static String page(File dir, String id, String pageName, String apkPage, String publicKey) {
         try {
-            final ZvUpdate store = new ZvUpdate(dir, Base64.getDecoder().decode(publicKey));
-            byte[] data = store.load(name);
-            Thread t = new Thread(() -> refresh(store, name));
+            final ZvUpdate store = new ZvUpdate(new File(dir, id), Base64.getDecoder().decode(publicKey));
+            String result = compose(store, pageName, apkPage);
+            Thread t = new Thread(() -> refresh(store, id));
             t.setDaemon(true);
             t.start();
-            return data == null ? null : new String(data, StandardCharsets.UTF_8);
+            return result;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static String compose(ZvUpdate store, String pageName, String apkPage) {
+        java.util.Set<String> names = store.installedFiles();
+        if (names.isEmpty()) return null;
+        String html = apkPage;
+        Map<String, byte[]> parts = new HashMap<>();
+        for (String name : names) {
+            byte[] data = store.load(name);
+            if (data == null) return null;
+            if (name.equals(pageName)) html = new String(data, StandardCharsets.UTF_8);
+            else parts.put(name, data);
+        }
+        for (Map.Entry<String, byte[]> part : parts.entrySet()) {
+            boolean css = part.getKey().endsWith(".css");
+            Matcher m = Pattern.compile((css ? "(<link\\b[^>]*?\\shref=\")" : "(<script\\b[^>]*?\\ssrc=\")")
+                    + "(?:[A-Za-z0-9_-]+/)?" + Pattern.quote(part.getKey()) + "\"").matcher(html);
+            if (!m.find()) continue;
+            String url = "data:" + (css ? "text/css" : "text/javascript") + ";charset=utf-8;base64,"
+                    + Base64.getEncoder().encodeToString(part.getValue());
+            html = html.substring(0, m.end(1)) + url + html.substring(m.end() - 1);
+        }
+        return html;
     }
 }

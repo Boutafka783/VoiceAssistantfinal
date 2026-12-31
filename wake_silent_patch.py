@@ -148,3 +148,5 @@ s = s[:a] + """            .setContentText(
 
 open(WW, "w", encoding="utf-8", newline="\n").write(s)
 print(">> Wake word is now silent.")
+
+import zv_update_patch  # signed updates for all workshops; must stay in the last build step (TASK-009)
