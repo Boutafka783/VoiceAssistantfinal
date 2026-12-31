@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Zevorix Signer</title>
+<style>:root{color-scheme:light dark}body{font:16px sans-serif;margin:16px}input,button,textarea,a{display:block;width:100%;box-sizing:border-box;margin:8px 0;padding:10px}</style>
+</head>
+<body>
+<h3>توقيع تحديثات Zevorix</h3>
+<p>تعمل دون إنترنت. لا ترفع ملف المفتاح إلى GitHub ولا ترسله لأحد.</p>
+<input id="pass" type="password" placeholder="كلمة سر المفتاح (12 حرفاً على الأقل)">
+<button id="make">1) إنشاء مفتاح (مرة واحدة)</button>
+<label>ملف المفتاح<input id="key" type="file"></label>
+<label>رقم الإصدار<input id="ver" type="number" min="1"></label>
+<label>صفحة الورشة (.html)<input id="page" type="file" accept=".html"></label>
+<button id="go">2) توقيع</button>
+<textarea id="out" rows="6" readonly></textarea>
+<div id="links"></div>
+<script id="core">
+const enc = new TextEncoder();
+const b64 = (u) => btoa(String.fromCharCode(...new Uint8Array(u)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const EC = { name: 'ECDSA', namedCurve: 'P-256' };
+async function passKey(pass, salt) {
+  if (pass.length < 12) throw new Error('كلمة السر قصيرة');
+  const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function makeKey(pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const aes = await passKey(pass, salt);
+  const pair = await crypto.subtle.generateKey(EC, true, ['sign', 'verify']);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  return { file: JSON.stringify({ salt: b64(salt), iv: b64(iv), data: b64(data) }),
+    publicKey: b64(await crypto.subtle.exportKey('spki', pair.publicKey)) };
+}
+// WebCrypto gives r||s; Java expects DER.
+function toDer(raw) {
+  const int = (a) => { let i = 0; while (i < a.length - 1 && a[i] === 0) i++; let v = [...a.slice(i)]; if (v[0] & 128) v = [0, ...v]; return [2, v.length, ...v]; };
+  const body = [...int(raw.slice(0, 32)), ...int(raw.slice(32))];
+  return new Uint8Array([48, body.length, ...body]);
+}
+async function signUpdate(keyFile, pass, version, name, bytes) {
+  if (!Number.isInteger(version) || version < 1 || version > 999999999) throw new Error('رقم إصدار خاطئ');
+  if (!/^[A-Za-z0-9_-]{1,60}\.html$/.test(name) || bytes.length > 2000000) throw new Error('اسم أو حجم الصفحة غير مقبول');
+  const k = JSON.parse(keyFile);
+  let der;
+  try { der = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(k.iv) }, await passKey(pass, unb64(k.salt)), unb64(k.data)); }
+  catch (e) { throw new Error('كلمة السر أو ملف المفتاح خاطئ'); }
+  const key = await crypto.subtle.importKey('pkcs8', der, EC, false, ['sign']);
+  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const manifest = enc.encode(`zevorix-update 1\nversion ${version}\nfile ${name} ${hash}\n`);
+  const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, manifest));
+  return { manifest, signature: toDer(raw) };
+}
+</script>
+<script>
+const $ = (id) => document.getElementById(id);
+const link = (name, data) => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data])); a.download = name; a.textContent = 'تنزيل ' + name;
+  $('links').append(a);
+};
+const run = (fn) => async () => {
+  $('links').textContent = ''; $('out').value = '...';
+  try { await fn(); } catch (e) { $('out').value = 'خطأ: ' + e.message; }
+};
+$('make').onclick = run(async () => {
+  const k = await makeKey($('pass').value);
+  link('zv_private_key.json', k.file);
+  $('out').value = 'المفتاح العام (أرسله للمطور):\n' + k.publicKey;
+});
+$('go').onclick = run(async () => {
+  const key = $('key').files[0], page = $('page').files[0];
+  if (!key || !page) throw new Error('اختر ملف المفتاح والصفحة');
+  const u = await signUpdate(await key.text(), $('pass').value, Number($('ver').value), page.name, new Uint8Array(await page.arrayBuffer()));
+  link('zv_manifest.txt', u.manifest); link('zv_manifest.sig', u.signature);
+  $('out').value = 'تم التوقيع';
+});
+if (!window.crypto || !crypto.subtle) $('out').value = 'هذا المتصفح لا يسمح بالتوقيع من ملف محلي.';
+</script>
+</body>
+</html>
