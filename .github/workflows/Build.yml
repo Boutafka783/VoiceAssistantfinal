@@ -1300,6 +1300,12 @@ jobs:
           grep -q "run_agent" index.js || { echo "❌ ERROR: index.js lacks run_agent"; exit 1; }
           node --check index.js
 
+      - name: Lock-screen safety + approval for lab agents
+        run: |
+          [ -f agent_lock_patch.py ] || { echo "❌ ERROR: agent_lock_patch.py not found in repo root!"; exit 1; }
+          python agent_lock_patch.py
+          grep -q "ZV-AGENT-LOCK V1" app/src/main/java/com/zevorix/assistant/service/ZvApproval.kt || { echo "❌ ERROR: lock patch missing"; exit 1; }
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
