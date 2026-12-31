@@ -1321,6 +1321,9 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: Apply silent wake word patch
+        run: python wake_silent_patch.py
+
       - name: Temp keystore for tests
         run: keytool -genkeypair -keystore /tmp/test.jks -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 1 -dname "CN=test"
 
