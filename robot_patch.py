@@ -39,7 +39,8 @@ if THREE_TAG in raw:
 
 buf = io.BytesIO()
 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    z.writestr("robot_lab.html", raw)
+    info = zipfile.ZipInfo("robot_lab.html", date_time=(1980, 1, 1, 0, 0, 0))  # ثابت: بناء قابل للتكرار
+    z.writestr(info, raw, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
 # تحقق ذاتي: فك التشفير والضغط ويجب أن يطابق الأصل بايتاً ببايت
