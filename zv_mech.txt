@@ -1,3 +1,3 @@
 zevorix-update 1
-version 2
+version 3
 file mech_style.css 190b963f2d796d0bdb943692cd78658a34f2d2139a729b2732afc21aa5fd073b
