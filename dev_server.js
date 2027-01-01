@@ -35,6 +35,36 @@ function openRouterModel({ key, model, maxTokens, fetchFn = fetch }) {
   };
 }
 
+// Static control page: holds no secret; the owner types the admin token, kept in memory only.
+const PANEL = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zevorix Dev</title>
+<style>:root{color-scheme:light dark}body{font:16px sans-serif;margin:16px}input,textarea,select,button{width:100%;box-sizing:border-box;padding:10px;margin:4px 0;font:inherit}pre{white-space:pre-wrap;direction:ltr;word-break:break-all}</style>
+<input id="token" type="password" placeholder="DEV_ADMIN_TOKEN" autocomplete="off">
+<button id="status">الرصيد</button>
+<h3>1. تسجيل شحنة OpenRouter</h3><input id="usd" type="number" step="0.01" placeholder="المبلغ بالدولار"><input id="tid" placeholder="معرّف الشحنة، مثل topup-2026-12"><button id="topup">سجّل</button>
+<h3>2. الطلب</h3><textarea id="text" rows="4" placeholder="التحسين المطلوب"></textarea><button id="request">احفظ الطلب</button>
+<h3>3. التشغيل</h3><select id="file"><option>architecture_lab.html</option><option>mech_style.css</option><option>flight_analysis.js</option></select><input id="max" type="number" step="0.05" value="0.50"><button id="run">شغّل الوكيل</button>
+<pre id="out"></pre>
+<script>
+const $ = (i) => document.getElementById(i);
+let requestId = '';
+async function call(path, body, button) {
+  button.disabled = true; $('out').textContent = '...';
+  try {
+    const res = await fetch('/dev/' + path, { method: body ? 'POST' : 'GET', headers: { authorization: 'Bearer ' + $('token').value.trim(), 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    const data = await res.json();
+    $('out').textContent = JSON.stringify(data, null, 2);
+    return data;
+  } catch (e) { $('out').textContent = String(e); } finally { button.disabled = false; }
+}
+$('status').onclick = (e) => call('status', null, e.target);
+$('topup').onclick = (e) => call('topup', { id: $('tid').value.trim(), usd: Number($('usd').value) }, e.target);
+$('request').onclick = async (e) => { const d = await call('request', { text: $('text').value }, e.target); requestId = (d && d.ok && d.id) || ''; };
+$('run').onclick = (e) => {
+  if (!requestId) { $('out').textContent = 'احفظ الطلب أولاً'; return; }
+  call('run', { taskId: 't' + Date.now(), requestId, files: [$('file').value], maxUsd: Number($('max').value) }, e.target);
+};
+</script></html>`;
+
 function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stores } = {}) {
   if (env.DEV_AGENT_ENABLED !== '1') return false;
   const required = ['DEV_ADMIN_TOKEN', 'DEV_LOG_SALT', 'DEV_GH_TOKEN', 'DEV_OPENROUTER_KEY', 'DEV_MODEL'];
@@ -77,6 +107,7 @@ function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stor
     }
   });
 
+  app.get('/dev/panel', (req, res) => res.type('html').send(PANEL));
   route('get', 'status', (s) => s.ledger.status());
   route('post', 'topup', (s, b) => s.ledger.recordTopup(b.id, micro(Number(b.usd))));
   route('post', 'pause', (s, b) => s.ledger.setPaused(b.paused, 'owner'));
