@@ -5,7 +5,7 @@
 
 const MAX_FILES = 5;
 const MAX_BYTES = 300_000;
-const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|request_log|zv_(update|signer|manifest|arch|mech|flight|robot|circuit)[\w.]*|ZvUpdate\w*\.java|ZvCommands\w*\.java|ZvAgentJs\.java|ZvVoiceLab\.kt|zv_voice_lab_patch|zv_client|webview_encryption_patch|wake_silent_patch|billing_core|license_restore)\b|^(Dockerfile|Build\.yml|package(-lock)?\.json|verify\.sh|assemble(_test)?\.py|requirements-verify\.txt|PROJECT_STATUS\.md|TASK-\d+\.md)$/i;
+const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|dev_server|request_log|zv_(update|signer|manifest|arch|mech|flight|robot|circuit)[\w.]*|ZvUpdate\w*\.java|ZvCommands\w*\.java|ZvAgentJs\.java|ZvVoiceLab\.kt|zv_voice_lab_patch|zv_client|webview_encryption_patch|wake_silent_patch|billing_core|license_restore)\b|^(Dockerfile|Build\.yml|package(-lock)?\.json|verify\.sh|assemble(_test)?\.py|requirements-verify\.txt|PROJECT_STATUS\.md|TASK-\d+\.md)$/i;
 
 const isAllowedPath = (p) => typeof p === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(p) && !PROTECTED.test(p);
 

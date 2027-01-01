@@ -1,0 +1,39 @@
+'use strict';
+const test = require('node:test'), assert = require('node:assert');
+const { registerDevAgent } = require('./dev_server');
+
+function memory() {
+  const m = new Map();
+  const transaction = (fn) => fn({ get: async (k) => m.get(k), set: (k, v) => m.set(k, v) });
+  return { transaction, byStatus: async (s) => [...m].filter(([k, v]) => k.startsWith('req_') && v.status === s).map(([, v]) => v) };
+}
+const env = { DEV_AGENT_ENABLED: '1', DEV_ADMIN_TOKEN: 'a'.repeat(32), DEV_LOG_SALT: 's'.repeat(16), DEV_GH_TOKEN: 't', DEV_OPENROUTER_KEY: 'k', DEV_MODEL: 'm' };
+
+test('off by default', () => {
+  assert.strictEqual(registerDevAgent({}, { env: {} }), false);
+});
+
+test('auth, then request, topup and run publish an agent branch', async () => {
+  const routes = {}, posted = [];
+  const app = { get: (p, f) => { routes[p] = f; }, post: (p, f) => { routes[p] = f; } };
+  const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+  const fetchFn = async (url, o = {}) => {
+    if (url.endsWith('/chat/completions')) return reply({ usage: { cost: 0.01 }, choices: [{ message: { content: '{"changes":[{"path":"a.html","content":"new"}]}' } }] });
+    if (url.includes('/contents/')) return reply({ encoding: 'base64', content: Buffer.from('old').toString('base64') });
+    if (o.method === 'POST') posted.push(url);
+    return reply({ object: { sha: '1' }, tree: { sha: '2' }, sha: '3' });
+  };
+  registerDevAgent(app, { env, fetchFn, stores: { ledger: memory(), log: memory() } });
+  const call = async (path, body, token = env.DEV_ADMIN_TOKEN) => {
+    const res = { code: 200, status(c) { this.code = c; return this; }, json(v) { this.body = v; } };
+    await routes[path]({ headers: { authorization: `Bearer ${token}` }, body }, res);
+    return res;
+  };
+  assert.strictEqual((await call('/dev/status', {}, 'wrong')).code, 401);
+  await call('/dev/topup', { id: 'first', usd: 10 });
+  const { body: { id } } = await call('/dev/request', { text: 'improve the page' });
+  const run = await call('/dev/run', { taskId: 't1', requestId: id, files: ['a.html'], maxUsd: 0.1 });
+  assert.strictEqual(run.body.ok, true);
+  assert.strictEqual(posted.length, 3);
+  assert.strictEqual((await call('/dev/status')).body.spent, 10000);
+});
