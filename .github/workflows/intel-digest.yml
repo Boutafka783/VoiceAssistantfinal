@@ -15,5 +15,9 @@ jobs:
           TOKEN: ${{ secrets.INTEL_CRON_TOKEN }}
           BASE: ${{ vars.INTEL_SERVER_URL || 'https://voiceassistantfinal.enzonic.dev' }}
         run: |
-          curl -fsS --max-time 150 --retry 2 --retry-delay 30 --retry-all-errors \
-            -X POST "$BASE/api/intel/digest/run" -H "Authorization: Bearer $TOKEN"
+          for S in "$BASE" https://voiceassistantfinal.enzonic.dev https://voiceassistantfinal-1.onrender.com; do
+            # يجرّب الخادم التالي فقط إذا كان الحالي لا يرد على /health
+            curl -fsS --max-time 60 -o /dev/null "$S/health" || continue
+            exec curl -fsS --max-time 150 -X POST "$S/api/intel/digest/run" -H "Authorization: Bearer $TOKEN"
+          done
+          echo "no server is reachable"; exit 1
