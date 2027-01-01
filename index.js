@@ -5225,7 +5225,7 @@ registerRepoAgent(app, OR_PAID
     : { apiKey: CLAUDE_API_KEY });
 
 // ── وكيل التطوير (للمالك فقط؛ مطفأ إلا إذا DEV_AGENT_ENABLED=1) ──
-try { require('./dev_server').registerDevAgent(app, { getDb: () => (firebaseReady ? db : null) }); }
+try { require('./dev_server').registerDevAgent(app, { getDb: () => (firebaseReady ? db : null), verifyUser: (t) => admin.auth().verifyIdToken(t, true) }); }
 catch (e) { console.warn('[dev-agent] not loaded:', e.message); }
 
 // ── قناة الاستخبارات ──
