@@ -79,3 +79,25 @@ test('github adapter only creates an agent branch', async () => {
   assert.strictEqual(posts[2][1].ref, 'refs/heads/agent/a');
   await assert.rejects(git.publish('main', [], 'm'), /BAD_BRANCH/);
 });
+
+test('edits are applied to large files only when each one is exact and unique', async () => {
+  const big = 'a'.repeat(2_000_000) + '<b>old</b>';
+  const run = async (edits) => {
+    let sent;
+    const ledger = createLedger(store());
+    await ledger.heartbeat('balance'); await ledger.heartbeat('feedback'); await ledger.recordTopup('t1', 10_000_000);
+    const agent = createDevAgent({
+      ledger, requests: { list: async () => [{ id: 'r1', text: 'x' }] },
+      model: async () => ({ cost: 1, edits }),
+      git: { read: async () => big, publish: async (b, changes) => { sent = changes; return 'url'; } },
+    });
+    return { out: await agent.run('task1', { requestId: 'r1', files: ['ui.js'], maxCost: 100 }), sent };
+  };
+  const good = await run([{ path: 'ui.js', old: '<b>old</b>', new: '<b>new</b>' }]);
+  assert.strictEqual(good.out.ok, true);
+  assert.ok(good.sent[0].content.endsWith('<b>new</b>'));
+  for (const bad of [[{ path: 'ui.js', old: 'aa', new: '' }], [{ path: 'ui.js', old: 'missing', new: '' }],
+    [{ path: 'index.js', old: '<b>', new: '' }], [{ path: 'ui.js', old: '<b>', new: 'z'.repeat(300_001) }]]) {
+    assert.strictEqual((await run(bad)).out.reason, 'BAD_CHANGES');
+  }
+});

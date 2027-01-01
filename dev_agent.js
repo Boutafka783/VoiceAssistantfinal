@@ -4,10 +4,28 @@
 // secrets) and never merges. The model is injected; no model is chosen here.
 
 const MAX_FILES = 5;
-const MAX_BYTES = 300_000;
+const MAX_BYTES = 300_000; // text the model may write in one file
+const MAX_FILE_BYTES = 5_000_000; // size of a file it may edit
 const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|dev_server|request_log|zv_(update|signer|manifest|arch|mech|flight|robot|circuit)[\w.]*|ZvUpdate\w*\.java|ZvCommands\w*\.java|ZvAgentJs\.java|ZvVoiceLab\.kt|zv_voice_lab_patch|zv_client|webview_encryption_patch|wake_silent_patch|billing_core|license_restore)\b|^(Dockerfile|Build\.yml|package(-lock)?\.json|verify\.sh|assemble(_test)?\.py|requirements-verify\.txt|PROJECT_STATUS\.md|TASK-\d+\.md)$/i;
 
 const isAllowedPath = (p) => typeof p === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(p) && !PROTECTED.test(p);
+
+/** Applies exact, unique replacements. Returns null if any edit is unsafe. */
+function applyEdits(current, edits) {
+  const next = new Map(), written = new Map();
+  for (const e of edits) {
+    if (!e || !Object.hasOwn(current, e.path) || typeof e.old !== 'string' || !e.old || typeof e.new !== 'string') return null;
+    const text = next.get(e.path) ?? current[e.path];
+    if (typeof text !== 'string') return null;
+    const at = text.indexOf(e.old);
+    if (at < 0 || text.indexOf(e.old, at + 1) >= 0) return null;
+    next.set(e.path, text.slice(0, at) + e.new + text.slice(at + e.old.length));
+    written.set(e.path, (written.get(e.path) || 0) + Buffer.byteLength(e.new));
+  }
+  if ([...written.values()].some((n) => n > MAX_BYTES)) return null;
+  const changes = [...next].map(([path, content]) => ({ path, content }));
+  return changes.every((c) => Buffer.byteLength(c.content) <= MAX_FILE_BYTES) ? changes : null;
+}
 
 function createDevAgent({ ledger, requests, model, git }) {
   const stop = (reason, extra) => ({ ok: false, reason, ...extra });
@@ -38,9 +56,10 @@ function createDevAgent({ ledger, requests, model, git }) {
       if (!Number.isSafeInteger(out?.cost) || out.cost < 0) return stop('UNKNOWN_COST');
       await ledger.settle(taskId, out.cost);
 
-      const changes = Array.isArray(out.changes) ? out.changes : [];
+      const edited = Array.isArray(out.edits);
+      const changes = edited ? applyEdits(current, out.edits) || [] : Array.isArray(out.changes) ? out.changes : [];
       const valid = changes.length > 0 && changes.every((c) => c && files.includes(c.path)
-        && typeof c.content === 'string' && Buffer.byteLength(c.content) <= MAX_BYTES)
+        && typeof c.content === 'string' && (edited || Buffer.byteLength(c.content) <= MAX_BYTES))
         && new Set(changes.map((c) => c.path)).size === changes.length;
       if (!valid) return stop('BAD_CHANGES');
 
@@ -70,8 +89,10 @@ function githubRepo({ repo, token, base = 'main', fetchFn = fetch }) {
     async read(path) {
       const file = await api(`contents/${encodeURIComponent(path)}?ref=${base}`);
       if (!file) return null;
-      // Above 1 MB the API returns no content: refuse rather than treat it as empty.
-      if (file.encoding !== 'base64') throw new Error('FILE_TOO_LARGE');
+      if (file.size > MAX_FILE_BYTES) throw new Error('FILE_TOO_LARGE');
+      // Above 1 MB the contents API returns no content: fetch the blob instead.
+      if (file.encoding !== 'base64') file.content = (await api(`git/blobs/${file.sha}`))?.content;
+      if (typeof file.content !== 'string') throw new Error('FILE_UNREADABLE');
       return Buffer.from(file.content, 'base64').toString('utf8');
     },
     async publish(branch, changes, message) {

@@ -37,3 +37,18 @@ test('auth, then request, topup and run publish an agent branch', async () => {
   assert.strictEqual(posted.length, 3);
   assert.strictEqual((await call('/dev/status')).body.spent, 10000);
 });
+
+test('large files are searched first, then edited from exact excerpts, and both calls are billed', async () => {
+  const { openRouterModel } = require('./dev_server');
+  const big = 'x'.repeat(500_000) + '<button id="go">Go</button>' + 'y'.repeat(500_000);
+  const sent = [];
+  const replies = ['{"search":["id=\\"go\\""]}', '{"edits":[]}'];
+  const fetchFn = async (url, o) => {
+    sent.push(o.body);
+    return { ok: true, json: async () => ({ usage: { cost: 0.01 }, choices: [{ message: { content: replies[sent.length - 1] } }] }) };
+  };
+  const out = await openRouterModel({ key: 'k', model: 'm', maxTokens: 10, fetchFn })({ request: 'r', files: { 'a.html': big } });
+  assert.strictEqual(out.cost, 20000);
+  assert.ok(sent[1].includes('<button id=\\\\\\"go'));
+  assert.ok(sent[1].length < 20_000);
+});
