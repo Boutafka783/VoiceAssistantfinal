@@ -1325,6 +1325,9 @@ jobs:
       - name: Apply silent wake word patch
         run: python wake_silent_patch.py
 
+      - name: Remember earlier chats
+        run: python chat_memory_patch.py
+
       - name: Final server failover pass (must run after every patch)
         run: python failover_final_patch.py
 
