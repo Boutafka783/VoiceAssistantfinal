@@ -87,6 +87,15 @@ public final class ZvUpdateClient {
                     + Base64.getEncoder().encodeToString(part.getValue());
             html = html.substring(0, m.end(1)) + url + html.substring(m.end() - 1);
         }
-        return html;
+        return badge(html, store.installedVersion());
+    }
+
+    /** Small mark that never takes touches: shown only when the page comes from a signed update. */
+    static String badge(String html, int version) {
+        String mark = "<div style=\"position:fixed;left:2px;bottom:2px;z-index:2147483647;pointer-events:none;"
+                + "font:10px sans-serif;color:#4ade80;background:rgba(0,0,0,.6);padding:1px 5px;border-radius:6px\""
+                + " dir=\"ltr\">v" + version + " &#10003;</div>";
+        int end = html.lastIndexOf("</body>");
+        return end < 0 ? html + mark : html.substring(0, end) + mark + html.substring(end);
     }
 }

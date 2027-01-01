@@ -43,7 +43,7 @@ test('java downloads, installs once and serves the signed page', async () => {
   server.close();
   const data = (type, text) => `data:${type};charset=utf-8;base64,${Buffer.from(text).toString('base64')}`;
   assert.deepStrictEqual(out.trim().split('\n'), ['true', 'false',
-    `<link rel="stylesheet" href="${data('text/css', 'b{}')}"><script src="${data('text/javascript', 'A=1')}"></script><script src="b.js"></script>`,
+    `<link rel="stylesheet" href="${data('text/css', 'b{}')}"><script src="${data('text/javascript', 'A=1')}"></script><script src="b.js"></script><div style="position:fixed;left:2px;bottom:2px;z-index:2147483647;pointer-events:none;font:10px sans-serif;color:#4ade80;background:rgba(0,0,0,.6);padding:1px 5px;border-radius:6px" dir="ltr">v1 &#10003;</div>`,
     'null']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
