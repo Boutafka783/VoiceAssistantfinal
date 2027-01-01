@@ -67,6 +67,16 @@ function createRequestLog(store, { salt, now = Date.now } = {}) {
       });
     },
 
+    /** The owner's automatic-run order: { files, maxCost, queuedAt, result? }. */
+    setJob(id, job) {
+      need(isStr(id, 32) && job && typeof job === 'object', 'BAD_JOB');
+      return store.transaction(async (t) => {
+        const r = await t.get(`req_${id}`);
+        need(r, 'NO_REQUEST');
+        t.set(`req_${id}`, { ...r, job, updatedAt: now() });
+      });
+    },
+
     /** Most requested first. */
     async list(status = 'new') {
       need(STATUSES.includes(status), 'BAD_STATUS');

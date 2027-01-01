@@ -3,10 +3,13 @@
 const crypto = require('crypto');
 const { createLedger, firestoreStore: ledgerStore } = require('./dev_budget');
 const { createRequestLog, firestoreStore: logStore } = require('./request_log');
-const { createDevAgent, githubRepo } = require('./dev_agent');
+const { createDevAgent, githubRepo, isAllowedPath } = require('./dev_agent');
 
 const OR = 'https://openrouter.ai/api/v1';
 const micro = (usd) => Math.ceil(usd * 1e6);
+const AUTO_EVERY_MS = 10 * 60_000;
+// Nothing was spent and the cause can go away by itself: try again later.
+const RETRY = /^(INSUFFICIENT|PAUSED|WATCHER_DOWN)/;
 const NOT_BILLED = [400, 401, 402, 403, 404, 429];
 
 const WHOLE = 60_000; // characters: smaller tasks send the files as they are
@@ -120,6 +123,8 @@ const PANEL = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><m
 <h3>1. تسجيل شحنة OpenRouter</h3><input id="usd" type="number" step="0.01" placeholder="المبلغ بالدولار"><input id="tid" placeholder="معرّف الشحنة، مثل topup-2026-12"><button id="topup">سجّل</button>
 <h3>2. الطلب</h3><textarea id="text" rows="4" placeholder="التحسين المطلوب"></textarea><button id="request">احفظ الطلب</button>
 <h3>3. التشغيل</h3><select id="file"><option>architecture_lab.html</option><option>mech_style.css</option><option>flight_analysis.js</option><option>robot_studio.html</option><option>circuit_sim.html</option></select><input id="max" type="number" step="0.05" value="0.50"><button id="run">شغّل الوكيل</button>
+<button id="queue">أضف للتنفيذ التلقائي</button><button id="list">الطابور والنتائج</button>
+<button id="pause">إيقاف الوكيل</button><button id="resume">استئناف</button>
 <pre id="out"></pre>
 <script>
 const $ = (i) => document.getElementById(i);
@@ -137,13 +142,18 @@ $('check').onclick = (e) => call('check', null, e.target);
 $('status').onclick = (e) => call('status', null, e.target);
 $('topup').onclick = (e) => call('topup', { id: $('tid').value.trim(), usd: Number($('usd').value) }, e.target);
 $('request').onclick = async (e) => { const d = await call('request', { text: $('text').value }, e.target); requestId = (d && d.ok && d.id) || ''; };
+$('queue').onclick = (e) => call('queue', { text: $('text').value, files: [$('file').value], maxUsd: Number($('max').value) }, e.target);
+$('list').onclick = (e) => call('queue', null, e.target);
+$('pause').onclick = (e) => call('pause', { paused: true }, e.target);
+$('resume').onclick = (e) => call('pause', { paused: false }, e.target);
 $('run').onclick = (e) => {
   if (!requestId) { $('out').textContent = 'احفظ الطلب أولاً'; return; }
   call('run', { taskId: 't' + Date.now(), requestId, files: [$('file').value], maxUsd: Number($('max').value) }, e.target);
 };
 </script></html>`;
 
-function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stores } = {}) {
+function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stores,
+  schedule = (fn) => setInterval(fn, AUTO_EVERY_MS).unref() } = {}) {
   if (env.DEV_AGENT_ENABLED !== '1') return false;
   const required = ['DEV_ADMIN_TOKEN', 'DEV_LOG_SALT', 'DEV_GH_TOKEN', 'DEV_OPENROUTER_KEY', 'DEV_MODEL'];
   const missing = required.filter((k) => !env[k]);
@@ -173,6 +183,34 @@ function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stor
     await requests.list('accepted');
     await ledger.heartbeat('feedback');
   };
+  const queued = async ({ requests }) => (await requests.list('accepted'))
+    .filter((r) => r.job && !r.job.result).sort((a, b) => a.job.queuedAt - b.job.queuedAt);
+  // Runs the oldest queued request that the budget covers. One at a time.
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const s = services();
+      const jobs = await queued(s);
+      if (!jobs.length) return;
+      const { available, paused } = await s.ledger.status();
+      const next = !paused && jobs.find((r) => r.job.maxCost <= available);
+      if (!next) return;
+      await checkWatchers(s);
+      // Same id on every attempt: the ledger refuses to pay for one order twice.
+      const out = await s.agent.run(`auto-${next.id}-${next.job.queuedAt}`,
+        { requestId: next.id, files: next.job.files, maxCost: next.job.maxCost });
+      if (!out.ok && RETRY.test(out.reason)) return;
+      await s.requests.setJob(next.id, { ...next.job, result: out.ok ? out.url : out.reason });
+      if (out.ok) await s.requests.setStatus(next.id, 'done', 'agent');
+    } catch (e) {
+      console.warn('[dev-agent] auto', e.message);
+    } finally {
+      busy = false;
+    }
+  };
+  schedule(tick);
   const expected = Buffer.from(`Bearer ${env.DEV_ADMIN_TOKEN}`);
   const route = (method, path, fn) => app[method](`/dev/${path}`, async (req, res) => {
     const got = Buffer.from(String(req.headers.authorization || ''));
@@ -195,6 +233,21 @@ function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stor
     if (r.ok) await s.requests.setStatus(r.id, 'accepted', 'owner');
     return r;
   });
+  route('post', 'queue', async (s, b) => {
+    const maxCost = micro(Number(b.maxUsd));
+    if (!Array.isArray(b.files) || !b.files.length || b.files.length > 5 || !b.files.every(isAllowedPath)) throw new Error('FORBIDDEN_FILES');
+    if (!Number.isSafeInteger(maxCost) || maxCost <= 0) throw new Error('BAD_MAX');
+    const r = await s.requests.submit('owner', b.text);
+    if (!r.ok) return r;
+    await s.requests.setJob(r.id, { files: b.files, maxCost, queuedAt: Date.now() });
+    await s.requests.setStatus(r.id, 'accepted', 'owner');
+    return { ...r, queued: true };
+  });
+  route('get', 'queue', async (s) => ({
+    waiting: (await queued(s)).map((r) => ({ text: r.text, ...r.job })),
+    finished: [...await s.requests.list('done'), ...await s.requests.list('accepted')]
+      .filter((r) => r.job?.result).map((r) => ({ text: r.text, result: r.job.result })),
+  }));
   route('post', 'run', async (s, b) => {
     await checkWatchers(s);
     return s.agent.run(b.taskId, { requestId: b.requestId, files: b.files, maxCost: micro(Number(b.maxUsd)) });

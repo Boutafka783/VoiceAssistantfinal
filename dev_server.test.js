@@ -76,3 +76,31 @@ test('readiness check only reads, and reports what is missing', async () => {
   assert.strictEqual((await check()).ready, true);
   assert.ok(methods.every((m) => m === 'GET'));
 });
+
+test('a queued order waits for money, then runs once by itself', async () => {
+  const routes = {};
+  const app = { get: (p, f) => { routes[`get ${p}`] = f; }, post: (p, f) => { routes[`post ${p}`] = f; } };
+  let tick, paid = 0;
+  const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+  const fetchFn = async (url) => {
+    if (url.endsWith('/chat/completions')) { paid++; return reply({ usage: { cost: 0.01 }, choices: [{ message: { content: '{"edits":[{"path":"a.html","old":"old","new":"new"}]}' } }] }); }
+    if (url.includes('/contents/')) return reply({ encoding: 'base64', content: Buffer.from('old').toString('base64') });
+    return reply({ object: { sha: '1' }, tree: { sha: '2' }, sha: '3' });
+  };
+  registerDevAgent(app, { env, fetchFn, stores: { ledger: memory(), log: memory() }, schedule: (fn) => { tick = fn; } });
+  const call = async (key, body) => {
+    const res = { status() { return this; }, json(v) { this.body = v; } };
+    await routes[key]({ headers: { authorization: `Bearer ${env.DEV_ADMIN_TOKEN}` }, body }, res);
+    return res.body;
+  };
+  assert.strictEqual((await call('post /dev/queue', { text: 'improve the page', files: ['a.html'], maxUsd: 0.1 })).queued, true);
+  await tick();
+  assert.strictEqual(paid, 0);
+  await call('post /dev/topup', { id: 'first', usd: 10 });
+  await tick();
+  await tick();
+  assert.strictEqual(paid, 1);
+  const state = await call('get /dev/queue');
+  assert.strictEqual(state.waiting.length, 0);
+  assert.match(state.finished[0].result, /compare/);
+});
