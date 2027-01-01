@@ -10,6 +10,12 @@ public final class ZvCommandsTest {
         check("افْتَحْ مختبر الميكانيك", "open:mech");
         check("Open the flight lab", "open:flight");
         check("open robot workshop", "open:robot");
+        check("افتحلي ورشة الدوائر", "open:circuit");
+        check("ممكن تفتحلي ورشة الميكانيك", "open:mech");
+        check("تنجم تحل ورشة الروبوت", "open:robot");
+        check("حلي ورشة الطيران", "open:flight");
+        check("كيفاش تفتح ورشة الدوائر", null);
+        check("لا تفتحلي ورشة الدوائر", null);
         check("تراجع", "click:btnUndo");
         check("افتح الراسم", "click:btnScope");
         check("اخرج من الورشة", "back");

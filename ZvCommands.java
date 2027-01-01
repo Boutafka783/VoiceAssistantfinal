@@ -9,8 +9,8 @@ import java.util.regex.Pattern;
 
 /** Local voice commands: only a short, exact sentence is a command; everything else goes to the AI. */
 public final class ZvCommands {
-    private static final Set<String> FILLERS = words("ورشه الورشه مختبر المختبر تاع ديال من فضلك لي ليا the lab workshop please");
-    private static final Set<String> OPEN = words("افتح حل open");
+    private static final Set<String> FILLERS = words("ورشه الورشه مختبر المختبر تاع ديال من فضلك لي ليا the lab workshop please ممكن تنجم تقدر بالله");
+    private static final Set<String> OPEN = words("افتح حل open افتحي افتحلي افتحلنا حلي حللي حلنا تفتح تفتحلي تحل تحلي");
     private static final String[][] LABS = {
         {"arch", "العماره عماره المعماري architecture"},
         {"mech", "الميكانيك ميكانيك الميكانيكي الميكانيكيه mechanical mechanics"},
