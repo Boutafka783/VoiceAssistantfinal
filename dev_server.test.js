@@ -52,3 +52,27 @@ test('large files are searched first, then edited from exact excerpts, and both 
   assert.ok(sent[1].includes('<button id=\\\\\\"go'));
   assert.ok(sent[1].length < 20_000);
 });
+
+test('readiness check only reads, and reports what is missing', async () => {
+  const routes = {}, methods = [];
+  const app = { get: (p, f) => { routes[p] = f; }, post: () => {} };
+  let guarded = false;
+  const fetchFn = async (url, o = {}) => {
+    methods.push(o.method || 'GET');
+    const body = url.endsWith('/key') ? { data: { limit: 5 } } : url.endsWith('/models') ? { data: [{ id: 'm' }] }
+      : url.includes('/branches/') ? { protected: guarded } : {};
+    return { ok: true, json: async () => body };
+  };
+  registerDevAgent(app, { env, fetchFn, stores: { ledger: memory(), log: memory() } });
+  const check = async () => {
+    const res = { status() { return this; }, json(v) { this.body = v; } };
+    await routes['/dev/check']({ headers: { authorization: `Bearer ${env.DEV_ADMIN_TOKEN}` } }, res);
+    return res.body;
+  };
+  const first = await check();
+  assert.strictEqual(first.ready, false);
+  assert.strictEqual(first.checks.mainProtected.ok, false);
+  guarded = true;
+  assert.strictEqual((await check()).ready, true);
+  assert.ok(methods.every((m) => m === 'GET'));
+});

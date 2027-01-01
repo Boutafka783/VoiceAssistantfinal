@@ -80,11 +80,43 @@ function openRouterModel({ key, model, maxTokens, fetchFn = fetch }) {
   };
 }
 
+/** Free readiness check: only GET requests and database reads. No model call, no writes. */
+async function preflight({ env, services, fetchFn }) {
+  const repo = env.DEV_GH_REPO || 'Boutafka783/VoiceAssistantfinal';
+  const get = async (url, token) => {
+    const res = await fetchFn(url, { signal: AbortSignal.timeout(20_000),
+      headers: { authorization: `Bearer ${token}`, 'user-agent': 'zevorix-dev-agent' } });
+    if (!res.ok) throw new Error(`HTTP_${res.status}`);
+    return res.json();
+  };
+  const checks = {};
+  const check = async (name, fn) => {
+    try { checks[name] = { ok: true, ...await fn() }; }
+    catch (e) { checks[name] = { ok: false, error: /^[A-Z0-9_]+$/.test(e.message) ? e.message : 'FAILED' }; }
+  };
+  await check('database', async () => {
+    const { ledger, requests } = services();
+    await ledger.status();
+    await requests.list('accepted');
+  });
+  await check('githubRead', async () => { await get(`https://api.github.com/repos/${repo}/contents/package.json`, env.DEV_GH_TOKEN); });
+  await check('mainProtected', async () => ({ ok: (await get(`https://api.github.com/repos/${repo}/branches/main`, env.DEV_GH_TOKEN)).protected === true }));
+  await check('openRouterKey', async () => {
+    const { data } = await get(`${OR}/key`, env.DEV_OPENROUTER_KEY);
+    return { spendingLimit: data?.limit ?? null, ok: data?.limit != null };
+  });
+  await check('model', async () => {
+    const { data } = await get(`${OR}/models`, env.DEV_OPENROUTER_KEY);
+    return { id: env.DEV_MODEL, ok: data.some((m) => m.id === env.DEV_MODEL) };
+  });
+  return { ready: Object.values(checks).every((c) => c.ok), checks };
+}
+
 // Static control page: holds no secret; the owner types the admin token, kept in memory only.
 const PANEL = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zevorix Dev</title>
 <style>:root{color-scheme:light dark}body{font:16px sans-serif;margin:16px}input,textarea,select,button{width:100%;box-sizing:border-box;padding:10px;margin:4px 0;font:inherit}pre{white-space:pre-wrap;direction:ltr;word-break:break-all}</style>
 <input id="token" type="password" placeholder="DEV_ADMIN_TOKEN" autocomplete="off">
-<button id="status">الرصيد</button>
+<button id="check">فحص الجاهزية (مجاني)</button><button id="status">الرصيد</button>
 <h3>1. تسجيل شحنة OpenRouter</h3><input id="usd" type="number" step="0.01" placeholder="المبلغ بالدولار"><input id="tid" placeholder="معرّف الشحنة، مثل topup-2026-12"><button id="topup">سجّل</button>
 <h3>2. الطلب</h3><textarea id="text" rows="4" placeholder="التحسين المطلوب"></textarea><button id="request">احفظ الطلب</button>
 <h3>3. التشغيل</h3><select id="file"><option>architecture_lab.html</option><option>mech_style.css</option><option>flight_analysis.js</option><option>robot_studio.html</option><option>circuit_sim.html</option></select><input id="max" type="number" step="0.05" value="0.50"><button id="run">شغّل الوكيل</button>
@@ -101,6 +133,7 @@ async function call(path, body, button) {
     return data;
   } catch (e) { $('out').textContent = String(e); } finally { button.disabled = false; }
 }
+$('check').onclick = (e) => call('check', null, e.target);
 $('status').onclick = (e) => call('status', null, e.target);
 $('topup').onclick = (e) => call('topup', { id: $('tid').value.trim(), usd: Number($('usd').value) }, e.target);
 $('request').onclick = async (e) => { const d = await call('request', { text: $('text').value }, e.target); requestId = (d && d.ok && d.id) || ''; };
@@ -153,6 +186,7 @@ function registerDevAgent(app, { getDb, env = process.env, fetchFn = fetch, stor
   });
 
   app.get('/dev/panel', (req, res) => res.type('html').send(PANEL));
+  route('get', 'check', () => preflight({ env, services, fetchFn }));
   route('get', 'status', (s) => s.ledger.status());
   route('post', 'topup', (s, b) => s.ledger.recordTopup(b.id, micro(Number(b.usd))));
   route('post', 'pause', (s, b) => s.ledger.setPaused(b.paused, 'owner'));
