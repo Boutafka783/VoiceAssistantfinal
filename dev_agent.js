@@ -83,7 +83,7 @@ function createDevAgent({ ledger, requests, model, git, freeModel }) {
 
       const branch = `agent/${taskId}`;
       try {
-        return { ok: true, branch, url: await git.publish(branch, changes, `agent: ${taskId}`) };
+        return { ok: true, ...(free && { free }), branch, url: await git.publish(branch, changes, `agent: ${taskId}`) };
       } catch (e) {
         return stop('PUBLISH_FAILED', { changes }); // paid work is handed back, not lost
       }

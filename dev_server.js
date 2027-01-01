@@ -206,7 +206,8 @@ function registerDevAgent(app, { getDb, verifyUser, env = process.env, fetchFn =
       reviewer: openRouterReviewer({ key: env.DEV_OPENROUTER_KEY, model: env.DEV_REVIEW_MODEL, fetchFn }),
       freeReviewer: freeOn ? openRouterReviewer({ key: env.DEV_OPENROUTER_KEY, model: freeRev, fetchFn }) : undefined,
       store: stores ? stores.pipeline : logStore(db, 'dev_pipeline'),
-      checkWatchers: () => checkWatchers({ ledger, requests }) });
+      checkWatchers: () => checkWatchers({ ledger, requests }),
+      models: { dev: env.DEV_MODEL, rev: env.DEV_REVIEW_MODEL, freeDev, freeRev } });
     cached = { ledger, requests, agent, pipeline };
     return cached;
   };

@@ -41,7 +41,7 @@ function checkPlan(p) {
   return { maxCost, reviewMaxCost, dailyTasks, minUsers, workshops };
 }
 
-function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, store, checkWatchers, now = Date.now }) {
+function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, store, checkWatchers, models = {}, now = Date.now }) {
   const EMPTY = { plan: null, updates: {}, history: [], day: '', today: 0, lastError: null };
   const state = () => store.transaction(async (t) => ({ ...EMPTY, ...(await t.get('state')) }));
   const change = (fn) => store.transaction(async (t) => {
@@ -98,11 +98,11 @@ function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, 
       if (!Number.isSafeInteger(out?.cost)) return { ok: false, issues: ['UNKNOWN_COST'], after };
       await ledger.settle(`rev-${taskId}`, out.cost);
     }
-    return { ok: out.approved === true, issues: out.issues || [], after };
+    return { ok: out.approved === true, free, issues: out.issues || [], after };
   }
 
   // Update candidate: an UNSIGNED manifest. Signing stays with the owner (zv_signer.html).
-  async function candidate(r, file, after, branch, url) {
+  async function candidate(r, file, after, branch, url, used) {
     const w = r.task.workshop;
     const old = (await git.read(`zv_${w}.txt`)) || '';
     const version = Number(/^version (\d+)$/m.exec(old)?.[1] || 0) + 1;
@@ -110,7 +110,7 @@ function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, 
     files.set(file, createHash('sha256').update(after).digest('hex'));
     const manifest = ['zevorix-update 1', `version ${version}`,
       ...[...files].sort().map(([n, h]) => `file ${n} ${h}`)].join('\n') + '\n';
-    await change((s) => { s.updates[w] = { requestId: r.id, text: r.text, file, version, branch, url, manifest, at: now() }; });
+    await change((s) => { s.updates[w] = { requestId: r.id, text: r.text, file, version, branch, url, manifest, used, at: now() }; });
   }
 
   async function develop(r, plan) {
@@ -126,10 +126,16 @@ function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, 
     if (!out.ok && (limited || WAIT.test(out.reason))) return save(r, { state: 'queued', waiting: limited ? out.detail : out.reason });
     await change((s) => { s.today += 1; });
     let issues = [out.reason];
+    // Which model did the work, and whether it was the free one.
+    const pick = (free, paid, fallback) => ({ model: (free ? fallback : paid) || '', free: !!free });
+    const used = out.ok ? { dev: pick(out.free, models.dev, models.freeDev) } : null;
     if (out.ok) {
       const result = await review(r, out.branch, w.file, taskId, plan);
+      // free stays undefined when no model reviewed (static checks refused the change).
+      if (result.free !== undefined) used.review = pick(result.free, models.rev, models.freeRev);
+      await change((s) => { s.lastUsed = { ...used, at: now() }; });
       if (result.ok) {
-        await candidate(r, w.file, result.after, out.branch, out.url);
+        await candidate(r, w.file, result.after, out.branch, out.url, used);
         return save(r, { state: 'awaiting_owner', attempts: attempt, branch: out.branch, url: out.url, issues: [], waiting: null });
       }
       issues = result.issues.map((x) => String(x).slice(0, 200)).slice(0, 8);
@@ -196,7 +202,10 @@ function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, 
     async overview() {
       const s = await state();
       const rows = await all();
-      return { budget: await ledger.status(), plan: s.plan, updates: s.updates, history: s.history, today: s.today, lastError: s.lastError,
+      const budget = await ledger.status();
+      // True when the next task cannot be covered by the paid budget.
+      const freeNow = !!freeReviewer && !!s.plan && budget.available < s.plan.maxCost + s.plan.reviewMaxCost;
+      return { budget, freeNow, lastUsed: s.lastUsed || null, plan: s.plan, updates: s.updates, history: s.history, today: s.today, lastError: s.lastError,
         agents: Object.entries(WORKSHOPS).map(([id, w]) => ({ id, name: w.name, file: w.file,
           active: !!s.plan?.workshops[id], running: rows.some((r) => r.task?.workshop === id && r.task.state === 'running') })),
         requests: rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100)

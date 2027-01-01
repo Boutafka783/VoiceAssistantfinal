@@ -136,3 +136,33 @@ test('free models take over when money runs out, and charge nothing', async () =
     assert.strictEqual(money.spent + money.reserved, 0);
   }
 });
+
+test('the cycle records the free models and the dashboard is told', async () => {
+  const routes = {}; let run;
+  const app = { get: (p, f) => { routes[p] = f; }, post: (p, f) => { routes[p] = f; } };
+  const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+  const fetchFn = async (url, o = {}) => {
+    if (url.endsWith('/chat/completions')) {
+      const content = JSON.parse(o.body).model === 'b:free' ? '{"approved":true}' : '{"edits":[{"path":"mech_style.css","old":"red","new":"tan"}]}';
+      return reply({ usage: { cost: 0 }, choices: [{ message: { content } }] });
+    }
+    if (url.includes('/contents/mech_style.css')) return reply({ encoding: 'base64', content: Buffer.from(url.includes('agent') ? 'a{color:tan}' : 'a{color:red}').toString('base64') });
+    if (url.includes('/contents/')) return reply({ encoding: 'base64', content: '' });
+    if (url.includes('/branches/')) return reply({ protected: true });
+    if (url.endsWith('/key')) return reply({ data: { limit: 5 } });
+    if (url.endsWith('/models')) return reply({ data: ['m', 'r', 'a:free', 'b:free'].map((id) => ({ id })) });
+    return reply({ object: { sha: '1' }, tree: { sha: '2' }, sha: '3' });
+  };
+  registerDevAgent(app, { env: { ...env, DEV_PIPELINE: '1', DEV_REVIEW_MODEL: 'r', DEV_MODEL_FREE: 'a:free', DEV_REVIEW_MODEL_FREE: 'b:free' },
+    fetchFn, stores: { ledger: memory(), log: memory(), pipeline: memory() }, schedule: (f) => { run = f; } });
+  const call = async (path, body) => {
+    const res = { status() { return this; }, json(v) { this.body = v; } };
+    await routes[path]({ headers: { authorization: `Bearer ${env.DEV_ADMIN_TOKEN}` }, body }, res);
+    return res.body;
+  };
+  await call('/dev/plan', { plan: { maxCost: 300000, reviewMaxCost: 50000, dailyTasks: 3, minUsers: 1, workshops: { mech: { priority: 3, goals: ['change the colour'] } } } });
+  await run();
+  const view = await call('/dev/overview');
+  assert.strictEqual(view.freeNow, true);
+  assert.deepStrictEqual(view.updates.mech.used, { dev: { model: 'a:free', free: true }, review: { model: 'b:free', free: true } });
+});

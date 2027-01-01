@@ -71,3 +71,8 @@ test('too few votes or a dead watcher spend nothing', async () => {
   assert.match((await x.pipeline.tick()).skipped, /WATCHER_DOWN/);
   assert.strictEqual(x.notes.length, 0);
 });
+
+test('dashboard script still parses', () => {
+  const page = require('./dev_dashboard');
+  new (require('vm').Script)(page.split('<script>')[1].split('</script>')[0]);
+});
