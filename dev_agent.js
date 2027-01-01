@@ -57,7 +57,10 @@ function createDevAgent({ ledger, requests, model, git }) {
       } catch (e) {
         // Unknown billing outcome keeps the money held.
         if (e.notBilled === true) await ledger.release(taskId);
-        return stop('MODEL_FAILED');
+        // Only a status code or a fixed word reaches the owner, never the provider's text.
+        const detail = /^MODEL_\d{3}$/.test(e.message) ? e.message
+          : e.name === 'TimeoutError' ? 'TIMEOUT' : 'NO_RESPONSE';
+        return stop('MODEL_FAILED', { detail });
       }
       if (!Number.isSafeInteger(out?.cost) || out.cost < 0) return stop('UNKNOWN_COST');
       await ledger.settle(taskId, out.cost);
