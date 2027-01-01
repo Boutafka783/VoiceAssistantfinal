@@ -1027,6 +1027,7 @@ jobs:
         run: |
           [ -f zevorix_admin_patch.py ] || { echo "❌ ERROR: zevorix_admin_patch.py not found in repo root!"; exit 1; }
           python zevorix_admin_patch.py .
+          python admin_tools_patch.py .
           P=app/src/main/java/com/zevorix/assistant
           [ -f "$P/AdminStatsActivity.kt" ] || { echo "❌ ERROR: AdminStatsActivity.kt missing after patch"; exit 1; }
           grep -q "AdminStatsActivity" app/src/main/AndroidManifest.xml || { echo "❌ ERROR: AdminStatsActivity not in manifest"; exit 1; }
