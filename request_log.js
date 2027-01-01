@@ -77,6 +77,16 @@ function createRequestLog(store, { salt, now = Date.now } = {}) {
       });
     },
 
+    /** Pipeline state of a request (workshop, state, attempts). Server code only. */
+    setTask(id, task) {
+      need(isStr(id, 32) && task && typeof task === 'object', 'BAD_TASK');
+      return store.transaction(async (t) => {
+        const r = await t.get(`req_${id}`);
+        need(r, 'NO_REQUEST');
+        t.set(`req_${id}`, { ...r, task: JSON.parse(JSON.stringify(task)), updatedAt: now() });
+      });
+    },
+
     /** Most requested first. */
     async list(status = 'new') {
       need(STATUSES.includes(status), 'BAD_STATUS');

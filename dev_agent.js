@@ -6,7 +6,7 @@
 const MAX_FILES = 5;
 const MAX_BYTES = 300_000; // text the model may write in one file
 const MAX_FILE_BYTES = 5_000_000; // size of a file it may edit
-const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|dev_server|request_log|zv_(update|signer|manifest|arch|mech|flight|robot|circuit)[\w.]*|ZvUpdate\w*\.java|ZvCommands\w*\.java|ZvAgentJs\.java|ZvVoiceLab\.kt|zv_voice_lab_patch|zv_client|webview_encryption_patch|wake_silent_patch|billing_core|license_restore)\b|^(Dockerfile|Build\.yml|package(-lock)?\.json|verify\.sh|assemble(_test)?\.py|requirements-verify\.txt|PROJECT_STATUS\.md|TASK-\d+\.md)$/i;
+const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|dev_server|dev_pipeline|dev_review|dev_dashboard|request_log|zv_(update|signer|manifest|arch|mech|flight|robot|circuit)[\w.]*|ZvUpdate\w*\.java|ZvCommands\w*\.java|ZvAgentJs\.java|ZvVoiceLab\.kt|zv_voice_lab_patch|zv_client|webview_encryption_patch|wake_silent_patch|billing_core|license_restore)\b|^(Dockerfile|Build\.yml|package(-lock)?\.json|verify\.sh|assemble(_test)?\.py|requirements-verify\.txt|PROJECT_STATUS\.md|TASK-\d+\.md)$/i;
 
 const isAllowedPath = (p) => typeof p === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(p) && !PROTECTED.test(p);
 
@@ -38,7 +38,7 @@ function createDevAgent({ ledger, requests, model, git }) {
 
   return {
     /** files: the only paths the owner lets this task change. maxCost: micro-dollars. */
-    async run(taskId, { requestId, files, maxCost }) {
+    async run(taskId, { requestId, files, maxCost, note = '' }) {
       if (!/^[A-Za-z0-9_-]{1,60}$/.test(taskId || '')) return stop('BAD_TASK');
       if (!Array.isArray(files) || !files.length || files.length > MAX_FILES || !files.every(isAllowedPath)) return stop('FORBIDDEN_FILES');
       const request = (await requests.list('accepted')).find((r) => r.id === requestId);
@@ -53,7 +53,7 @@ function createDevAgent({ ledger, requests, model, git }) {
 
       let out;
       try {
-        out = await model({ request: request.text, files: current, maxCost });
+        out = await model({ request: request.text + note, files: current, maxCost });
       } catch (e) {
         // Unknown billing outcome keeps the money held.
         if (e.notBilled === true) await ledger.release(taskId);
@@ -89,8 +89,8 @@ function githubRepo({ repo, token, base = 'main', fetchFn = fetch }) {
     return res.json();
   };
   return {
-    async read(path) {
-      const file = await api(`contents/${encodeURIComponent(path)}?ref=${base}`);
+    async read(path, ref = base) {
+      const file = await api(`contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`);
       if (!file) return null;
       if (file.size > MAX_FILE_BYTES) throw new Error('FILE_TOO_LARGE');
       // Above 1 MB the contents API returns no content: fetch the blob instead.
