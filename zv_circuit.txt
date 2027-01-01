@@ -1,0 +1,3 @@
+zevorix-update 1
+version 1
+file circuit_sim.html da71a09c4689a1df9852afda42c19f20fce0606ab2d7364c178bc560ae6395e4

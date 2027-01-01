@@ -1,3 +1,3 @@
 zevorix-update 1
-version 2
-file architecture_lab.html 3497c1f33abd0d34449497ca0a03a303f5cec5946135c0181e4c2acb7b381522
+version 1
+file robot_studio.html 102eb44f2175e79f0129a58fb8a708c5abab551669042089463b61df3eea99f2
