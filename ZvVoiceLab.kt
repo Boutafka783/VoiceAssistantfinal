@@ -13,6 +13,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import com.zevorix.assistant.viewmodel.AppLanguage
+import org.json.JSONObject
+import org.json.JSONTokener
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -44,7 +50,9 @@ object ZvVoiceLab {
     /** A workshop command is taken only while the matching workshop is on screen. */
     fun canRun(command: String): Boolean {
         val top = visible.lastOrNull() ?: return false
-        if (command == "back") return top.javaClass in screens.values
+        if (command == "back" || command == "stopagent" || command.startsWith("ask:") || command.startsWith("agent:")) {
+            return top.javaClass in screens.values
+        }
         return top is com.zevorix.assistant.CircuitSimulatorActivity
     }
 
@@ -52,6 +60,53 @@ object ZvVoiceLab {
         val top = visible.lastOrNull() ?: return
         if (command == "back") top.finish()
         else (top as? com.zevorix.assistant.CircuitSimulatorActivity)?.zvClick(command.removePrefix("click:"))
+    }
+
+    /** Hands the request to the agent of the workshop on screen; [say] gets the start notice and then the result. */
+    fun agent(command: String, language: AppLanguage, say: (String) -> Unit) {
+        val top = visible.lastOrNull() ?: return
+        val lab = screens.entries.firstOrNull { it.value == top.javaClass }?.key ?: return
+        val web = findWeb(top.window.decorView) ?: return say(language.tr("الورشة لم تُحمّل بعد.", "The workshop is still loading."))
+        if (command == "stopagent") {
+            web.evaluateJavascript(ZvAgentJs.stop(lab)) { say(language.tr("طلبت من الوكيل التوقف.", "Asked the agent to stop.")) }
+            return
+        }
+        val ask = command.startsWith("ask:")
+        val text = JSONObject.quote(command.substringAfter(':'))
+        web.evaluateJavascript(ZvAgentJs.start(lab, ask, text)) { result ->
+            when (decode(result)) {
+                "ok" -> {
+                    say(language.tr("أرسلت الطلب إلى الوكيل.", "Sent it to the agent."))
+                    watch(top, web, ZvAgentJs.poll(lab, ask), 0, language, say)
+                }
+                "busy" -> say(language.tr("الوكيل مشغول بطلب آخر.", "The agent is still busy."))
+                else -> say(language.tr("هذه الورشة لا توفر هذا الطلب.", "This workshop can't do that."))
+            }
+        }
+    }
+
+    private fun watch(owner: Activity, web: WebView, script: String, tries: Int, language: AppLanguage, say: (String) -> Unit) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            // The page is gone or hidden: stop watching (never touch a destroyed WebView).
+            if (owner !in visible || owner.isDestroyed) return@postDelayed
+            web.evaluateJavascript(script) { result ->
+                val reply = decode(result)
+                when {
+                    reply.isNotEmpty() -> say(reply.trim().take(600).ifEmpty { language.tr("انتهى الوكيل، راجع الورشة.", "The agent finished; check the workshop.") })
+                    tries >= 300 -> say(language.tr("الوكيل لم ينته بعد، راجع الورشة.", "The agent is still working; check the workshop."))
+                    else -> watch(owner, web, script, tries + 1, language, say)
+                }
+            }
+        }, 3_000L)
+    }
+
+    private fun decode(result: String?): String =
+        try { JSONTokener(result ?: "null").nextValue() as? String ?: "" } catch (_: Exception) { "" }
+
+    private fun findWeb(view: View): WebView? {
+        if (view is WebView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) findWeb(view.getChildAt(i))?.let { return it }
+        return null
     }
 
     fun open(context: Context, lab: String): Int {

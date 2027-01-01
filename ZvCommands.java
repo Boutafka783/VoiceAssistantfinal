@@ -4,6 +4,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Local voice commands: only a short, exact sentence is a command; everything else goes to the AI. */
 public final class ZvCommands {
@@ -29,10 +31,30 @@ public final class ZvCommands {
         {"back", "ارجع", "اخرج", "خرج", "back"},
     };
 
+    // Agent requests spend credits, so they need an explicit lead-in at the start of the sentence.
+    private static final Pattern STOP_AGENT = Pattern.compile("^(?:وقف|حبس|أوقف|اوقف) (?:ال)?وكيل[ .!،]*$");
+    private static final Pattern ASK = Pattern.compile(
+            "^(?:(?:[اأإ]سأل|[اأإ]سال|سول|سقسي) (?:ال)?وكيل|ask (?:the )?agent)(?!\\p{L})[ ،,:.]*(.+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RUN = Pattern.compile(
+            "^(?:(?:يا )?وكيل|(?:قل|قول) (?:لل|ل ?ال)وكيل|agent)(?!\\p{L})[ ،,:.]*(.+)$", Pattern.CASE_INSENSITIVE);
+
     private ZvCommands() { }
 
-    /** "open:&lt;lab&gt;", "click:&lt;button id&gt;", "back", or null. */
+    private static String agent(String heard) {
+        String text = heard.replaceAll("[\u064B-\u065F\u0640]", "").trim().replaceAll("\\s+", " ");
+        if (STOP_AGENT.matcher(text).matches()) return "stopagent";
+        Matcher m = ASK.matcher(text);
+        if (m.matches()) return "ask:" + cut(m.group(1));
+        m = RUN.matcher(text);
+        return m.matches() ? "agent:" + cut(m.group(1)) : null;
+    }
+
+    private static String cut(String s) { return s.length() > 300 ? s.substring(0, 300) : s; }
+
+    /** "open:&lt;lab&gt;", "click:&lt;button id&gt;", "back", "ask:&lt;text&gt;", "agent:&lt;text&gt;", "stopagent", or null. */
     public static String parse(String heard) {
+        String forAgent = agent(heard);
+        if (forAgent != null) return forAgent;
         List<String> said = new ArrayList<>();
         for (String w : normalize(heard).split(" ")) if (!w.isEmpty() && !FILLERS.contains(w)) said.add(w);
         if (said.isEmpty() || said.size() > 3) return null;

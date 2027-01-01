@@ -20,6 +20,15 @@ public final class ZvCommandsTest {
         check("how do I open a circuit breaker", null);
         check("إفتح", null);
         check("أغلق", null);
+        check("وكيل ارسم دائرة LED بمقاومة", "agent:ارسم دائرة LED بمقاومة");
+        check("يا وكيل، صمم بيت", "agent:صمم بيت");
+        check("قول للوكيل زيد ترس", "agent:زيد ترس");
+        check("إسأل الوكيل علاش المصباح طافي", "ask:علاش المصباح طافي");
+        check("Ask the agent why it is off", "ask:why it is off");
+        check("وقف الوكيل", "stopagent");
+        check("الوكيل ديالي ما خدمش", null);
+        check("وكيل", null);
+        check("وكيلة السفر غالية", null);
         System.out.println("ZvCommands OK");
     }
 }

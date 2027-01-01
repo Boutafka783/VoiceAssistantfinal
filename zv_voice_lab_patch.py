@@ -13,8 +13,9 @@ def edit(path, old, new):
     open(path, "w", encoding="utf-8", newline="\n").write(s.replace(old, new))
 
 
-java = open("ZvCommands.java", encoding="utf-8").read()
-open(SERVICE + "ZvCommands.java", "w", encoding="utf-8", newline="\n").write("package com.zevorix.assistant.service;\n\n" + java)
+for name in ("ZvCommands.java", "ZvAgentJs.java"):
+    java = open(name, encoding="utf-8").read()
+    open(SERVICE + name, "w", encoding="utf-8", newline="\n").write("package com.zevorix.assistant.service;\n\n" + java)
 open(SERVICE + "ZvVoiceLab.kt", "w", encoding="utf-8", newline="\n").write(open("ZvVoiceLab.kt", encoding="utf-8").read())
 
 WAKE = SERVICE + "WakeWordService.kt"
@@ -57,17 +58,28 @@ edit(FREE, """    // -----------------------------------------------------------
 
     private fun runCommand(command: String, heard: String) {
         if (finished) return
+        if (command.startsWith("ask:") || command.startsWith("agent:") || command == "stopagent") {
+            resetIdleTimer()
+            ZvVoiceLab.agent(command, AppLanguage.detect(heard)) { reply ->
+                if (!finished) {
+                    resetIdleTimer()
+                    engine.zvSay(reply)
+                } else android.widget.Toast.makeText(appContext, reply, android.widget.Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         if (!command.startsWith("open:")) {
             ZvVoiceLab.run(command)
             engine.zvResume()
             return
         }
         val language = AppLanguage.detect(heard)
+        if (!command.startsWith("open:")) return
         inWorkshop = true
         when (ZvVoiceLab.open(appContext, command.removePrefix("open:"))) {
             ZvVoiceLab.OPENED -> {
                 engine.maxSilentStrikes = 100
-                engine.zvResume()
+                engine.zvSay(language.tr("تمام", "Okay"))
             }
             ZvVoiceLab.LOCKED -> sayAndFinish(language.tr("افتح قفل الهاتف وستُفتح الورشة.", "Unlock the phone and the workshop will open."))
             else -> sayAndFinish(language.tr("اضغط على الإشعار لفتح الورشة.", "Tap the notification to open the workshop."))
@@ -87,6 +99,11 @@ edit(PKG + "speech/LiveVoiceEngine.kt", """    private fun handleUtterance(raw: 
 """, """    /** After a local command the classic mode must listen again; the instant mode never stopped. */
     fun zvResume() {
         if (live == null) main.postDelayed({ if (active && live == null) startListening() }, 600L)
+    }
+
+    /** Drops the model's answer to a local command, says [text], then listens again. */
+    fun zvSay(text: String) {
+        sayAndClose(text) { if (active) startListening() }
     }
 
     private fun handleUtterance(raw: String) {
