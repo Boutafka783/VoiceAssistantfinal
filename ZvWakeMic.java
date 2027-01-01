@@ -14,13 +14,13 @@ import java.util.List;
 /** Reads the microphone directly (no SpeechRecognizer, so no beeps). Audio never leaves the phone. */
 public final class ZvWakeMic {
     public interface Events {
-        /** 0: waiting for samples; 1..6: samples saved (1..3 «إفتح», 4..6 "Open"); -1: samples differ, start again; -2: microphone error. */
+        /** 0: waiting for samples; 1..3: samples saved; -1: samples differ, start again; -2: microphone error. */
         void onEnroll(int step);
         void onWake();
     }
 
-    /** Two wake words («إفتح» then "Open"), ZvWake.SAMPLES recordings each. */
-    public static final int TOTAL = 2 * ZvWake.SAMPLES;
+    /** One wake word chosen by the user («إفتح» or "Open"), ZvWake.SAMPLES recordings. */
+    public static final int TOTAL = ZvWake.SAMPLES;
 
     private final File dir;
     private final Events events;
@@ -32,14 +32,15 @@ public final class ZvWakeMic {
         this.events = events;
     }
 
-    private static File sample(File dir, int i) { return new File(dir, "zv_wake2_" + i + ".pcm"); }
+    private static File sample(File dir, int i) { return new File(dir, "zv_wake3_" + i + ".pcm"); }
 
     public static boolean isEnrolled(File dir) { return sample(dir, TOTAL - 1).exists(); }
 
     public static void forget(File dir) {
-        for (int i = 0; i < TOTAL; i++) {
-            sample(dir, i).delete();
-            new File(dir, "zv_wake_" + i + ".pcm").delete(); // recordings of the old single phrase
+        for (int i = 0; i < TOTAL; i++) sample(dir, i).delete();
+        for (int i = 0; i < 6; i++) { // recordings of older versions
+            new File(dir, "zv_wake2_" + i + ".pcm").delete();
+            new File(dir, "zv_wake_" + i + ".pcm").delete(); 
         }
     }
 
@@ -68,9 +69,7 @@ public final class ZvWakeMic {
             if (mic.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("mic");
             mic.startRecording();
             List<float[][]> templates = load();
-            double[] limits = new double[2];
-            for (int g = 0; g < 2; g++)
-                limits[g] = templates.size() >= (g + 1) * ZvWake.SAMPLES ? ZvWake.threshold(group(templates, g)) : -1;
+            double limit = templates.size() >= TOTAL ? ZvWake.threshold(templates) : -1;
             if (templates.size() < TOTAL) events.onEnroll(templates.size());
             ZvWake.Segmenter segmenter = new ZvWake.Segmenter();
             short[] chunk = new short[ZvWake.CHUNK];
@@ -87,21 +86,17 @@ public final class ZvWakeMic {
                 if (templates.size() < TOTAL) {
                     save(sample(dir, templates.size()), said);
                     templates.add(heard);
-                    if (templates.size() % ZvWake.SAMPLES == 0) {
-                        int g = templates.size() / ZvWake.SAMPLES - 1;
-                        limits[g] = ZvWake.threshold(group(templates, g));
-                        if (limits[g] < 0) { // redo this word only
-                            while (templates.size() > g * ZvWake.SAMPLES) {
-                                templates.remove(templates.size() - 1);
-                                sample(dir, templates.size()).delete();
-                            }
+                    if (templates.size() == TOTAL) {
+                        limit = ZvWake.threshold(templates);
+                        if (limit < 0) {
+                            templates.clear();
+                            for (int i = 0; i < TOTAL; i++) sample(dir, i).delete();
                             events.onEnroll(-1);
                             continue;
                         }
                     }
                     events.onEnroll(templates.size());
-                } else if (ZvWake.matches(group(templates, 0), limits[0], heard)
-                        || ZvWake.matches(group(templates, 1), limits[1], heard)) {
+                } else if (ZvWake.matches(templates, limit, heard)) {
                     running = false;
                     mic.stop();
                     mic.release();
@@ -117,10 +112,6 @@ public final class ZvWakeMic {
                 mic.release();
             }
         }
-    }
-
-    private static List<float[][]> group(List<float[][]> all, int g) {
-        return all.subList(g * ZvWake.SAMPLES, (g + 1) * ZvWake.SAMPLES);
     }
 
     private List<float[][]> load() throws IOException {

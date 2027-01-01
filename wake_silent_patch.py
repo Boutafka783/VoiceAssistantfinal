@@ -114,12 +114,11 @@ s = s[:start] + """    // ZV-WAKE-LOCAL V1
     private fun onWakeEnroll(step: Int) {
         val lang = ProactiveScheduler.language(this)
         val message = when {
-            step == -1 -> lang.tr("العينات مختلفة، أعد الكلمة 3 مرات", "The samples differ, say the word 3 times again")
+            step == -1 -> lang.tr("العينات مختلفة، أعد كلمة واحدة 3 مرات", "The samples differ, say one word 3 times again")
             step == -2 -> lang.tr("تعذر فتح الميكروفون", "Could not open the microphone")
-            step >= ZvWakeMic.TOTAL -> lang.tr("تم الحفظ. قل «إفتح» أو Open", "Saved. Say «إفتح» or Open")
-            step == 0 -> lang.tr("قل «إفتح» 3 مرات، مع توقف قصير", "Say «إفتح» 3 times, pausing in between")
-            step == ZvWake.SAMPLES -> lang.tr("الآن قل Open ثلاث مرات", "Now say Open 3 times")
-            else -> lang.tr("سُجلت $step من 6", "Saved $step of 6")
+            step >= ZvWakeMic.TOTAL -> lang.tr("تم الحفظ. قل الكلمة التي سجلتها", "Saved. Say the word you recorded")
+            step == 0 -> lang.tr("قل «إفتح» أو Open ‏3 مرات (كلمة واحدة)، مع توقف قصير", "Say «إفتح» or Open 3 times (one word), pausing in between")
+            else -> lang.tr("سُجلت $step من 3", "Saved $step of 3")
         }
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
         if (step > 0) {
@@ -142,8 +141,8 @@ rep("""            _enabled.value = value
 a = s.index("            .setContentText(\n", s.index("private fun buildActiveNotification"))
 b = s.index("            .setOngoing(true)", a)
 s = s[:a] + """            .setContentText(
-                if (ZvWakeMic.isEnrolled(filesDir)) lang.tr("قل «إفتح» أو Open", "Say «إفتح» or Open")
-                else lang.tr("سجّل «إفتح» ثم Open: كل كلمة 3 مرات", "Record «إفتح» then Open, 3 times each")
+                if (ZvWakeMic.isEnrolled(filesDir)) lang.tr("قل كلمتك المسجلة", "Say your recorded word")
+                else lang.tr("سجّل «إفتح» أو Open ‏3 مرات", "Record «إفتح» or Open 3 times")
             )
 """ + s[b:]
 
@@ -207,7 +206,24 @@ _vo(_svc, "        fun start(context: Context) {\n",
     "        fun setVoiceOff(context: Context, off: Boolean) {\n"
     "            prefs(context).edit().putBoolean(\"voice_off\", off).apply()\n"
     "            _enabled.value = !off\n"
-    "            if (off) stop(context)\n"
+    "            if (off) { stop(context); showVoiceOff(context) }\n"
+    "            else context.getSystemService(NotificationManager::class.java)?.cancel(7012)\n"
+    "        }\n\n"
+    "        fun showVoiceOff(context: Context) {\n"
+    "            val app = context.applicationContext\n"
+    "            val lang = ProactiveScheduler.language(app)\n"
+    "            val on = PendingIntent.getForegroundService(\n"
+    "                app, 9014, Intent(app, WakeWordService::class.java).setAction(\"zevorix.VOICE_ON\"),\n"
+    "                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE\n"
+    "            )\n"
+    "            val n = NotificationCompat.Builder(app, CHANNEL_ACTIVE)\n"
+    "                .setSmallIcon(android.R.drawable.ic_btn_speak_now)\n"
+    "                .setContentTitle(lang.tr(\"التحكم الصوتي متوقف (OFF)\", \"Voice is OFF\"))\n"
+    "                .setOngoing(true)\n"
+    "                .setSilent(true)\n"
+    "                .addAction(0, lang.tr(\"تشغيل ON\", \"Turn ON\"), on)\n"
+    "                .build()\n"
+    "            try { app.getSystemService(NotificationManager::class.java)?.notify(7012, n) } catch (_: Exception) { }\n"
     "        }\n\n"
     "        fun start(context: Context) {\n"
     "            if (isVoiceOff(context)) return\n")
@@ -215,14 +231,16 @@ _vo(_svc, "            ServiceCompat.startForeground(this, FOREGROUND_ID, buildA
           "        } catch (e: Exception) {\n            stopSelf()\n            return START_NOT_STICKY\n        }\n",
     "            ServiceCompat.startForeground(this, FOREGROUND_ID, buildActiveNotification(), type)\n"
     "        } catch (e: Exception) {\n            stopSelf()\n            return START_NOT_STICKY\n        }\n"
+    "        if (intent?.action == \"zevorix.VOICE_ON\") setVoiceOff(applicationContext, false)\n"
     "        if (intent?.action == \"zevorix.VOICE_OFF\" || isVoiceOff(this)) {\n"
     "            setVoiceOff(applicationContext, true)\n"
     "            stopSelf()\n"
     "            return START_NOT_STICKY\n"
-    "        }\n")
+    "        }\n"
+    "        getSystemService(NotificationManager::class.java)?.cancel(7012)\n")
 _vo(_svc, "            .setContentIntent(openApp)\n            .build()\n    }\n}",
     "            .setContentIntent(openApp)\n"
-    "            .addAction(0, lang.tr(\"إيقاف الصوت\", \"Turn voice off\"), PendingIntent.getService(\n"
+    "            .addAction(0, lang.tr(\"إيقاف OFF\", \"Turn OFF\"), PendingIntent.getService(\n"
     "                this, 9012, Intent(this, WakeWordService::class.java).setAction(\"zevorix.VOICE_OFF\"),\n"
     "                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE\n"
     "            ))\n"
@@ -274,5 +292,7 @@ _vo("AndroidManifest.xml", "</application>",
     </application>''')
 _vo(_pkg + "MainActivity.kt", "    override fun onResume() {\n        super.onResume()\n",
     "    override fun onResume() {\n        super.onResume()\n"
-    "        com.zevorix.assistant.service.WakeWordService.startIfEnabled(this)\n")
+    "        com.zevorix.assistant.service.WakeWordService.startIfEnabled(this)\n"
+    "        if (com.zevorix.assistant.service.WakeWordService.isVoiceOff(this))\n"
+    "            com.zevorix.assistant.service.WakeWordService.showVoiceOff(this)\n")
 print("voice_off: ok")
