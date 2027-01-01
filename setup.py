@@ -1502,8 +1502,8 @@ android {
         applicationId = "com.zevorix.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.5"
+        versionCode = 1000 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0)
+        versionName = "2.5." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
 
         // Built-in keys (GitHub Secrets). A key typed in the app (Settings) always wins over these.
         buildConfigField("String", "GEMINI_API_KEY", "\"${buildKey("GEMINI_API_KEY")}\"")
