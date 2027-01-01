@@ -183,3 +183,4 @@ edit(PKG + "ui/MainScreen.kt", """        onGranted = { viewModel.toggleWakeWord
 """)
 
 import zv_update_patch  # signed updates for all workshops; must stay in the last build step (TASK-009)
+import zv_voice_lab_patch  # open workshops by voice (TASK-010)

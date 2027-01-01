@@ -296,5 +296,3 @@ function mount() {
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount); else mount();
 })(typeof window !== 'undefined' ? window : globalThis);
-
-;setTimeout(function(){var d=document.createElement("div");d.textContent="اختبار الطيران";d.style.cssText="position:fixed;top:0;left:0;z-index:2147483647;background:#ffd54f;color:#000;padding:4px 8px;pointer-events:none";document.body.appendChild(d)},500);

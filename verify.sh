@@ -18,3 +18,6 @@ diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
 print(f"files: {len(a)}, differing: {diff}")
 sys.exit(1 if diff else 0)
 PY
+(cat ZvCommandsTest.java; sed '/^import/d;s/^public final class ZvCommands /final class ZvCommands /' ZvCommands.java) > /tmp/ZvCmd.body
+(grep '^import' ZvCommands.java; sed 's/^public final class ZvCommandsTest /final class ZvCommandsTest /' /tmp/ZvCmd.body) > /tmp/ZvCmdRun.java
+java /tmp/ZvCmdRun.java
