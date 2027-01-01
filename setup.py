@@ -1238,8 +1238,21 @@ def _gp_kotlin():
     _gp_edit(_ma, _gp_region_fn(
         "    private fun requestOverlayPermissionOnce() {", "    /** عند الفتح بالصوت",
         "    private fun requestOverlayPermissionOnce() {\n"
-        "        // Google Play: \"display over other apps\" is no longer requested.\n"
-        "    }\n\n"), "MainActivity: no overlay prompt")
+        '        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) return\n'
+        '        android.app.AlertDialog.Builder(this)\n'
+        '            .setTitle("الظهور فوق التطبيقات")\n'
+        '            .setMessage("إذن اختياري: يسمح بفتح الورشات بالصوت وأنت خارج التطبيق. يمكنك إيقافه من إعدادات الهاتف.")\n'
+        '            .setNegativeButton("لاحقاً", null)\n'
+        '            .setPositiveButton("تفعيل") { _, _ ->\n'
+        '                try {\n'
+        '                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:" + packageName)))\n'
+        '                } catch (e: Exception) {\n'
+        '                    // Settings page not available on this device.\n'
+        '                }\n'
+        '            }\n'
+        '            .show()\n'
+        '    }\n'
+        '\n'), "MainActivity: overlay prompt with consent")
     _gp_edit(_ma, _gp_region_fn(
         "    private fun requestGemmaStorageAccessOnce() {", "    override fun onCreate(savedInstanceState: Bundle?) {",
         "    private fun requestGemmaStorageAccessOnce() {\n"

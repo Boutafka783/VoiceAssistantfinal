@@ -408,8 +408,9 @@ ENGINE_METHODS = r'''    // ----------------------------------------------------
         if (userChecked) return false
         val said = liveUser.toString().trim()
         if (said.isEmpty()) return false
-        userChecked = true
-        return interceptUtterance?.invoke(said) == true
+        // Captions arrive in pieces: keep checking until the whole command is there.
+        userChecked = interceptUtterance?.invoke(said) == true
+        return userChecked
     }
 
     private fun closeTurn() {

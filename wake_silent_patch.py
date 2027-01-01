@@ -184,3 +184,95 @@ edit(PKG + "ui/MainScreen.kt", """        onGranted = { viewModel.toggleWakeWord
 
 import zv_update_patch  # signed updates for all workshops; must stay in the last build step (TASK-009)
 import zv_voice_lab_patch  # open workshops by voice (TASK-010)
+
+# ── ZV-VOICE-OFF: one switch that turns voice control off (notification button + quick settings tile) ──
+def _vo(path, old, new):
+    p = "app/src/main/" + path
+    s = open(p, encoding="utf-8").read()
+    if s.count(old) != 1:
+        raise SystemExit("voice_off: found %d times in %s: %r" % (s.count(old), path, old))
+    open(p, "w", encoding="utf-8", newline="\n").write(s.replace(old, new))
+
+_pkg = "java/com/zevorix/assistant/"
+_svc = _pkg + "service/WakeWordService.kt"
+
+_vo(_svc, "_enabled.value = true // ZV-WAKE-ALWAYS V1",
+    "_enabled.value = !prefs(context).getBoolean(\"voice_off\", false) // ZV-WAKE-ALWAYS V1, unless the owner turned voice off")
+_vo(_svc, "            prefs(context).edit().putBoolean(KEY_ENABLED, value).apply()\n",
+    "            prefs(context).edit().putBoolean(KEY_ENABLED, value).apply()\n"
+    "            if (value) prefs(context).edit().putBoolean(\"voice_off\", false).apply()\n")
+_vo(_svc, "        fun start(context: Context) {\n",
+    "        fun isVoiceOff(context: Context): Boolean = prefs(context).getBoolean(\"voice_off\", false)\n\n"
+    "        /** Keeps the recorded wake words (unlike setEnabled(false)). */\n"
+    "        fun setVoiceOff(context: Context, off: Boolean) {\n"
+    "            prefs(context).edit().putBoolean(\"voice_off\", off).apply()\n"
+    "            _enabled.value = !off\n"
+    "            if (off) stop(context)\n"
+    "        }\n\n"
+    "        fun start(context: Context) {\n"
+    "            if (isVoiceOff(context)) return\n")
+_vo(_svc, "            ServiceCompat.startForeground(this, FOREGROUND_ID, buildActiveNotification(), type)\n"
+          "        } catch (e: Exception) {\n            stopSelf()\n            return START_NOT_STICKY\n        }\n",
+    "            ServiceCompat.startForeground(this, FOREGROUND_ID, buildActiveNotification(), type)\n"
+    "        } catch (e: Exception) {\n            stopSelf()\n            return START_NOT_STICKY\n        }\n"
+    "        if (intent?.action == \"zevorix.VOICE_OFF\" || isVoiceOff(this)) {\n"
+    "            setVoiceOff(applicationContext, true)\n"
+    "            stopSelf()\n"
+    "            return START_NOT_STICKY\n"
+    "        }\n")
+_vo(_svc, "            .setContentIntent(openApp)\n            .build()\n    }\n}",
+    "            .setContentIntent(openApp)\n"
+    "            .addAction(0, lang.tr(\"إيقاف الصوت\", \"Turn voice off\"), PendingIntent.getService(\n"
+    "                this, 9012, Intent(this, WakeWordService::class.java).setAction(\"zevorix.VOICE_OFF\"),\n"
+    "                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE\n"
+    "            ))\n"
+    "            .build()\n    }\n}")
+
+open("app/src/main/" + _pkg + "service/ZvVoiceTile.kt", "w", encoding="utf-8", newline="\n").write('''package com.zevorix.assistant.service
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import com.zevorix.assistant.MainActivity
+
+/** Quick settings switch for voice control. */
+class ZvVoiceTile : TileService() {
+    override fun onStartListening() = show()
+
+    override fun onClick() {
+        val turnOn = WakeWordService.isVoiceOff(this)
+        WakeWordService.setVoiceOff(applicationContext, !turnOn)
+        show()
+        if (turnOn) openApp() // Android only lets the microphone service start from a visible screen.
+    }
+
+    private fun show() {
+        val tile = qsTile ?: return
+        tile.state = if (WakeWordService.isVoiceOff(this)) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+        tile.updateTile()
+    }
+
+    @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
+    private fun openApp() {
+        val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startActivityAndCollapse(PendingIntent.getActivity(this, 9013, intent, PendingIntent.FLAG_IMMUTABLE))
+        } else {
+            startActivityAndCollapse(intent)
+        }
+    }
+}
+''')
+_vo("AndroidManifest.xml", "</application>",
+    '''    <service android:name=".service.ZvVoiceTile" android:exported="true"
+            android:label="Zevorix: التحكم الصوتي" android:icon="@drawable/ic_widget_mic"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+    </application>''')
+_vo(_pkg + "MainActivity.kt", "    override fun onResume() {\n        super.onResume()\n",
+    "    override fun onResume() {\n        super.onResume()\n"
+    "        com.zevorix.assistant.service.WakeWordService.startIfEnabled(this)\n")
+print("voice_off: ok")
