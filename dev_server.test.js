@@ -104,3 +104,35 @@ test('a queued order waits for money, then runs once by itself', async () => {
   assert.strictEqual(state.waiting.length, 0);
   assert.match(state.finished[0].result, /compare/);
 });
+
+test('free models take over when money runs out, and charge nothing', async () => {
+  for (const status of ['empty', 402]) {
+    const routes = {}, used = [];
+    const app = { get: (p, f) => { routes[p] = f; }, post: (p, f) => { routes[p] = f; } };
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+    const fetchFn = async (url, o = {}) => {
+      if (url.endsWith('/chat/completions')) {
+        const { model } = JSON.parse(o.body);
+        used.push(model);
+        if (model === 'm') return { ok: false, status: 402 };
+        return reply({ usage: { cost: 0 }, choices: [{ message: { content: '{"edits":[{"path":"a.html","old":"old","new":"new"}]}' } }] });
+      }
+      if (url.includes('/contents/')) return reply({ encoding: 'base64', content: Buffer.from('old').toString('base64') });
+      return reply({ object: { sha: '1' }, tree: { sha: '2' }, sha: '3' });
+    };
+    registerDevAgent(app, { env: { ...env, DEV_MODEL_FREE: 'a:free', DEV_REVIEW_MODEL_FREE: 'b:free' }, fetchFn,
+      stores: { ledger: memory(), log: memory() }, schedule: () => {} });
+    const call = async (path, body) => {
+      const res = { status() { return this; }, json(v) { this.body = v; } };
+      await routes[path]({ headers: { authorization: `Bearer ${env.DEV_ADMIN_TOKEN}` }, body }, res);
+      return res.body;
+    };
+    if (status === 402) await call('/dev/topup', { id: 'first', usd: 10 });
+    const { id } = await call('/dev/request', { text: 'improve the page' });
+    const out = await call('/dev/run', { taskId: 't1', requestId: id, files: ['a.html'], maxUsd: 0.1 });
+    assert.strictEqual(out.ok, true);
+    assert.deepStrictEqual(used, status === 402 ? ['m', 'a:free'] : ['a:free']);
+    const money = await call('/dev/status');
+    assert.strictEqual(money.spent + money.reserved, 0);
+  }
+});

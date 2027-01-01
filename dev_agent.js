@@ -33,7 +33,7 @@ function applyEdits(current, edits) {
   return changes.every((c) => Buffer.byteLength(c.content) <= MAX_FILE_BYTES) ? changes : null;
 }
 
-function createDevAgent({ ledger, requests, model, git }) {
+function createDevAgent({ ledger, requests, model, git, freeModel }) {
   const stop = (reason, extra) => ({ ok: false, reason, ...extra });
 
   return {
@@ -48,22 +48,34 @@ function createDevAgent({ ledger, requests, model, git }) {
       for (const path of files) current[path] = await git.read(path);
 
       const hold = await ledger.reserve(taskId, maxCost);
-      if (!hold.ok) return stop(hold.reason || 'ALREADY_RUN');
+      // INSUFFICIENT is only reported when nothing else blocks (pause, watchers).
+      let free = !!freeModel && hold.reason === 'INSUFFICIENT';
+      if (!hold.ok && !free) return stop(hold.reason || 'ALREADY_RUN');
       if (hold.duplicate) return stop('ALREADY_RUN');
 
       let out;
-      try {
-        out = await model({ request: request.text + note, files: current, maxCost });
-      } catch (e) {
-        // Unknown billing outcome keeps the money held.
-        if (e.notBilled === true) await ledger.release(taskId);
-        // Only a status code or a fixed word reaches the owner, never the provider's text.
-        const detail = /^MODEL_\d{3}$/.test(e.message) ? e.message
-          : e.name === 'TimeoutError' ? 'TIMEOUT' : 'NO_RESPONSE';
-        return stop('MODEL_FAILED', { detail });
+      const input = { request: request.text + note, files: current, maxCost };
+      // Only a status code or a fixed word reaches the owner, never the provider's text.
+      const failed = (e) => stop('MODEL_FAILED', { free, detail: /^MODEL_\d{3}$/.test(e.message) ? e.message
+        : e.name === 'TimeoutError' ? 'TIMEOUT' : 'NO_RESPONSE' });
+      if (!free) {
+        try {
+          out = await model(input);
+        } catch (e) {
+          // Unknown billing outcome keeps the money held.
+          if (e.notBilled === true) await ledger.release(taskId);
+          // 402: the OpenRouter account itself is out of credit.
+          if (!(freeModel && e.notBilled === true && e.message === 'MODEL_402')) return failed(e);
+          free = true;
+        }
       }
-      if (!Number.isSafeInteger(out?.cost) || out.cost < 0) return stop('UNKNOWN_COST');
-      await ledger.settle(taskId, out.cost);
+      if (free) {
+        try { out = await freeModel(input); } catch (e) { return failed(e); }
+        if (out?.cost > 0) { await ledger.setPaused(true, 'free-guard'); return stop('FREE_MODEL_CHARGED'); }
+      } else {
+        if (!Number.isSafeInteger(out?.cost) || out.cost < 0) return stop('UNKNOWN_COST');
+        await ledger.settle(taskId, out.cost);
+      }
 
       // Edits only: a whole-file rewrite (out.changes) is never accepted.
       const changes = Array.isArray(out.edits) ? applyEdits(current, out.edits) : null;

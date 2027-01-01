@@ -41,7 +41,7 @@ function checkPlan(p) {
   return { maxCost, reviewMaxCost, dailyTasks, minUsers, workshops };
 }
 
-function createPipeline({ ledger, requests, agent, git, reviewer, store, checkWatchers, now = Date.now }) {
+function createPipeline({ ledger, requests, agent, git, reviewer, freeReviewer, store, checkWatchers, now = Date.now }) {
   const EMPTY = { plan: null, updates: {}, history: [], day: '', today: 0, lastError: null };
   const state = () => store.transaction(async (t) => ({ ...EMPTY, ...(await t.get('state')) }));
   const change = (fn) => store.transaction(async (t) => {
@@ -79,14 +79,25 @@ function createPipeline({ ledger, requests, agent, git, reviewer, store, checkWa
     const changes = diff(before, after);
     if (JSON.stringify(changes).length > 60_000) return { ok: false, issues: ['DIFF_TOO_LARGE'], after };
     const hold = await ledger.reserve(`rev-${taskId}`, plan.reviewMaxCost);
-    if (!hold.ok || hold.duplicate) return { ok: false, issues: [hold.reason || 'REVIEW_ALREADY_RUN'], after };
+    let free = !!freeReviewer && hold.reason === 'INSUFFICIENT';
+    if (!free && (!hold.ok || hold.duplicate)) return { ok: false, issues: [hold.reason || 'REVIEW_ALREADY_RUN'], after };
+    const input = { request: r.text, file, changes };
+    const failed = { ok: false, issues: ['REVIEWER_FAILED'], after };
     let out;
-    try { out = await reviewer({ request: r.text, file, changes }); } catch (e) {
-      if (e.notBilled === true) await ledger.release(`rev-${taskId}`);
-      return { ok: false, issues: ['REVIEWER_FAILED'], after };
+    if (!free) {
+      try { out = await reviewer(input); } catch (e) {
+        if (e.notBilled === true) await ledger.release(`rev-${taskId}`);
+        if (!(freeReviewer && e.notBilled === true && e.message === 'MODEL_402')) return failed;
+        free = true;
+      }
     }
-    if (!Number.isSafeInteger(out?.cost)) return { ok: false, issues: ['UNKNOWN_COST'], after };
-    await ledger.settle(`rev-${taskId}`, out.cost);
+    if (free) {
+      try { out = await freeReviewer(input); } catch (_) { return failed; }
+      if (out?.cost > 0) { await ledger.setPaused(true, 'free-guard'); return { ok: false, issues: ['FREE_MODEL_CHARGED'], after }; }
+    } else {
+      if (!Number.isSafeInteger(out?.cost)) return { ok: false, issues: ['UNKNOWN_COST'], after };
+      await ledger.settle(`rev-${taskId}`, out.cost);
+    }
     return { ok: out.approved === true, issues: out.issues || [], after };
   }
 
@@ -110,7 +121,9 @@ function createPipeline({ ledger, requests, agent, git, reviewer, store, checkWa
     const note = `\nWorkshop: ${r.task.workshop}. Keep Arabic/RTL support and existing features.`
       + (r.task.issues?.length ? `\nThe previous attempt was rejected for: ${r.task.issues.join('; ')}` : '');
     const out = await agent.run(taskId, { requestId: r.id, files: [w.file], maxCost: plan.maxCost, note });
-    if (!out.ok && WAIT.test(out.reason)) return save(r, { state: 'queued', waiting: out.reason });
+    // A free model's rate limit passes by itself: not an attempt.
+    const limited = out.free && out.detail === 'MODEL_429';
+    if (!out.ok && (limited || WAIT.test(out.reason))) return save(r, { state: 'queued', waiting: limited ? out.detail : out.reason });
     await change((s) => { s.today += 1; });
     let issues = [out.reason];
     if (out.ok) {
@@ -148,7 +161,7 @@ function createPipeline({ ledger, requests, agent, git, reviewer, store, checkWa
       if (!next) return { skipped: 'NOTHING_TO_DO' };
       await checkWatchers();
       const { blocked, available } = await ledger.status();
-      if (blocked || available < plan.maxCost + plan.reviewMaxCost) return { skipped: blocked || 'INSUFFICIENT' };
+      if (blocked || (!freeReviewer && available < plan.maxCost + plan.reviewMaxCost)) return { skipped: blocked || 'INSUFFICIENT' };
       await develop(next, plan);
       return { ran: next.id };
     } catch (e) {

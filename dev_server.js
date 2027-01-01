@@ -132,7 +132,7 @@ async function preflight({ env, services, fetchFn }) {
   });
   await check('model', async () => {
     const { data } = await get(`${OR}/models`, env.DEV_OPENROUTER_KEY);
-    return { id: env.DEV_MODEL, ok: [env.DEV_MODEL, env.DEV_REVIEW_MODEL].filter(Boolean).every((id) => data.some((m) => m.id === id)) };
+    return { id: env.DEV_MODEL, ok: [env.DEV_MODEL, env.DEV_REVIEW_MODEL, env.DEV_MODEL_FREE, env.DEV_REVIEW_MODEL_FREE].filter(Boolean).every((id) => data.some((m) => m.id === id)) };
   });
   return { ready: Object.values(checks).every((c) => c.ok), checks };
 }
@@ -183,6 +183,11 @@ function registerDevAgent(app, { getDb, verifyUser, env = process.env, fetchFn =
     console.warn(`[dev-agent] disabled: ${missing.join(', ') || 'token or salt too short'}`);
     return false;
   }
+  // Used when money runs out. ':free' guarantees a zero price; both are needed, and they must differ.
+  const { DEV_MODEL_FREE: freeDev, DEV_REVIEW_MODEL_FREE: freeRev } = env;
+  const freeOn = !!freeDev?.endsWith(':free') && !!freeRev?.endsWith(':free') && freeDev !== freeRev;
+  if ((freeDev || freeRev) && !freeOn) console.warn('[dev-agent] free fallback off: set two different ":free" models');
+  const maxTokens = Number(env.DEV_MAX_TOKENS) || 16000;
   let cached;
   const services = () => {
     if (cached) return cached;
@@ -192,12 +197,14 @@ function registerDevAgent(app, { getDb, verifyUser, env = process.env, fetchFn =
     const requests = createRequestLog(stores?.log || logStore(db), { salt: env.DEV_LOG_SALT });
     const agent = createDevAgent({
       ledger, requests,
-      model: openRouterModel({ key: env.DEV_OPENROUTER_KEY, model: env.DEV_MODEL, maxTokens: Number(env.DEV_MAX_TOKENS) || 16000, fetchFn }),
+      model: openRouterModel({ key: env.DEV_OPENROUTER_KEY, model: env.DEV_MODEL, maxTokens, fetchFn }),
+      freeModel: freeOn ? openRouterModel({ key: env.DEV_OPENROUTER_KEY, model: freeDev, maxTokens, fetchFn }) : undefined,
       git: githubRepo({ repo: env.DEV_GH_REPO || 'Boutafka783/VoiceAssistantfinal', token: env.DEV_GH_TOKEN, fetchFn }),
     });
     const git = githubRepo({ repo: env.DEV_GH_REPO || 'Boutafka783/VoiceAssistantfinal', token: env.DEV_GH_TOKEN, fetchFn });
     const pipeline = createPipeline({ ledger, requests, agent, git,
       reviewer: openRouterReviewer({ key: env.DEV_OPENROUTER_KEY, model: env.DEV_REVIEW_MODEL, fetchFn }),
+      freeReviewer: freeOn ? openRouterReviewer({ key: env.DEV_OPENROUTER_KEY, model: freeRev, fetchFn }) : undefined,
       store: stores ? stores.pipeline : logStore(db, 'dev_pipeline'),
       checkWatchers: () => checkWatchers({ ledger, requests }) });
     cached = { ledger, requests, agent, pipeline };
@@ -222,13 +229,13 @@ function registerDevAgent(app, { getDb, verifyUser, env = process.env, fetchFn =
       const jobs = await queued(s);
       if (!jobs.length) return;
       const { available, paused } = await s.ledger.status();
-      const next = !paused && jobs.find((r) => r.job.maxCost <= available);
+      const next = !paused && jobs.find((r) => freeOn || r.job.maxCost <= available);
       if (!next) return;
       await checkWatchers(s);
       // Same id on every attempt: the ledger refuses to pay for one order twice.
       const out = await s.agent.run(`auto-${next.id}-${next.job.queuedAt}`,
         { requestId: next.id, files: next.job.files, maxCost: next.job.maxCost });
-      if (!out.ok && RETRY.test(out.reason)) return;
+      if (!out.ok && (RETRY.test(out.reason) || (out.free && out.detail === 'MODEL_429'))) return;
       await s.requests.setJob(next.id, { ...next.job, result: out.ok ? out.url : out.reason });
       if (out.ok) await s.requests.setStatus(next.id, 'done', 'agent');
     } catch (e) {
