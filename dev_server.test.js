@@ -18,7 +18,7 @@ test('auth, then request, topup and run publish an agent branch', async () => {
   const app = { get: (p, f) => { routes[p] = f; }, post: (p, f) => { routes[p] = f; } };
   const reply = (body) => ({ ok: true, status: 200, json: async () => body });
   const fetchFn = async (url, o = {}) => {
-    if (url.endsWith('/chat/completions')) return reply({ usage: { cost: 0.01 }, choices: [{ message: { content: '{"changes":[{"path":"a.html","content":"new"}]}' } }] });
+    if (url.endsWith('/chat/completions')) return reply({ usage: { cost: 0.01 }, choices: [{ message: { content: '{"edits":[{"path":"a.html","old":"old","new":"new"}]}' } }] });
     if (url.includes('/contents/')) return reply({ encoding: 'base64', content: Buffer.from('old').toString('base64') });
     if (o.method === 'POST') posted.push(url);
     return reply({ object: { sha: '1' }, tree: { sha: '2' }, sha: '3' });

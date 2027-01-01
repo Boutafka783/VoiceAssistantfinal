@@ -10,16 +10,22 @@ const PROTECTED = /^\.|repo[\s_.-]*agent|^(dev_budget|dev_agent|dev_server|reque
 
 const isAllowedPath = (p) => typeof p === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(p) && !PROTECTED.test(p);
 
-/** Applies exact, unique replacements. Returns null if any edit is unsafe. */
+/** Applies exact, unique replacements. An empty `old` only creates a missing file.
+ *  Returns null if any edit is unsafe. */
 function applyEdits(current, edits) {
   const next = new Map(), written = new Map();
   for (const e of edits) {
-    if (!e || !Object.hasOwn(current, e.path) || typeof e.old !== 'string' || !e.old || typeof e.new !== 'string') return null;
+    if (!e || !Object.hasOwn(current, e.path) || typeof e.old !== 'string' || typeof e.new !== 'string') return null;
     const text = next.get(e.path) ?? current[e.path];
-    if (typeof text !== 'string') return null;
-    const at = text.indexOf(e.old);
-    if (at < 0 || text.indexOf(e.old, at + 1) >= 0) return null;
-    next.set(e.path, text.slice(0, at) + e.new + text.slice(at + e.old.length));
+    if (!e.old) {
+      if (text !== null || !e.new) return null;
+      next.set(e.path, e.new);
+    } else {
+      if (typeof text !== 'string') return null;
+      const at = text.indexOf(e.old);
+      if (at < 0 || text.indexOf(e.old, at + 1) >= 0) return null;
+      next.set(e.path, text.slice(0, at) + e.new + text.slice(at + e.old.length));
+    }
     written.set(e.path, (written.get(e.path) || 0) + Buffer.byteLength(e.new));
   }
   if ([...written.values()].some((n) => n > MAX_BYTES)) return null;
@@ -56,12 +62,9 @@ function createDevAgent({ ledger, requests, model, git }) {
       if (!Number.isSafeInteger(out?.cost) || out.cost < 0) return stop('UNKNOWN_COST');
       await ledger.settle(taskId, out.cost);
 
-      const edited = Array.isArray(out.edits);
-      const changes = edited ? applyEdits(current, out.edits) || [] : Array.isArray(out.changes) ? out.changes : [];
-      const valid = changes.length > 0 && changes.every((c) => c && files.includes(c.path)
-        && typeof c.content === 'string' && (edited || Buffer.byteLength(c.content) <= MAX_BYTES))
-        && new Set(changes.map((c) => c.path)).size === changes.length;
-      if (!valid) return stop('BAD_CHANGES');
+      // Edits only: a whole-file rewrite (out.changes) is never accepted.
+      const changes = Array.isArray(out.edits) ? applyEdits(current, out.edits) : null;
+      if (!changes?.length) return stop('BAD_CHANGES');
 
       const branch = `agent/${taskId}`;
       try {

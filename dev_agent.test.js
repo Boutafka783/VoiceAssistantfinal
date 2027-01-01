@@ -17,7 +17,7 @@ async function setup({ model, publish, funded = true } = {}) {
   const agent = createDevAgent({
     ledger,
     requests: { list: async () => [{ id: 'r1', text: 'add a button' }] },
-    model: async (input) => { calls.model++; return model ? model(input) : { cost: 40, changes: [{ path: 'ui.js', content: 'new' }] }; },
+    model: async (input) => { calls.model++; return model ? model(input) : { cost: 40, edits: [{ path: 'ui.js', old: 'old', new: 'new' }] }; },
     git: { read: async () => 'old', publish: publish || (async (b) => { calls.publish.push(b); return 'url'; }) },
   });
   const run = (o) => agent.run('task1', { requestId: 'r1', files: ['ui.js'], maxCost: 100, ...o });
@@ -49,7 +49,7 @@ test('no budget or unaccepted request means no model call', async () => {
 });
 
 test('a change outside the task files is never published', async () => {
-  const { run, calls } = await setup({ model: () => ({ cost: 10, changes: [{ path: 'index.js', content: 'x' }] }) });
+  const { run, calls } = await setup({ model: () => ({ cost: 10, edits: [{ path: 'index.js', old: 'old', new: 'x' }] }) });
   assert.strictEqual((await run()).reason, 'BAD_CHANGES');
   assert.strictEqual(calls.publish.length, 0);
 });
@@ -100,4 +100,10 @@ test('edits are applied to large files only when each one is exact and unique', 
     [{ path: 'index.js', old: '<b>', new: '' }], [{ path: 'ui.js', old: '<b>', new: 'z'.repeat(300_001) }]]) {
     assert.strictEqual((await run(bad)).out.reason, 'BAD_CHANGES');
   }
+});
+
+test('a whole-file rewrite is refused', async () => {
+  const { run, calls } = await setup({ model: () => ({ cost: 1, changes: [{ path: 'ui.js', content: 'new' }] }) });
+  assert.strictEqual((await run()).reason, 'BAD_CHANGES');
+  assert.strictEqual(calls.publish.length, 0);
 });
