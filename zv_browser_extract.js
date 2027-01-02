@@ -96,6 +96,60 @@ function fromJsonLd(doc) {
     return { prices, specs };
 }
 
+// Own rows only (not those of nested tables), with colspan/rowspan expanded so columns stay aligned.
+function readTable(t) {
+    const trs = [];
+    (function walk(n) {
+        for (const k of n.kids) if (typeof k !== 'string' && k.tag !== 'table' && !hidden(k)) { if (k.tag === 'tr') trs.push(k); else walk(k); }
+    })(t);
+    const span = (v, max) => Math.max(1, Math.min(max, parseInt(v, 10) || 1));
+    const rows = [], carry = [];
+    let header = false;
+    for (const tr of trs.slice(0, 100)) {
+        const cells = tr.kids.filter(c => typeof c !== 'string' && (c.tag === 'td' || c.tag === 'th') && !hidden(c));
+        const row = [];
+        let col = 0;
+        const carried = () => { while (col < 12 && carry[col] && carry[col].left > 0) { carry[col].left--; row[col] = carry[col].value; col++; } };
+        for (const c of cells) {
+            carried();
+            if (col >= 12) break;
+            const value = line(c, 160), down = span(c.attrs.rowspan, 100);
+            for (let k = span(c.attrs.colspan, 12); k > 0 && col < 12; k--, col++) { row[col] = value; carry[col] = { left: down - 1, value }; }
+        }
+        carried();
+        if (!row.some(Boolean)) continue;
+        if (!rows.length) header = cells.length > 1 && cells.every(c => c.tag === 'th');
+        rows.push(Array.from(row, v => v || ''));
+    }
+    const cap = t.kids.find(k => typeof k !== 'string' && k.tag === 'caption' && !hidden(k));
+    return { rows, header: header && rows.length > 1, caption: cap ? line(cap, 120) : '' };
+}
+
+// name/value pairs. Wide tables need a header row: "Vcc (Max)" = 3.6 V.
+function tableSpecs({ rows, header }) {
+    const out = [], head = header ? rows[0] : null;
+    for (const r of rows.slice(header ? 1 : 0)) {
+        if (!r[0] || r[0].length > 80) continue;
+        if (r.length === 2) { if (r[1]) out.push({ name: r[0], value: r[1] }); }
+        else if (head) for (let j = 1; j < r.length; j++) if (r[j] && head[j] && r[j] !== r[0]) out.push({ name: `${r[0]} (${head[j]})`.slice(0, 120), value: r[j] });
+    }
+    return out;
+}
+
+const NEXT_RE = /^(next|next page|older posts|suivant|page suivante|siguiente|weiter|التالي|التالية|الصفحة التالية)?\s*[›»→>]*$/i;
+function nextPage(doc, baseUrl) {
+    const isRel = (n) => /(^|\s)next(\s|$)/i.test(n.attrs.rel || '');
+    const anchors = find(doc, n => (n.tag === 'a' || n.tag === 'link') && n.attrs.href && !hidden(n));
+    const byText = (n) => n.tag === 'a' && [line(n, 40), n.attrs['aria-label'] || ''].some(t => t.trim() && NEXT_RE.test(t.trim()));
+    const hit = anchors.find(isRel) || anchors.find(byText);
+    if (!hit) return '';
+    try {
+        const u = new URL(hit.attrs.href, baseUrl), b = new URL(baseUrl);
+        u.hash = ''; b.hash = '';
+        return (u.protocol === 'http:' || u.protocol === 'https:') && u.href !== b.href ? u.href : '';
+    } catch (_) { return ''; }
+}
+
 const uniq = (list, key, max) => [...new Map(list.map(x => [key(x), x])).values()].slice(0, max);
 
 function extract(html, baseUrl) {
@@ -122,12 +176,13 @@ function extract(html, baseUrl) {
     main = strip(main || body);
     const text = clean(textOf(main));
 
-    const tables = [], specs = [...ld.specs];
+    const tables = [], tableInfo = [], specs = [...ld.specs];
     for (const t of find(main, n => n.tag === 'table' && !hidden(n)).slice(0, 15)) {
-        const rows = find(t, n => n.tag === 'tr').slice(0, 60).map(tr => tr.kids.filter(c => c.tag === 'td' || c.tag === 'th').slice(0, 12).map(c => line(c, 160))).filter(r => r.some(Boolean));
-        if (!rows.length) continue;
-        tables.push(rows);
-        for (const r of rows) if (r.length === 2 && r[0] && r[1] && r[0].length <= 80) specs.push({ name: r[0], value: r[1] });
+        const table = readTable(t);
+        if (!table.rows.length) continue;
+        tables.push(table.rows);
+        tableInfo.push({ caption: table.caption, header: table.header });
+        specs.push(...tableSpecs(table));
     }
     for (const dl of find(main, n => n.tag === 'dl')) {
         let term = '';
@@ -149,8 +204,8 @@ function extract(html, baseUrl) {
     return {
         title, description: metaOf('description').slice(0, 400), text,
         headings: find(main, n => /^h[1-3]$/.test(n.tag) && !hidden(n)).map(h => line(h, 160)).filter(Boolean).slice(0, 40),
-        tables, specs: uniq(specs, s => s.name + '|' + s.value, 60), prices: uniq(prices, p => p.value + '|' + p.context, 30),
-        links: uniq(links, l => l.url, 200),
+        tables, tableInfo, specs: uniq(specs, s => s.name + '|' + s.value, 150), prices: uniq(prices, p => p.value + '|' + p.context, 30),
+        links: uniq(links, l => l.url, 200), next: nextPage(doc, baseUrl),
         needsJs: text.length < 200 && find(doc, n => n.tag === 'script').length > 0
     };
 }

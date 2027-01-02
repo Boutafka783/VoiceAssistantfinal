@@ -135,3 +135,56 @@ test('JavaScript page is rendered; private fetches and WebSockets are blocked', 
         assert.equal(wsHits, 0);
     } finally { await b.close(); }
 });
+
+// ── TASK-014 ──
+const { selectText } = require('./zv_browser');
+const filler = Array.from({ length: 200 }, (_, i) => `Paragraph ${i} about unrelated company history and news.`).join('\n');
+
+test('passages: a late answer is kept; no match falls back to the head', () => {
+    const text = 'Intro of the board\n' + filler + '\nDeep sleep current is 10 uA\n' + filler;
+    const out = selectText(text, 'deep sleep current?', 2000);
+    assert.ok(out.length <= 2000);
+    assert.match(out, /Intro of the board/); assert.match(out, /10 uA/);
+    assert.equal(selectText(text, 'zzzz', 500), text.slice(0, 500));
+    assert.equal(selectText('short', 'x', 500), 'short');
+    assert.match(selectText(filler + '\nOperating voltage: 3.3 V', 'ما هو الجهد؟', 600), /3\.3 V/);
+    assert.match(selectText(filler + '\nالذَّاكِرة الداخلية 4 ميغا', 'الذاكرة الداخلية', 600), /4 ميغا/);
+});
+test('tables: spans, caption, header specs, nested; hidden cells skipped', () => {
+    const p = extract(`<body><table><tr><td><table><caption>Power</caption>
+        <tr><th>Parameter</th><th>Min</th><th>Max</th></tr>
+        <tr><td rowspan="2">Vcc</td><td>3.0 V</td><td>3.6 V</td></tr><tr><td colspan="2">3.3 V</td></tr>
+        <tr><td>Secret</td><td style="display:none">x</td><td>1</td></tr></table></td></tr></table></body>`, 'https://x.com/');
+    const i = p.tableInfo.findIndex(t => t.caption === 'Power');
+    assert.deepEqual(p.tables[i][2], ['Vcc', '3.3 V', '3.3 V']);
+    assert.ok(p.specs.some(s => s.name === 'Vcc (Max)' && s.value === '3.6 V'));
+    assert.ok(!JSON.stringify(p.tables[i]).includes('"x"'));
+    const t = Date.now();
+    extract('<table>' + '<tr>' .concat('<td colspan="9999" rowspan="9999">a</td>'.repeat(20)).repeat(3000), 'https://x.com/');
+    assert.ok(Date.now() - t < 4000);
+});
+test('context: the relevant row of a long second table reaches the model within budget', () => {
+    const table = (rows) => '<table><tr><th>Name</th><th>Value</th></tr>' + rows + '</table>';
+    const rows = Array.from({ length: 40 }, (_, i) => `<tr><td>Item ${i}</td><td>${i}</td></tr>`).join('');
+    const p = extract(`<body>${table(rows)}${table(rows + '<tr><td>Watchdog timeout</td><td>8 s</td></tr>')}</body>`, 'https://x.com/');
+    const ctx = toContext({ ...p, url: 'https://x.com/', fetchedAt: 'now' }, 1500, 'watchdog timeout');
+    assert.match(ctx, /Watchdog timeout \| 8 s/); assert.ok(ctx.length < 2000);
+});
+test('pagination: detected, followed up to the limits, same host only, can be off', async () => {
+    const next = (h) => extract(`<body>${h}</body>`, 'https://x.com/list?page=1').next;
+    assert.equal(next('<a href="?page=2">التالي »</a>'), 'https://x.com/list?page=2');
+    assert.equal(next('<a rel="next" href="/p2">2</a>'), 'https://x.com/p2');
+    assert.equal(next('<a href="#">Next</a><a href="/n">Next steps for you</a>'), '');
+    const fetcher = { checkUrl: (u) => new URL(u), fetch: async (u) => {
+        const n = Number(new URL(u).searchParams.get('p') || 1);
+        const href = n === 9 ? 'https://other.com/' : `?p=${n + 1}`;
+        return { status: 200, url: u, headers: { 'content-type': 'text/html' }, body: Buffer.from(`<title>${n}</title><body><a href="${href}">Next</a></body>`) };
+    } };
+    const b = createBrowser({ fetcher });
+    const titles = async (o, u = 'https://x.com/?p=1') => (await b.research({ urls: [u], maxPages: 6, ...o })).pages.map(p => p.title);
+    assert.deepEqual(await titles({}), ['1', '2', '3', '4']);
+    assert.deepEqual(await titles({ maxPages: 2 }), ['1', '2']);
+    assert.deepEqual(await titles({ paginate: false }), ['1']);
+    assert.deepEqual(await titles({ depth: 0 }), ['1']);
+    assert.deepEqual(await titles({}, 'https://x.com/?p=9'), ['9']);
+});

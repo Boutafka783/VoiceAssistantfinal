@@ -4,10 +4,16 @@
 //  * standalone: `node zv_browser_service.js`, and point the main server at it with ZV_BROWSER_URL
 const crypto = require('crypto');
 const http = require('http');
-const { createBrowser, toContext, terms, score, BrowseError } = require('./zv_browser');
+const { createBrowser, toContext, terms, score, selectText, queryTerms, BrowseError } = require('./zv_browser');
 
 const TTL_MS = 24 * 3600_000;
 const flag = (v) => v === '1' || v === 'true';
+
+// Matching specs first, so the 25 that are stored are the useful ones.
+const relevant = (query, specs) => {
+    const words = queryTerms(query), hit = (s) => words.some(w => (s.name + ' ' + s.value).toLowerCase().includes(w));
+    return specs.filter(hit).concat(specs.filter(s => !hit(s)));
+};
 
 // Shared research memory, private to one owner (device), with sources. Firestore when available, else memory.
 function createStore(getDb = () => null) {
@@ -18,8 +24,8 @@ function createStore(getDb = () => null) {
         const rec = {
             id: crypto.randomUUID(), owner: ownerId(owner), workshop: String(workshop).slice(0, 30), query: String(result.query || '').slice(0, 300),
             createdAt: Date.now(), expireAt: new Date(Date.now() + TTL_MS), sources: result.sources,
-            pages: result.pages.map(p => ({ url: p.url, title: p.title, fetchedAt: p.fetchedAt, sha256: p.sha256, text: p.text.slice(0, 2000),
-                prices: p.prices.slice(0, 10), specs: p.specs.slice(0, 25), tables: [] }))
+            pages: result.pages.map(p => ({ url: p.url, title: p.title, fetchedAt: p.fetchedAt, sha256: p.sha256, text: selectText(p.text, result.query, 2000),
+                prices: p.prices.slice(0, 10), specs: relevant(result.query, p.specs).slice(0, 25), tables: [] }))
         };
         const db = getDb();
         if (db) await db.collection('zv_browser_research').doc(rec.id).set(rec);
@@ -96,7 +102,7 @@ function createAgentBrowser({ env = process.env, getDb, search, browser, fetchIm
             const found = (await store.list(owner)).find(r => body.researchId ? r.id === body.researchId
                 : score(words, r.query + ' ' + r.sources.map(s => s.title).join(' ')) >= 2);
             if (!found) return none;
-            return { text: 'Earlier research shared by the ' + found.workshop + ' agent:\n' + toContext(found, 5000), sources: found.sources };
+            return { text: 'Earlier research shared by the ' + found.workshop + ' agent:\n' + toContext(found, 5000, prompt), sources: found.sources };
         } catch (e) {
             console.warn('[zv-browser] workshop context:', e.code || e.message);
             return none;
@@ -120,7 +126,7 @@ function createAgentBrowser({ env = process.env, getDb, search, browser, fetchIm
             if (method === 'POST' && path === '/v1/research') {
                 const urls = Array.isArray(body.urls) ? body.urls.map(String) : [];
                 const r = await call('research', { query: String(body.query || '').slice(0, 300), urls, maxPages: body.maxPages ?? 4,
-                    depth: body.depth ?? 1, anySite: body.anySite === true, timeoutMs: body.timeoutMs });
+                    depth: body.depth ?? 1, anySite: body.anySite === true, paginate: body.paginate !== false, timeoutMs: body.timeoutMs });
                 r.researchId = await store.save(owner, body.workshop || 'api', r);
                 return [200, r];
             }
