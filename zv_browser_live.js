@@ -6,7 +6,7 @@
 const fs = require('fs');
 const { createBrowser } = require('./zv_browser');
 
-const SITES = (process.env.SITES || 'https://example.com,https://ar.wikipedia.org/wiki/ESP32,https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html,https://www.arduino.cc/en/hardware,https://quotes.toscrape.com/js/,https://books.toscrape.com/').split(',').map(s => s.trim()).filter(Boolean);
+const SITES = (process.env.SITES || 'https://example.com,https://en.wikipedia.org/wiki/ESP32,https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html,https://www.arduino.cc/en/hardware,https://quotes.toscrape.com/js/,https://books.toscrape.com/').split(',').map(s => s.trim()).filter(Boolean);
 const server = (process.env.SERVER_URL || '').trim().replace(/\/+$/, '');
 const token = (process.env.ZV_BROWSER_TOKEN || '').trim();
 const device = 'zvlivetest' + Date.now().toString(36);
