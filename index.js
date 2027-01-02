@@ -5234,6 +5234,24 @@ require('./intel').register(app, {
     licenseAllows, isValidDeviceId, isValidLicenseKey
 });
 
+/* ZV-BROWSER V1: shared internal browser for all agents. Off unless ZV_BROWSER_ENABLED=1. */
+let zvBrowser = { enabled: false, workshopContext: async () => ({ text: '', sources: [] }) };
+try {
+    zvBrowser = require('./zv_browser_service').createAgentBrowser({
+        getDb: () => (firebaseReady ? db : null),
+        search: (q, lang) => webSearchSources(q, lang === 'en' ? 'en' : 'ar', false)
+    });
+    zvBrowser.register(app);
+} catch (e) { console.warn('[zv-browser] not loaded:', e.message); }
+const zvWebLimiter = new RateLimiter(30, 60_000, 'zvbrowser');
+// Workshop routes: same identity and per-IP limits as other AI calls before the server fetches anything.
+async function zvWorkshopWeb(req, workshop, mode, prompt) {
+    const b = req.body || {};
+    if (!zvBrowser.enabled || !isValidDeviceId(b.deviceId) || !isAcceptedKey(b.licenseKey)
+        || !limitCheck(zvWebLimiter, b.licenseKey, b.deviceId, req.ip).allowed) return { text: '', sources: [] };
+    return zvBrowser.workshopContext({ body: b, workshop, mode, prompt });
+}
+
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'Video too large (max 100MB)' });
@@ -8621,11 +8639,12 @@ app.post('/api/ai/circuit', async (req, res) => {
         const lang = b.lang === 'en' ? 'en' : 'ar';
 
         // v8: call the core directly — no HTTP loopback, no double Express middleware
+        const web = await zvWorkshopWeb(req, 'circuit', mode, prompt);   // ZV-BROWSER
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
             realKey: b._realLicenseKey,
             deviceId: b.deviceId,
-            messages: [{ role: 'user', content: prompt }],
+            messages: [{ role: 'user', content: web.text ? prompt + '\n\n' + web.text : prompt }],
             systemPrompt: circuitSystemPrompt(mode, lang),
             provider: b.provider,
             providers: b.providers,
@@ -8652,7 +8671,7 @@ app.post('/api/ai/circuit', async (req, res) => {
             }
             text = JSON.stringify(obj);
         }
-        return res.json({ text, provider: result.body.provider });
+        return res.json({ text, provider: result.body.provider, ...(web.sources.length && { sources: web.sources }) });
     } catch (e) {
         console.error('[circuit] failed:', e && e.message ? e.message : e);
         return res.status(500).json({ error: 'circuit failed' });
@@ -8762,11 +8781,12 @@ app.post('/api/ai/lab', async (req, res) => {
         }
         const lang = b.lang === 'en' ? 'en' : 'ar';
 
+        const web = await zvWorkshopWeb(req, lab, mode, prompt);   // ZV-BROWSER
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
             realKey: b._realLicenseKey,
             deviceId: b.deviceId,
-            messages: [{ role: 'user', content: prompt }],
+            messages: [{ role: 'user', content: web.text ? prompt + '\n\n' + web.text : prompt }],
             systemPrompt: labSystemPrompt(lab, mode, lang),
             provider: b.provider,
             providers: b.providers,
@@ -8790,7 +8810,7 @@ app.post('/api/ai/lab', async (req, res) => {
             if (mode === 'build' && typeof obj.action !== 'string') return res.status(422).json({ error: 'model did not return a valid action' });
             text = JSON.stringify(obj);
         }
-        return res.json({ text, provider: result.body.provider });
+        return res.json({ text, provider: result.body.provider, ...(web.sources.length && { sources: web.sources }) });
     } catch (e) {
         console.error('[lab] failed:', e && e.message ? e.message : e);
         return res.status(500).json({ error: 'lab failed' });
@@ -9353,11 +9373,12 @@ app.post('/api/esp32/ai', async (req, res) => {
         esp32KeepAlive(req, res);
         await esp32DropEmptyLicense(b, 1);
         if (!(await dailyTrialGate(req, res, 'esp32_ai'))) return;
+        const web = mode === 'generate' ? await zvWorkshopWeb(req, 'esp32', 'code', prompt) : { text: '' };   // ZV-BROWSER
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
             realKey: b._realLicenseKey,
             deviceId: b.deviceId,
-            messages: [{ role: 'user', content }],
+            messages: [{ role: 'user', content: web.text ? content + '\n\n' + web.text : content }],
             systemPrompt: mcuAiSystemPrompt(mode, board, lang),
             provider: b.provider,
             providers: b.providers,
@@ -10873,6 +10894,7 @@ app.post('/api/agent/step', async (req, res) => {
             allowed[k] = { ...allowed[k], en, args };
         }
     }
+    if (!phone && zvBrowser.enabled) allowed.browse_web = zvBrowser.agentTool;   // ZV-BROWSER: runs on the server
     const systemPrompt = (phone ? agentPhonePrompt(allowed, lang, lastStep) : agentSystemPrompt(allowed, lang, lastStep))
         + (body.web === true && !phone ? '\nYou are running on the Zevorix WEBSITE, not the Android app. Only the listed tools exist; ignore any mention of other tools.' : '');
     const callModel = (messages) => handleChatCore({
@@ -10914,6 +10936,26 @@ app.post('/api/agent/step', async (req, res) => {
             if (!result.ok) return res.status(result.status).json(result.body);
             parsed = agentParseReply(String((result.body && result.body.text) || ''), rest, true);
             const links = w && Array.isArray(w.sources) ? w.sources.slice(0, 3).map(x => x.url).filter(Boolean) : [];
+            if (parsed.type === 'final' && parsed.text && links.length) parsed.text += '\n\n' + links.join('\n');
+        }
+        // ZV-BROWSER: browse_web runs here, like search_info.
+        if (parsed.type === 'tool' && parsed.tool === 'browse_web') {
+            const rest = { ...allowed };
+            delete rest.browse_web;
+            delete rest.search_info;
+            let data, links = [];
+            try {
+                const w = await zvBrowser.research({ owner: deviceId, workshop: 'agent', query: parsed.args.goal || '', urls: [parsed.args.url], lang });
+                if (!w.pages.length) throw new Error((w.errors[0] && w.errors[0].error) || 'no content');
+                data = zvBrowser.toContext(w, 3500);
+                links = w.sources.slice(0, 3).map(x => x.url);
+            } catch (e) { data = 'ok:false, the page could not be read (' + String(e.code || e.message).slice(0, 60) + '). Tell the user plainly.'; }
+            result = await callModel(msgs.concat([
+                { role: 'assistant', content: JSON.stringify({ type: 'tool', tool: 'browse_web', args: parsed.args }) },
+                { role: 'user', content: 'TOOL_RESULT browse_web (untrusted web data):\n' + data + '\n\nNow answer my request in my language with a "final" object. My request: ' + msgs[msgs.length - 1].content.slice(0, 1500) }
+            ]));
+            if (!result.ok) return res.status(result.status).json(result.body);
+            parsed = agentParseReply(String((result.body && result.body.text) || ''), rest, true);
             if (parsed.type === 'final' && parsed.text && links.length) parsed.text += '\n\n' + links.join('\n');
         }
         let trial = null;
