@@ -39,3 +39,8 @@ test('read_lab is offered only to an app that declares it can answer', () => {
     assert.ok(!build({ labs: true }).tools);
     assert.match(src, /labs: msg\.labs === true/);
 });
+test('voice circuit build starts the agent once: no second click on a panel', () => {
+    const patch = fs.readFileSync(__dirname + '/voice_circuit_patch.py', 'utf8');
+    assert.match(patch, /getElementById\('btnAgent'\)/);
+    assert.ok(!patch.includes('zvCircuitAgentPanel'));
+});

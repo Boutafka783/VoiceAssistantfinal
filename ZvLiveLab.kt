@@ -35,19 +35,13 @@ object ZvLiveLab {
         val out = JSONObject(LabStateRegistry.read(lab, AgentRunner.labs))
         if (!out.optBoolean("ok")) return "The workshop is not open or not ready. Ask the user to open it."
         // Same script the voice commands use: empty while the agent works, otherwise its last report.
-        val raw = LabStateRegistry.eval(lab, AgentRunner.labs, ZvAgentJs.poll(lab, false))
+        val raw = LabStateRegistry.eval(lab, AgentRunner.labs, ZvLabWatch.pollScript(lab))
         val report = try { JSONTokener(raw ?: "null").nextValue() as? String } catch (_: Exception) { null }
         if (report != null) {
             out.put("agent_running", report.isEmpty())
             if (report.isNotBlank()) out.put("agent_last_report", report.takeLast(600))
         }
-        if (report == "") {
-            val line = LabStateRegistry.eval(lab, AgentRunner.labs,
-                "(function(){var e=document.getElementById('status')||document.getElementById('zvAgentLog');" +
-                    "return e?e.textContent.slice(-300):''})()")
-            val now = try { JSONTokener(line ?: "null").nextValue() as? String } catch (_: Exception) { null }
-            if (!now.isNullOrBlank()) out.put("agent_now", now)
-        }
+        if (report == "") ZvLabWatch.statusLine(lab)?.let { out.put("agent_now", it) }
         return out.toString()
     }
 }

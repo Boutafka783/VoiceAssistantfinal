@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test repo_agent.test.js code_agent.test.js billing_core.test.js zv_browser.test.js zv_browser_routes.test.js",
+    "test": "node --test repo_agent.test.js code_agent.test.js billing_core.test.js zv_browser.test.js zv_browser_routes.test.js zv_live_labs.test.js",
     "check": "node --check index.js && node --check repo_agent.js && node --check code_agent.js && node --check billing_core.js && node --check intel.js && node --check zv_browser.js && node --check zv_browser_guard.js && node --check zv_browser_extract.js && node --check zv_browser_js.js && node --check zv_browser_service.js"
   },
   "engines": {

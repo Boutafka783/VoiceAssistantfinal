@@ -31,9 +31,8 @@ edit(act, "wv.loadUrl(PAGE_URL)", '''wv.loadUrl(PAGE_URL)
         // ''' + MARK + '''
         intent.getStringExtra("zv_goal")?.let { goal ->
             val js = "(function(){var a=document.getElementById('aiText');if(!a||!window.Android)return 0;" +
-                "var b=[].slice.call(document.querySelectorAll('button')).filter(function(x){return /وكيل|Agent/.test(x.textContent)})[0];" +
-                "if(!b)return 0;window.__zvReport='';a.value=" + org.json.JSONObject.quote(goal) + ";b.click();" +
-                "var s=document.querySelector('#zvCircuitAgentPanel button');if(!s)return 0;s.click();return 1})()"
+                "var b=document.getElementById('btnAgent');" + // ZV-LAB-REPORT V1: a scripted click runs the agent at once
+                "if(!b||b.disabled)return 0;window.__zvReport='';a.value=" + org.json.JSONObject.quote(goal) + ";b.click();return 1})()"
             var tries = 0
             var started = false
             fun poll() {
