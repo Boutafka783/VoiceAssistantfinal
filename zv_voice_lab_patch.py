@@ -120,3 +120,5 @@ edit(PKG + "CircuitSimulatorActivity.kt", """    override fun onPause() {
         web?.onPause()
 """)
 print(">> Voice workshop commands wired.")
+
+import zv_live_labs_patch  # live voice reads the open workshop (TASK-015)

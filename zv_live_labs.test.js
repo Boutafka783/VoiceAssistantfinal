@@ -28,3 +28,14 @@ test('with tools, workshop tasks name real tools; language rule stays last', () 
     for (const n of ['build_circuit', 'run_agent']) { assert.ok(names.includes(n)); assert.match(text(s), new RegExp('call ' + n)); }
     assert.match(text(s), /WORKSHOP TASKS/);
 });
+test('read_lab is offered only to an app that declares it can answer', () => {
+    const old = build({ control: true });
+    assert.ok(!old.tools[0].functionDeclarations.some(f => f.name === 'read_lab'));
+    assert.match(text(old), /cannot see what is inside a workshop/);
+    const now = build({ control: true, labs: true });
+    assert.ok(now.tools[0].functionDeclarations.some(f => f.name === 'read_lab'));
+    assert.match(text(now), /call read_lab first/);
+    assert.ok(!text(now).includes('cannot see what is inside'));
+    assert.ok(!build({ labs: true }).tools);
+    assert.match(src, /labs: msg\.labs === true/);
+});
