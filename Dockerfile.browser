@@ -1,0 +1,9 @@
+# Standalone Zevorix Agent Browser with Chromium (optional; only needed for JavaScript pages).
+FROM mcr.microsoft.com/playwright:v1.55.0-noble
+WORKDIR /app
+RUN npm install --no-audit --no-fund playwright-core@1.55.0 && chown -R pwuser:pwuser /app
+COPY --chown=pwuser:pwuser zv_browser.js zv_browser_guard.js zv_browser_extract.js zv_browser_js.js zv_browser_service.js ./
+USER pwuser
+ENV NODE_ENV=production PORT=10001 ZV_BROWSER_ENABLED=1 ZV_BROWSER_JS=1 ZV_BROWSER_NO_SANDBOX=1
+EXPOSE 10001
+CMD ["node", "zv_browser_service.js"]
