@@ -1,0 +1,50 @@
+name: Browser live test (TASK-013)
+on:
+  workflow_dispatch:
+    inputs:
+      server_url: { description: 'Deployed server URL (empty = sites only)', required: false, default: '' }
+      sites: { description: 'Extra: comma separated URLs (empty = default list)', required: false, default: '' }
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - name: Install Playwright (outside the project)
+        run: |
+          npm install --prefix /tmp/pw playwright@1.55.0
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+      - name: Unit tests
+        env: { NODE_PATH: /tmp/pw/node_modules }
+        run: node --test zv_browser.test.js zv_browser_routes.test.js
+      - name: Real sites and agents
+        env:
+          NODE_PATH: /tmp/pw/node_modules
+          SERVER_URL: ${{ inputs.server_url }}
+          SITES: ${{ inputs.sites }}
+          ZV_BROWSER_TOKEN: ${{ secrets.ZV_BROWSER_TOKEN }}
+        run: set -o pipefail; node zv_browser_live.js 2>&1 | tee live.log
+      - name: Build and try the standalone Chromium image
+        if: ${{ !cancelled() }}
+        run: |
+          docker build -f Dockerfile.browser -t zvb .
+          T=$(openssl rand -hex 24)
+          docker run -d --name zvb -p 10001:10001 -e ZV_BROWSER_TOKEN=$T zvb
+          sleep 5
+          curl -sS --max-time 60 -H "Authorization: Bearer $T" -d '{"url":"https://quotes.toscrape.com/js/","mode":"js"}' http://127.0.0.1:10001/v1/open > docker.json || true
+          docker logs zvb | tee docker.log
+          head -c 600 docker.json; echo
+          grep -q '"engine":"chromium"' docker.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: browser-live-report
+          path: |
+            live.log
+            live-report.json
+            docker.log
+            docker.json
